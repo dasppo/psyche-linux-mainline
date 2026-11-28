@@ -1,0 +1,9 @@
+libcamera
+libcamera-tools
+libcamera-ipa
+qcam
+megapixels
+snapshot
+pipewire-spa-vulkan
+pipewire-openrc
+libcamera-gstreamer

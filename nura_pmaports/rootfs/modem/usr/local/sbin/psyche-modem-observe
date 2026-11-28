@@ -1,0 +1,3 @@
+#!/bin/sh
+# Only observes; output contains node/service IDs and state, never subscriber data.
+exec python3 /usr/local/lib/psyche-modem/psyche_modem.py "$@"

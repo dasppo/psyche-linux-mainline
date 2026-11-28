@@ -1,0 +1,6 @@
+{
+  "mhi_autoload": false,
+  "modemmanager_autostart": false,
+  "ims_autostart": false,
+  "rootfs_image": "/nura/psyche/psyche-rootfs.img"
+}

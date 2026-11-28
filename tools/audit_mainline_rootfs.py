@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Read back the cumulative ext4 image without mounting or modifying it."""
+import argparse
+import json
+import re
+import subprocess
+from pathlib import Path
+from install_modem_quarantine import AUTOSTART
+from rootfs_hardware import AUDIO_FILES, PAS_FILES, SENSOR_PROGRAMS, SENSOR_ROOT
+from verify_kernel_bundle import MODULES, file_digest, require
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ROOTFS_PATH = "/nura/psyche/psyche-rootfs.img"
+AUDIO_PACKAGES = {"alsa-utils", "alsa-ucm-conf", "alsa-lib", "pipewire", "wireplumber", "pipewire-alsa", "pipewire-pulse"}
+
+
+def audit(image, bundle, hardware):
+    release = (bundle / "kernel.release").read_text().strip()
+
+    def read(operation, path, allow_missing=False):
+        result = subprocess.run(["debugfs", "-R", f"{operation} {path}", str(image)],
+                                check=True, capture_output=True)
+        # debugfs returns zero even when an inode lookup fails.
+        diagnostics = result.stderr.splitlines()[1:]
+        if allow_missing and diagnostics and b"File not found by ext2_lookup" in diagnostics[-1]:
+            return None
+        require(not diagnostics, f"debugfs {operation} failed for {path}: {diagnostics!r}")
+        return result.stdout
+
+    def names(path):
+        entries = [line.split(b"/")[5].decode() for line in read("ls -p", path).splitlines() if line]
+        return set(entries) - {".", ".."}
+
+    modules = f"/lib/modules/{release}"
+    origin = bundle / "modules/lib/modules" / release
+    require(names("/lib/modules") == {release}, "Unexpected rootfs module release directories")
+    require(read("cat", "/etc/psyche-kernel-build-id").decode().strip() == file_digest(bundle / "SHA256SUMS"),
+            "Rootfs build ID differs from kernel bundle")
+    require(read("cat", f"{modules}/modules.dep") == (origin / "modules.dep").read_bytes(), "Module dependency index mismatch")
+    require(not ({"build", "source"} & names(modules)), "Host paths present in the module tree")
+    for path in MODULES:
+        payload = read("cat", f"{modules}/kernel/{path}")
+        require(payload == (origin / "kernel" / path).read_bytes(), f"Module bytes differ from kernel bundle: {path}")
+
+    overlay = ROOT / "nura_pmaports/rootfs/slpi"
+    for path in (*SENSOR_PROGRAMS, *PAS_FILES, *AUDIO_FILES):
+        payload = read("cat", f"/{path}")
+        require(payload == (hardware / path).read_bytes(), f"Hardware payload mismatch: {path}")
+        if path in PAS_FILES:
+            require(payload.startswith(b"\x7fELF"), f"Invalid PAS firmware: {path}")
+    for datum in (overlay / "socinfo").iterdir():
+        require(read("cat", f"/{SENSOR_ROOT}/socinfo/{datum.name}") == datum.read_bytes(), f"Socinfo mismatch: {datum.name}")
+    for suffix in ("", "/registry"):
+        registry = read("stat", f"/{SENSOR_ROOT}/sensors/persist/registry{suffix}")
+        require(re.search(rb"User:\s+103\s+Group:\s+103\b", registry) and re.search(rb"Mode:\s+0775\b", registry),
+                "SLPI registry is not writable by fastrpc (103:103)")
+    installed = set(re.findall(rb"(?m)^P:([^\r\n]+)$", read("cat", "/lib/apk/db/installed").replace(b"\r", b"")))
+    packages = {name.decode() for name in installed}
+    require(AUDIO_PACKAGES <= packages, f"Missing audio packages: {AUDIO_PACKAGES - packages}")
+    cameras = set((ROOT / "nura_pmaports/rootfs/camera-packages.txt").read_text().splitlines())
+    require(cameras <= packages, f"Missing camera packages: {cameras - packages}")
+    ucm = "/usr/share/alsa/ucm2"
+    for name in ("psyche.conf", "HiFi.conf"):
+        path = f"Xiaomi/psyche/{name}"
+        require(read("cat", f"{ucm}/{path}") == (ROOT / "nura_pmaports/audio/ucm2" / path).read_bytes(),
+                f"Safe audio UCM payload mismatch: {name}")
+    require(b'Fast link dest: "../../Xiaomi/psyche/psyche.conf"' in
+            read("stat", f"{ucm}/conf.d/sm8250/Xiaomi-12X-psyche.conf"), "UCM board link mismatch")
+    autoload = read("cat", "/etc/modules").decode().splitlines()
+    require({"qrtr", "qrtr_smd", "qcom_pd_mapper"} <= set(autoload) and "mhi_pci_generic" not in autoload,
+            "Incorrect ADSP/MHI module startup list")
+    print(f"[PASS] Rootfs: {release}, {len(MODULES)} exact module payloads, audio, four-camera userspace, SLPI registry")
+
+    for level in names("/etc/runlevels"):
+        require(not (AUTOSTART & {name.lower() for name in names(f"/etc/runlevels/{level}")}), f"Modem service auto-starts at {level}")
+    service = "org.freedesktop.ModemManager1.service"
+    require(read("stat", f"/usr/share/dbus-1/system-services/{service}", allow_missing=True) is None,
+            "ModemManager D-Bus activation is enabled")
+    require(read("cat", f"/etc/psyche-modem/{service}.disabled"), "Missing quarantined ModemManager service")
+    blacklist = read("cat", "/etc/modprobe.d/psyche-modem-quarantine.conf").splitlines()
+    require(b"blacklist mhi_pci_generic" in blacklist, "Modem MHI module is not blacklisted")
+    policy = json.loads(read("cat", "/etc/psyche-modem/policy.json"))
+    require(all(policy.get(key) is False for key in ("mhi_autoload", "modemmanager_autostart", "ims_autostart")),
+            "Default-off policy does not match the build")
+    require(policy["rootfs_image"] == ROOTFS_PATH, "Incorrect rootfs path")
+    require(b"managed=0" in read("cat", "/etc/NetworkManager/conf.d/80-psyche-modem-no-autoconnect.conf").splitlines(),
+            "NetworkManager must leave WWAN unmanaged")
+    print("[PASS] Rootfs: MHI autoload, ModemManager OpenRC/D-Bus activation and WWAN autoconnect are disabled")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("hardware", type=Path)
+    args = parser.parse_args()
+    try:
+        audit(args.image, args.bundle, args.hardware)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        parser.exit(1, f"[FAIL] {error}\n")
+
+
+if __name__ == "__main__":
+    main()

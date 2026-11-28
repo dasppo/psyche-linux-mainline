@@ -1,0 +1,31 @@
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -27,6 +27,7 @@
+ #include <linux/of.h>
+ #include <linux/acpi.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/pwrseq/consumer.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/serdev.h>
+@@ -2749,6 +2750,12 @@
+ 		goto error;
+ 	}
+ 
++	/* Upstream __serial_clock_off() is a no-op stub, so the UART controller
++	 * keeps its SE/AHB clocks (CX votes) during s2idle and blocks RPMh
++	 * AoSD/CxSD/DDR. Force the controller into runtime suspend to gate them.
++	 */
++	pm_runtime_force_suspend(&hu->serdev->ctrl->dev);
++
+ 	return 0;
+ 
+ error:
+@@ -2764,6 +2771,7 @@
+ 	struct hci_uart *hu = &qcadev->serdev_hu;
+ 	struct qca_data *qca = hu->priv;
+ 
++	pm_runtime_force_resume(&hu->serdev->ctrl->dev);
+ 	clear_bit(QCA_SUSPENDING, &qca->flags);
+ 
+ 	return 0;

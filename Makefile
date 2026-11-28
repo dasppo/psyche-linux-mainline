@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: GPL-3.0-only
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+
+SOURCE_CACHE ?= $(CURDIR)/out/sources
+KERNEL_SRC := $(SOURCE_CACHE)/linux-7.2-mainline
+KBUILD_OUT ?= $(CURDIR)/out/mainline-kbuild
+BUNDLE ?= $(CURDIR)/out/psyche-kernel
+ASSEMBLY_OUTPUT ?=
+CROSS_COMPILE ?= aarch64-linux-gnu-
+PYTHON ?= python3
+
+export PYTHONDONTWRITEBYTECODE := 1
+
+BOARD := sm8250-xiaomi-psyche
+FRAGMENT := $(CURDIR)/kernel/configs/psyche.fragment
+KBUILD = $(MAKE) -C "$(KERNEL_SRC)" O="$(KBUILD_OUT)" ARCH=arm64 CROSS_COMPILE="$(CROSS_COMPILE)" LOCALVERSION=
+
+.PHONY: help preflight stage-kernel kernel-bundle assembly-preflight assemble
+
+help:
+	@printf '%s\n' 'Xiaomi 12X mainline Linux' \
+	  '  make preflight         Static safety checks and unit tests (no compilation)' \
+	  '  make stage-kernel      Verify/extract Linux and stage board sources' \
+	  '  make kernel-bundle     Build and verify the ARM64 kernel bundle' \
+	  '  make assembly-preflight   Check offline image inputs' \
+	  '  make assemble BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory>' \
+	  '  See BUILDING.md for requirements.'
+
+preflight:
+	@$(PYTHON) tools/assert_safety_guard.py
+	@$(PYTHON) -m unittest discover -s tests -v
+	@for script in tools/*.sh; do bash -n "$$script" || exit; done
+	@sh -n kernel/initramfs/init
+
+stage-kernel:
+	@bash tools/prepare_mainline_kernel_source.sh "$(SOURCE_CACHE)"
+	@$(PYTHON) tools/stage_mainline_kernel.py "$(KERNEL_SRC)"
+
+# Offline assembly consumes this bundle verbatim.
+kernel-bundle: preflight stage-kernel
+	@mkdir -p "$(KBUILD_OUT)"
+	+$(KBUILD) defconfig
+	@cd "$(KERNEL_SRC)" && ARCH=arm64 CROSS_COMPILE="$(CROSS_COMPILE)" \
+	  bash scripts/kconfig/merge_config.sh -m -O "$(KBUILD_OUT)" "$(KBUILD_OUT)/.config" "$(FRAGMENT)"
+	+$(KBUILD) olddefconfig
+	@$(PYTHON) tools/check_kernel_config.py "$(FRAGMENT)" "$(KBUILD_OUT)/.config"
+	+$(KBUILD) qcom/$(BOARD).dtb
+	@$(PYTHON) tools/audit_mainline_dtb.py "$(KBUILD_OUT)/arch/arm64/boot/dts/qcom/$(BOARD).dtb"
+	+$(KBUILD) Image modules
+	@mkdir -- "$(BUNDLE)"
+	+$(KBUILD) INSTALL_MOD_PATH="$(BUNDLE)/modules" INSTALL_MOD_STRIP=1 modules_install
+	@bash tools/export_kernel_bundle.sh "$(KBUILD_OUT)" "$(BUNDLE)" "$${GITHUB_SHA:-$$(git rev-parse HEAD)}" "$(CROSS_COMPILE)gcc"
+	@$(PYTHON) tools/verify_kernel_bundle.py "$(BUNDLE)"
+
+assembly-preflight:
+	@bash tools/build_mainline_rootfs.sh --preflight
+	@bash tools/build_mainline_initramfs.sh --preflight
+
+assemble:
+	@bash tools/assemble_mainline.sh "$(BUNDLE)" "$(ASSEMBLY_OUTPUT)"

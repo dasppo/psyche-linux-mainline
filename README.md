@@ -1,0 +1,14 @@
+# psyche-linux-mainline
+
+This project aims to run mainline Linux natively on the Xiaomi 12X (`psyche`). It provides the
+[board device tree and kernel configuration](kernel/), [userspace configuration](nura_pmaports/),
+and [image assembly tools](tools/) for an Alpine Linux system on the device.
+
+## References and acknowledgements
+
+- [Linux](https://www.kernel.org/) and its Qualcomm SM8250 device-tree contributors, including the maintainers of the Xiaomi `pipa` and `elish` ports.
+- [Xiaomi's published kernel sources](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/psyche-r-oss) for board and peripheral reference.
+- [Qualcomm CAMSS C-PHY patches](https://codeberg.org/sdm845/linux/commits/branch/b4/qcom-cphy) by David Heidelberg and Petr Hodina.
+- [Nura pmaports](https://gitlab.nura.eco/nura/pmaports) and [Alpine Linux](https://www.alpinelinux.org/) for shared mobile Linux packaging and userspace.
+- [SteamOSforAlioth](https://github.com/ShouChenICU/SteamOSforAlioth) as a reference for another Xiaomi SM8250 device.
+- [hexagonrpc](https://github.com/linux-msm/hexagonrpc) and [libssc](https://codeberg.org/DylanVanAssche/libssc), and their contributors, for Qualcomm sensor services.

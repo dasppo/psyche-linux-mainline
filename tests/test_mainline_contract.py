@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: GPL-3.0-only
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from audit_mainline_rootfs import ROOTFS_PATH
+from check_kernel_config import settings
+from verify_kernel_bundle import TOP, file_digest, verify_manifest
+
+
+class MainlineContract(unittest.TestCase):
+    def test_only_one_board_and_config(self):
+        self.assertEqual([p.name for p in (ROOT / "kernel/dts").glob("*.dts")], ["sm8250-xiaomi-psyche.dts"])
+        self.assertEqual([p.name for p in (ROOT / "kernel/configs").glob("*.fragment")], ["psyche.fragment"])
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertEqual(makefile.count('$(KBUILD) Image modules'), 1)
+
+    def test_joint_audio_sensor_camera_and_pcie_config(self):
+        config = settings(ROOT / "kernel/configs/psyche.fragment")
+        for symbol in ("SND_SOC_SM8250", "SND_SOC_CS35L41_I2C", "QCOM_PD_MAPPER", "QCOM_FASTRPC", "VIDEO_QCOM_CAMSS",
+                       "VIDEO_IMX766", "VIDEO_OV32B40", "VIDEO_OV13B10", "VIDEO_S5K5E9", "MHI_BUS_PCI_GENERIC"):
+            with self.subTest(symbol=symbol):
+                self.assertEqual(config[f"CONFIG_{symbol}"], "m")
+
+    def test_initramfs_and_modem_policy_use_same_image(self):
+        policy = json.loads((ROOT / "nura_pmaports/rootfs/modem/etc/psyche-modem/policy.json").read_text())
+        init = (ROOT / "kernel/initramfs/init").read_text()
+        self.assertEqual(policy, {
+            "mhi_autoload": False,
+            "modemmanager_autostart": False,
+            "ims_autostart": False,
+            "rootfs_image": ROOTFS_PATH,
+        })
+        self.assertIn(f'ROOTFS_IMG="/mnt/userdata{ROOTFS_PATH}"', init)
+        self.assertIn('PARTNAME=userdata', init)
+        self.assertIn('/newroot/etc/psyche-kernel-build-id', init)
+        self.assertNotIn('.img.new', init)
+
+    def test_assembly_is_offline(self):
+        for name in ("assemble_mainline", "build_mainline_rootfs", "build_mainline_initramfs", "pack_mainline_boot"):
+            script = (ROOT / f"tools/{name}.sh").read_text()
+            self.assertNotRegex(script, r"(?m)^[^#\n]*\b(?:fastboot|adb|modules_install|CROSS_COMPILE)\b")
+
+
+class BundleManifest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "modules").mkdir()
+        for name in TOP:
+            (self.root / name).write_text(name)
+        self.manifest = self.root / "SHA256SUMS"
+        self.manifest.write_text("".join(f"{file_digest(self.root / name)}  ./{name}\n" for name in sorted(TOP)))
+
+    def test_manifest_accepts_exact_bundle(self):
+        self.assertEqual(verify_manifest(self.root), file_digest(self.manifest))
+
+    def test_manifest_rejects_new_or_modified_file(self):
+        image = self.root / "Image"
+        image.write_text("different")
+        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+            verify_manifest(self.root)
+        image.write_text("Image")
+        (self.root / "modules/unlisted").write_text("extra")
+        with self.assertRaisesRegex(ValueError, "file list"):
+            verify_manifest(self.root)
+
+    def test_manifest_rejects_symlinks(self):
+        (self.root / "modules/unlisted").symlink_to(self.root / "Image")
+        with self.assertRaisesRegex(ValueError, "Unexpected bundle entry"):
+            verify_manifest(self.root)
+
+
+if __name__ == "__main__":
+    unittest.main()

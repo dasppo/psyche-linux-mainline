@@ -1,0 +1,80 @@
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1370,9 +1370,22 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (pci->suspended && !pp->skip_pwrctrl_off) {
++		struct qcom_pcie_port *port;
++
++		list_for_each_entry(port, &pcie->ports, list) {
++			ret = phy_init(port->phy);
++			if (ret) {
++				list_for_each_entry_continue_reverse(port, &pcie->ports, list)
++					phy_exit(port->phy);
++				goto err_deinit;
++			}
++		}
++	}
++
+ 	ret = qcom_pcie_phy_power_on(pcie);
+ 	if (ret)
+-		goto err_deinit;
++		goto err_exit_phy;
+ 
+ 	if (!pci->suspended) {
+ 		ret = pci_pwrctrl_create_devices(pci->dev);
+@@ -1418,6 +1431,13 @@
+ 		pci_pwrctrl_destroy_devices(pci->dev);
+ err_disable_phy:
+ 	qcom_pcie_phy_power_off(pcie);
++err_exit_phy:
++	if (pci->suspended && !pp->skip_pwrctrl_off) {
++		struct qcom_pcie_port *port;
++
++		list_for_each_entry(port, &pcie->ports, list)
++			phy_exit(port->phy);
++	}
+ err_deinit:
+ 	pcie->cfg->ops->deinit(pcie);
+ 
+@@ -1440,6 +1460,12 @@
+ 	}
+ 
+ 	qcom_pcie_phy_power_off(pcie);
++	if (!pci->pp.skip_pwrctrl_off) {
++		struct qcom_pcie_port *port;
++
++		list_for_each_entry(port, &pcie->ports, list)
++			phy_exit(port->phy);
++	}
+ 	pcie->cfg->ops->deinit(pcie);
+ }
+ 
+@@ -2169,6 +2195,26 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Preserve the SM8250 modem link if DesignWare cannot enter
++	 * D3cold. Forcibly stopping PCIe2 bypasses MHI's retention and wake
++	 * assumptions.
++	 * Follow the existing link-retention branch for that controller.
++	 */
++	if (!pcie->pci->suspended &&
++	    !(of_device_is_compatible(dev->of_node, "qcom,pcie-sm8250") &&
++	      pci_domain_nr(pcie->pci->pp.bridge->bus) == 2)) {
++		/* D3cold not possible (no pwrctrl _PR3): dw_pcie_suspend_noirq
++		 * returns early with the link up and RC clocks on, which holds
++		 * CX/DDR votes and blocks RPMh AoSD/CxSD/DDR during s2idle.
++		 * Stop the link and deinit the host to gate them here.
++		 */
++		dw_pcie_stop_link(pcie->pci);
++		if (pcie->pci->pp.ops->deinit)
++			pcie->pci->pp.ops->deinit(&pcie->pci->pp);
++		pcie->pci->suspended = true;
++	}
++
+ 	if (pcie->pci->suspended) {
+ 		ret = icc_disable(pcie->icc_mem);
+ 		if (ret)

@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Mainline kernel
+run-name: Mainline kernel ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: psyche-mainline-kernel
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      KBUILD_BUILD_USER: psyche
+      KBUILD_BUILD_HOST: github-actions
+      KBUILD_BUILD_VERSION: '1'
+    steps:
+      - name: Check out main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison flex gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross libelf-dev libssl-dev device-tree-compiler kmod zstd xz-utils
+      - name: Build and verify the single kernel bundle
+        run: |
+          export KBUILD_BUILD_TIMESTAMP="$(git show -s --format=%cI HEAD)"
+          make -j"$(nproc)" --output-sync=target kernel-bundle
+          tar -C out --sort=name -I 'zstd -T0 -3' -cf out/psyche-kernel.tar.zst psyche-kernel
+      - name: Upload the kernel bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: psyche-kernel
+          path: out/psyche-kernel.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3

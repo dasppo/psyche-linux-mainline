@@ -1,0 +1,5 @@
+# Compatible Alpine packages for the modem observer.
+modemmanager=1.25.95_git20260527-r1
+modemmanager-openrc=1.25.95_git20260527-r1
+qmi-utils=1.38.0_git20260414-r0
+networkmanager-wwan=1.52.2-r0

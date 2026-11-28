@@ -1,0 +1,142 @@
+#!/bin/sh
+# No raw pstore attachment or implicit rootfs upgrade.
+# Falls back to RAM-only Dropbear SSH rescue if psyche.rescue=1 or image is absent.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/root TERM=vt100
+umask 022
+
+hold() {
+    echo "psyche: $*; staying in RAM for serial/display diagnosis" >&2
+    while :; do sleep 60; done
+}
+
+setup_usb_rndis() {
+    tries=0
+    dev=""
+    while :; do
+        for d in /sys/class/udc/*; do
+            if [ -e "$d" ]; then
+                dev=$d
+                break
+            fi
+        done
+        [ -n "$dev" ] && break
+        tries=$((tries + 1))
+        [ "$tries" -lt 30 ] || return 1
+        sleep 1
+    done
+
+    iface=""
+    for net in /sys/class/net/usb* /sys/class/net/rndis*; do
+        if [ -e "$net" ]; then
+            iface=${net##*/}
+            break
+        fi
+    done
+
+    if [ -z "$iface" ]; then
+        gadget=/sys/kernel/config/usb_gadget/psyche
+        mkdir -p "$gadget" && cd "$gadget" || return 1
+        printf '0x1d6b\n' > idVendor && printf '0x0104\n' > idProduct || return 1
+        mkdir -p strings/0x409 configs/c.1/strings/0x409 functions/rndis.usb0 || return 1
+        printf 'Psyche Nura/Linux\n' > strings/0x409/product
+        printf 'RNDIS\n' > configs/c.1/strings/0x409/configuration
+        printf '02:12:42:00:00:01\n' > functions/rndis.usb0/dev_addr || return 1
+        printf '02:12:42:00:00:02\n' > functions/rndis.usb0/host_addr || return 1
+        ln -s functions/rndis.usb0 configs/c.1/ || return 1
+        printf '%s\n' "${dev##*/}" > UDC || return 1
+        iface=$(cat functions/rndis.usb0/ifname) || return 1
+        cd / || true
+    fi
+    return 0
+}
+
+rescue_shell() {
+    echo "psyche: entering RAM rescue mode ($1)"
+    setup_usb_rndis || hold 'USB RNDIS gadget failed'
+    ip address add 172.16.42.1/24 dev "$iface" 2>/dev/null || true
+    ip link set "$iface" up || hold 'cannot bring up RNDIS'
+    echo "psyche: USB RNDIS ($iface) 172.16.42.1/24; SSH keys only"
+    cd /root || hold 'missing root home'
+    dropbear -F -E -s -j -k -P /run/dropbear.pid -p 172.16.42.1:22 -r /etc/dropbear/host_ed25519
+    hold 'dropbear exited'
+}
+
+mount -t devtmpfs devtmpfs /dev || hold 'devtmpfs failed'
+if [ -c /dev/console ]; then exec </dev/console >/dev/console 2>&1; fi
+
+mount -t proc proc /proc || hold 'procfs failed'
+mount -t sysfs sysfs /sys || hold 'sysfs failed'
+mount -t configfs configfs /sys/kernel/config || hold 'configfs failed'
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+mkdir -p /dev/pts /mnt/userdata /newroot
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+ip link set lo up
+
+if grep -qw 'psyche.rescue=1' /proc/cmdline; then
+    rescue_shell "psyche.rescue=1 requested"
+fi
+
+release=$(cat /etc/psyche-kernel-release)
+build_id=$(cat /etc/psyche-kernel-build-id)
+[ "$release" = "$(uname -r)" ] && [ -n "$build_id" ] || rescue_shell "initramfs and kernel do not match"
+tries=0
+while [ "$tries" -lt 30 ]; do
+    userdata=""
+    for info in /sys/class/block/*/uevent; do
+        [ -r "$info" ] && grep -qx 'PARTNAME=userdata' "$info" || continue
+        [ -z "$userdata" ] || rescue_shell "multiple userdata partitions"
+        part=${info%/uevent}
+        userdata="/dev/${part##*/}"
+    done
+    [ -n "$userdata" ] && [ -b "$userdata" ] && break
+    tries=$((tries + 1))
+    sleep 1
+done
+[ -n "$userdata" ] && [ -b "$userdata" ] || rescue_shell "userdata block device not ready"
+
+insmod /lib/modules/f2fs.ko || rescue_shell "kernel F2FS module failed to load"
+
+if ! mount -t f2fs -o rw,noatime "$userdata" /mnt/userdata; then
+    rescue_shell "failed to mount userdata F2FS"
+fi
+
+ROOTFS_IMG="/mnt/userdata/nura/psyche/psyche-rootfs.img"
+if [ ! -f "$ROOTFS_IMG" ] || [ -L "$ROOTFS_IMG" ]; then
+    umount /mnt/userdata 2>/dev/null || true
+    rescue_shell "psyche rootfs not found on userdata"
+fi
+
+if ! losetup /dev/loop0 "$ROOTFS_IMG"; then
+    umount /mnt/userdata 2>/dev/null || true
+    rescue_shell "losetup failed"
+fi
+
+if ! mount -t ext4 -o rw,noatime /dev/loop0 /newroot; then
+    losetup -d /dev/loop0 2>/dev/null || true
+    umount /mnt/userdata 2>/dev/null || true
+    rescue_shell "failed to mount ext4 rootfs image"
+fi
+
+if [ ! -x /newroot/sbin/init ] || [ ! -d "/newroot/lib/modules/$release" ] ||
+    [ "$(cat /newroot/etc/psyche-kernel-build-id 2>/dev/null)" != "$build_id" ]; then
+    umount /newroot 2>/dev/null || true
+    losetup -d /dev/loop0 2>/dev/null || true
+    umount /mnt/userdata 2>/dev/null || true
+    rescue_shell "rootfs init, kernel release, or bundle ID does not match"
+fi
+
+# Pre-create USB RNDIS gadget so usb0 exists as soon as rootfs init runs
+setup_usb_rndis || true
+
+mkdir -p /newroot/mnt/userdata /newroot/dev /newroot/proc /newroot/sys
+mount --move /mnt/userdata /newroot/mnt/userdata 2>/dev/null || true
+umount /dev/pts 2>/dev/null || true
+umount /sys/fs/pstore 2>/dev/null || true
+umount /sys/kernel/config 2>/dev/null || true
+umount /sys 2>/dev/null || true
+umount /proc 2>/dev/null || true
+mount --move /dev /newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
+
+echo "psyche: switching root to $ROOTFS_IMG"
+exec switch_root /newroot /sbin/init
+rescue_shell "switch_root failed"

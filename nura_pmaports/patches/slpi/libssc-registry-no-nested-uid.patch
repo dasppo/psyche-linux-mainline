@@ -1,0 +1,22 @@
+SPDX-License-Identifier: GPL-3.0-or-later
+Changes libssc by Dylan Van Assche: https://codeberg.org/DylanVanAssche/libssc
+
+diff --git a/src/libssc-sensor.c b/src/libssc-sensor.c
+index 5947dba..1970ca0 100644
+--- a/src/libssc-sensor.c
++++ b/src/libssc-sensor.c
+@@ -299,7 +299,13 @@ report_received (SSCClient *self, guint32 msg_id, guint64 uid_high, guint64 uid_
+ 		}
+ 
+ 		/* Intercept requests for service discovery first */
+-		if (suid_msg != NULL && suid_msg->n_uid > 0 && g_strcmp0 (suid_msg->data_type, "registry") == 0) {
++		/*
++		 * Some firmware (SM8250 SLPI) reports the registry SUID
++		 * response with data_type="registry" but no UID in the nested
++		 * response. The outer QMI response already proves the service is
++		 * alive; requiring n_uid here makes every sensor wait forever.
++		 */
++		if (suid_msg != NULL && g_strcmp0 (suid_msg->data_type, "registry") == 0) {
+ 			/* 'registry' sensor found, service available */
+ 			priv->service_available = TRUE;
+ 			ssc_suid_response__free_unpacked (suid_msg, NULL);

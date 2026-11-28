@@ -1,0 +1,383 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Assemble the one Nura/Alpine rootfs without compiling or networking.
+set -euo pipefail
+umask 022
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+overlays="$root/nura_pmaports/rootfs"
+source "$root/tools/slpi_userspace.sh"
+hardware=${PSYCHE_HARDWARE_ROOT:?Set PSYCHE_HARDWARE_ROOT}
+authorized_keys=${PSYCHE_AUTHORIZED_KEYS:?Set PSYCHE_AUTHORIZED_KEYS}
+minirootfs_tgz=${PSYCHE_ALPINE_ROOTFS:?Set PSYCHE_ALPINE_ROOTFS}
+apk_static=${PSYCHE_APK_EXECUTABLE:?Set PSYCHE_APK_EXECUTABLE}
+cache_base=${PSYCHE_APK_CACHE:?Set PSYCHE_APK_CACHE}
+slpi_ssc_apk=${PSYCHE_SSC_APK:?Set PSYCHE_SSC_APK}
+img_size="${PSYCHE_ROOTFS_SIZE:-2560M}"
+if [[ $# == 1 && $1 == --preflight ]]; then
+    preflight=1
+elif [[ $# == 2 ]]; then
+    preflight=0
+    bundle=$1
+    output=$2
+    image="$output/psyche-rootfs.img"
+    release=$(<"$bundle/kernel.release")
+    build_id=$(sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1)
+else
+    echo 'usage: build_mainline_rootfs.sh --preflight | BUNDLE OUTPUT' >&2
+    exit 2
+fi
+
+require_file() { [[ -s "$1" ]] || { printf '[FAIL] Missing input: %s\n' "$1" >&2; exit 1; }; }
+require_file "$authorized_keys"
+require_file "$minirootfs_tgz"
+require_file "$slpi_ssc_apk"
+[[ -x "$apk_static" && -d "$cache_base" ]]
+python3 "$root/tools/rootfs_hardware.py" check "$hardware"
+
+work=$(mktemp -d "${output:-${TMPDIR:-/tmp}}/.rootfs.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+rootfs="$work/rootfs"
+cache="$work/apk"
+mkdir -p "$rootfs" "$cache"
+tar --no-same-owner -xzf "$minirootfs_tgz" -C "$rootfs" --exclude='./dev/*' --exclude='dev/*'
+mkdir -p "$rootfs"/{dev,proc,sys,run,tmp,mnt/userdata,var/empty,etc/runlevels/{sysinit,boot,default,shutdown},etc/local.d,etc/udev/rules.d,usr/local/sbin}
+mkdir -p "$rootfs"/lib/firmware/{qcom/sm8250/xiaomi/psyche,ath11k/QCA6390/hw2.0,qca,cirrus}
+mkdir -p "$rootfs"/usr/local/share/psyche-audio-calib
+mkdir -p "$rootfs"/usr/share/alsa/ucm2/{Xiaomi/psyche,conf.d/sm8250}
+mkdir -p "$rootfs"/etc/NetworkManager/conf.d "$rootfs"/usr/local/share/psyche-wifi-calib
+mkdir -p "$rootfs"/vendor/etc "$rootfs"/mnt/vendor/persist
+chmod 1777 "$rootfs/tmp"
+chmod 0755 "$rootfs/var/empty"
+
+rm -f -- "$rootfs/etc/resolv.conf"
+printf '# Managed by NetworkManager at runtime.\n' > "$rootfs/etc/resolv.conf"
+install -m 0644 "$overlays/apk-repositories" "$rootfs/etc/apk/repositories"
+
+for cache_source in "$cache_base" "${PSYCHE_APK_EXTRA_CACHE:-}"; do
+    [[ -n "$cache_source" ]] || continue
+    [[ -d "$cache_source" ]] || { printf '[FAIL] Missing signed APK cache: %s\n' "$cache_source" >&2; exit 1; }
+    # The first cache supplies the indexes and wins on duplicate filenames.
+    cache_source=$(realpath -- "$cache_source")
+    for cached in "$cache_source"/*; do
+        [[ -f "$cached" ]] || continue
+        name=${cached##*/}
+        [[ -e "$cache/$name" ]] || ln -s -- "$cached" "$cache/$name"
+    done
+done
+mapfile -t packages < "$overlays/camera-packages.txt"
+mapfile -t -O "${#packages[@]}" packages < <(grep -vE '^(#|$)' "$overlays/modem/packages.txt")
+apk=("$apk_static" --no-network --arch aarch64 --root "$rootfs" --keys-dir "$rootfs/etc/apk/keys" --cache-dir "$cache")
+apk_args=(add --no-scripts
+    openrc openssh-server openssh-sftp-server openssh-client \
+    e2fsprogs util-linux iproute2 ca-certificates tzdata bash chrony curl kmod \
+    eudev libdrm-tests mesa-dri-gallium mesa-vulkan-freedreno vulkan-loader mesa-egl mesa-gles \
+    kmscube vulkan-tools v4l-utils evtest \
+    seatd seatd-openrc weston weston-backend-drm weston-shell-desktop weston-terminal font-dejavu \
+    usbutils i2c-tools upower pciutils \
+    dbus dbus-openrc iw wireless-regdb wpa_supplicant wpa_supplicant-openrc \
+    networkmanager networkmanager-wifi networkmanager-bluetooth networkmanager-cli networkmanager-openrc \
+    bluez bluez-openrc bluez-btmgmt \
+    qrtr tqftpserv tqftpserv-openrc hexagonrpcd hexagonrpcd-openrc hexagonrpcd-udev \
+    "$slpi_ssc_apk" sscregistrygen iio-sensor-proxy iio-sensor-proxy-openrc iio-sensor-proxy-udev \
+    alsa-utils alsa-ucm-conf alsa-lib pipewire wireplumber pipewire-alsa pipewire-pulse \
+    libnfc libnfc-tools linuxconsoletools python3 "${packages[@]}")
+"${apk[@]}" "${apk_args[@]}"
+# Validate that the selected overlay can also be installed into the package tree.
+python3 "$root/tools/rootfs_hardware.py" install "$hardware" "$rootfs"
+configure_slpi_userspace "$rootfs" "$overlays/slpi"
+if (( preflight )); then
+    printf '[PASS] Hardware payload and signed APK installation (offline)\n'
+    exit 0
+fi
+test ! -e "$rootfs/lib/modules"
+cp -a -- "$bundle/modules/lib/modules" "$rootfs/lib/"
+install -m 0755 "$bundle/reboot-bootloader" "$rootfs/usr/local/sbin/reboot-bootloader"
+printf '%s\n' "$build_id" > "$rootfs/etc/psyche-kernel-build-id"
+
+install -m 0644 "$root/nura_pmaports/audio/ucm2/Xiaomi/psyche/"{psyche,HiFi}.conf \
+    "$rootfs/usr/share/alsa/ucm2/Xiaomi/psyche/"
+ln -sfn '../../Xiaomi/psyche/psyche.conf' "$rootfs/usr/share/alsa/ucm2/conf.d/sm8250/Xiaomi-12X-psyche.conf"
+
+# Point FastRPC at the board's writable sensor registry.
+install -d -m 0755 "$rootfs/etc/conf.d"
+cat > "$rootfs/etc/conf.d/hexagonrpcd-sdsp" <<'HEXCONF'
+hexagonrpcd_fw_dir="/usr/share/qcom/sm8250/xiaomi/psyche"
+HEXCONF
+
+FAKEROOTDONTTRYCHOWN=1 fakeroot env \
+    ROOT_DIR="$root" \
+    ROOTFS="$rootfs" \
+    AUTHORIZED_KEYS="$authorized_keys" \
+    OUT_IMG="$image" \
+    IMG_SIZE="$img_size" \
+    bash -euo pipefail <<'EOF'
+chown -R 0:0 "$ROOTFS"
+chmod 1777 "$ROOTFS/tmp"
+chmod 0755 "$ROOTFS/var/empty"
+chmod 0640 "$ROOTFS/etc/shadow" 2>/dev/null || true
+
+for u in "sshd:22:/var/empty" "messagebus:101:/dev/null" "fastrpc:103:/var/lib/fastrpc" "chrony:123:/var/lib/chrony"; do
+    IFS=: read -r name uid home <<< "$u"
+    grep -q "^${name}:" "$ROOTFS/etc/group" || printf '%s:x:%s:\n' "$name" "$uid" >> "$ROOTFS/etc/group"
+    grep -q "^${name}:" "$ROOTFS/etc/passwd" || printf '%s:x:%s:%s:%s:%s:/sbin/nologin\n' "$name" "$uid" "$uid" "$name" "$home" >> "$ROOTFS/etc/passwd"
+    grep -q "^${name}:" "$ROOTFS/etc/shadow" || printf '%s:!:19000:0:99999:7:::\n' "$name" >> "$ROOTFS/etc/shadow"
+done
+grep -q "^seat:" "$ROOTFS/etc/group" || printf 'seat:x:102:root\n' >> "$ROOTFS/etc/group"
+grep -q "^plugdev:" "$ROOTFS/etc/group" || printf 'plugdev:x:104:root\n' >> "$ROOTFS/etc/group"
+grep -q '^video:' "$ROOTFS/etc/group" || printf 'video:x:27:root\n' >> "$ROOTFS/etc/group"
+grep -q '^audio:' "$ROOTFS/etc/group" || printf 'audio:x:18:root\n' >> "$ROOTFS/etc/group"
+mkdir -p "$ROOTFS/var/lib/fastrpc" "$ROOTFS/var/lib/chrony" "$ROOTFS/var/log/chrony" "$ROOTFS/run/dbus"
+chown 103:103 "$ROOTFS/var/lib/fastrpc"
+chown -R 103:103 "$ROOTFS/usr/share/qcom/sm8250/xiaomi/psyche/sensors/persist"
+chown 123:123 "$ROOTFS/var/lib/chrony" "$ROOTFS/var/log/chrony"
+
+printf 'xiaomi-psyche\n' > "$ROOTFS/etc/hostname"
+cat > "$ROOTFS/etc/hosts" <<'HOSTS'
+127.0.0.1	localhost xiaomi-psyche
+::1		localhost xiaomi-psyche
+HOSTS
+
+cat > "$ROOTFS/etc/fstab" <<'FSTAB'
+/dev/root	/		ext4	rw,noatime	0 1
+tmpfs		/tmp		tmpfs	nodev,nosuid	0 0
+FSTAB
+
+cat > "$ROOTFS/etc/inittab" <<'INITTAB'
+::sysinit:/sbin/openrc sysinit
+::sysinit:/sbin/openrc boot
+::wait:/sbin/openrc default
+tty1::respawn:/sbin/getty 38400 tty1
+ttyMSM0::respawn:/sbin/getty -L 115200 ttyMSM0 vt100
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/openrc shutdown
+INITTAB
+
+mkdir -p "$ROOTFS/etc/network"
+cat > "$ROOTFS/etc/network/interfaces" <<'NET'
+auto lo
+iface lo inet loopback
+
+auto usb0
+iface usb0 inet static
+	address 172.16.42.1
+	netmask 255.255.255.0
+NET
+
+# Keep NetworkManager off the USB RNDIS debug interface (172.16.42.1)
+cat > "$ROOTFS/etc/NetworkManager/conf.d/10-unmanaged-usb0.conf" <<'NMCONF'
+[keyfile]
+unmanaged-devices=interface-name:usb0
+NMCONF
+
+cat > "$ROOTFS/etc/udev/rules.d/90-psyche-usb0.rules" <<'UDEVUSB'
+ACTION=="add|change", SUBSYSTEM=="net", KERNEL=="usb0", RUN+="/sbin/ip addr replace 172.16.42.1/24 dev usb0", RUN+="/sbin/ip link set usb0 up"
+UDEVUSB
+
+cat > "$ROOTFS/etc/udev/rules.d/10-fastrpc.rules" <<'UDEVRPC'
+KERNEL=="fastrpc-*", GROUP="fastrpc", MODE="0660"
+UDEVRPC
+
+if [[ -f "$ROOTFS/etc/init.d/wpa_supplicant" ]]; then
+    sed -i 's/yesno "{wpa_supplicant_dbus}"/yesno "${wpa_supplicant_dbus}"/' "$ROOTFS/etc/init.d/wpa_supplicant"
+fi
+cat > "$ROOTFS/etc/conf.d/wpa_supplicant" <<'WPACONF'
+wpa_supplicant_dbus="yes"
+wpa_supplicant_args="-u"
+WPACONF
+
+mkdir -p "$ROOTFS/root/.ssh" "$ROOTFS/etc/ssh"
+chmod 0700 "$ROOTFS/root" "$ROOTFS/root/.ssh"
+install -m 0600 "$AUTHORIZED_KEYS" "$ROOTFS/root/.ssh/authorized_keys"
+for t in ed25519 ecdsa rsa; do
+    if [[ ! -f "$ROOTFS/etc/ssh/ssh_host_${t}_key" ]]; then
+        ssh-keygen -q -t "$t" -N '' -f "$ROOTFS/etc/ssh/ssh_host_${t}_key"
+    fi
+done
+if [ ! -s "$ROOTFS/etc/machine-id" ]; then
+    sha256sum "$ROOTFS/etc/ssh/ssh_host_ed25519_key.pub" | cut -c1-32 > "$ROOTFS/etc/machine-id"
+fi
+cat > "$ROOTFS/etc/ssh/sshd_config" <<'SSHD'
+Port 22
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile .ssh/authorized_keys
+Subsystem sftp /usr/lib/ssh/sftp-server
+SSHD
+
+cat > "$ROOTFS/etc/modules" <<'MODS'
+qcom-iris
+qrtr
+qrtr_smd
+qcom_pd_mapper
+MODS
+
+mkdir -p "$ROOTFS/etc/xdg/weston"
+cat > "$ROOTFS/etc/xdg/weston/weston.ini" <<'WESTONINI'
+[core]
+backend=drm-backend.so
+shell=desktop-shell.so
+repaint-window=16
+idle-time=0
+
+[output]
+name=DSI-1
+mode=1080x2400@120
+WESTONINI
+
+cat > "$ROOTFS/usr/local/sbin/start-weston.sh" <<'WESTONSH'
+#!/bin/sh
+set -eu
+mkdir -p /run/user/0
+chmod 0700 /run/user/0
+export XDG_RUNTIME_DIR=/run/user/0
+if [ ! -S /run/seatd.sock ]; then
+    seatd -g root >/tmp/seatd.log 2>&1 &
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -S /run/seatd.sock ] && break
+        sleep 0.2
+    done
+fi
+exec weston --config=/etc/xdg/weston/weston.ini --log=/tmp/weston.log
+WESTONSH
+chmod 0755 "$ROOTFS/usr/local/sbin/start-weston.sh"
+
+# Hard battery overcharge / thermal guard daemon for PM8150B SMB5 + bq27z561
+cat > "$ROOTFS/usr/local/sbin/psyche-charge-guard" <<'GUARD'
+#!/bin/sh
+set -u
+
+MAX_UV="${PSYCHE_GUARD_MAX_UV:-4450000}"
+RECHARGE_UV="${PSYCHE_GUARD_RECHARGE_UV:-4350000}"
+MAX_TEMP_DC="${PSYCHE_GUARD_MAX_TEMP_DC:-450}"
+MIN_TEMP_DC="${PSYCHE_GUARD_MIN_TEMP_DC:-0}"
+POLL_SEC="${PSYCHE_GUARD_POLL_SEC:-2}"
+
+find_psy() {
+    local kind="$1" p
+    for p in /sys/class/power_supply/*; do
+        [ -r "$p/type" ] || continue
+        case "$kind" in
+            fg)
+                if grep -qx 'Battery' "$p/type" && [ -r "$p/voltage_now" ]; then
+                    echo "$p"; return 0
+                fi
+                ;;
+            chg)
+                if [ -w "$p/charge_behaviour" ] && grep -q 'inhibit-charge' "$p/charge_behaviour" 2>/dev/null; then
+                    echo "$p"; return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}
+
+inhibited=0
+while :; do
+    fg=$(find_psy fg || true)
+    chg=$(find_psy chg || true)
+    if [ -n "$fg" ] && [ -n "$chg" ]; then
+        vnow=$(cat "$fg/voltage_now" 2>/dev/null || echo 0)
+        tnow=$(cat "$fg/temp" 2>/dev/null || echo 250)
+        if [ "$vnow" -ge "$MAX_UV" ] || [ "$tnow" -ge "$MAX_TEMP_DC" ] || [ "$tnow" -le "$MIN_TEMP_DC" ]; then
+            if [ "$inhibited" -eq 0 ]; then
+                echo "inhibit-charge" > "$chg/charge_behaviour" 2>/dev/null || true
+                logger -t psyche-charge-guard "INHIBIT charging: vnow=${vnow}uV temp=${tnow}dC (max=${MAX_UV}uV)"
+                inhibited=1
+            fi
+        elif [ "$inhibited" -eq 1 ] && [ "$vnow" -le "$RECHARGE_UV" ] && [ "$tnow" -lt $((MAX_TEMP_DC - 30)) ] && [ "$tnow" -gt $((MIN_TEMP_DC + 30)) ]; then
+            echo "auto" > "$chg/charge_behaviour" 2>/dev/null || true
+            logger -t psyche-charge-guard "RESUME auto charging: vnow=${vnow}uV temp=${tnow}dC"
+            inhibited=0
+        fi
+    fi
+    sleep "$POLL_SEC"
+done
+GUARD
+chmod 0755 "$ROOTFS/usr/local/sbin/psyche-charge-guard"
+
+cat > "$ROOTFS/etc/init.d/psyche-charge-guard" <<'GUARDINIT'
+#!/sbin/openrc-run
+name="psyche-charge-guard"
+description="Xiaomi 12X battery voltage/thermal charge safety guard"
+command="/usr/local/sbin/psyche-charge-guard"
+command_background=true
+pidfile="/run/psyche-charge-guard.pid"
+GUARDINIT
+chmod 0755 "$ROOTFS/etc/init.d/psyche-charge-guard"
+
+cat > "$ROOTFS/etc/local.d/05-psyche-partlabels.start" <<'PARTLBL'
+#!/bin/sh
+mkdir -p /dev/disk/by-partlabel
+for u in /sys/class/block/*/uevent; do
+    [ -r "$u" ] || continue
+    part=$(awk -F= '/^PARTNAME=/{print $2}' "$u")
+    dev=$(awk -F= '/^DEVNAME=/{print $2}' "$u")
+    if [ -n "$part" ] && [ -n "$dev" ] && [ -b "/dev/$dev" ]; then
+        ln -sf "../../$dev" "/dev/disk/by-partlabel/$part"
+    fi
+done
+PARTLBL
+chmod 0755 "$ROOTFS/etc/local.d/05-psyche-partlabels.start"
+
+cat > "$ROOTFS/etc/local.d/10-psyche-firstboot.start" <<'FIRSTBOOT'
+#!/bin/sh
+if [ ! -f /etc/.psyche-firstboot-done ]; then
+    update-ca-certificates >/dev/null 2>&1 || true
+    touch /etc/.psyche-firstboot-done
+fi
+FIRSTBOOT
+chmod 0755 "$ROOTFS/etc/local.d/10-psyche-firstboot.start"
+
+# Persistent deterministic local Bluetooth BD_ADDR for QCA6390 via btmgmt
+cat > "$ROOTFS/etc/local.d/20-psyche-bt-mac.start" <<'BTMAC'
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if command -v btmgmt >/dev/null 2>&1; then
+    seed=$( { cat /etc/machine-id 2>/dev/null || cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null || cat /etc/hostname 2>/dev/null; } | sha256sum | cut -d' ' -f1 )
+    b1=$(printf '%s' "$seed" | cut -c1-2)
+    b2=$(printf '%s' "$seed" | cut -c3-4)
+    b3=$(printf '%s' "$seed" | cut -c5-6)
+    b4=$(printf '%s' "$seed" | cut -c7-8)
+    b5=$(printf '%s' "$seed" | cut -c9-10)
+    mac="02:${b1}:${b2}:${b3}:${b4}:${b5}"
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if btmgmt --index 0 info >/dev/null 2>&1; then
+            break
+        fi
+        i=$((i + 1))
+        sleep 0.5
+    done
+    btmgmt --index 0 power off >/dev/null 2>&1 || true
+    btmgmt --index 0 public-addr "$mac" >/dev/null 2>&1 || true
+    btmgmt --index 0 power on >/dev/null 2>&1 || true
+fi
+BTMAC
+chmod 0755 "$ROOTFS/etc/local.d/20-psyche-bt-mac.start"
+
+install -m 0755 "$ROOT_DIR/nura_pmaports/device/testing/device-xiaomi-psyche/90-psyche-rtc-sanity.sh" \
+    "$ROOTFS/etc/local.d/90-psyche-rtc-sanity.start"
+printf 'Xiaomi 12X (psyche / SM8250-AC) - Nura/Alpine Mainline Linux 7.2\n' > "$ROOTFS/etc/motd"
+
+enable_svc() {
+    local lvl=$1 svc=$2
+    if [[ -e "$ROOTFS/etc/init.d/$svc" ]]; then
+        ln -sf "/etc/init.d/$svc" "$ROOTFS/etc/runlevels/$lvl/$svc"
+    fi
+}
+for s in devfs dmesg udev udev-trigger hwdrivers; do enable_svc sysinit "$s"; done
+for s in modules sysctl hostname bootmisc syslog; do enable_svc boot "$s"; done
+for s in local networking sshd chronyd dbus seatd psyche-charge-guard bluetooth tqftpserv hexagonrpcd-sdsp iio-sensor-proxy wpa_supplicant networkmanager; do enable_svc default "$s"; done
+for s in mount-ro killprocs savecache; do enable_svc shutdown "$s"; done
+
+python3 "$ROOT_DIR/tools/install_modem_quarantine.py" "$ROOTFS"
+mkfs.ext4 -q -F -b 4096 -L nura-psyche -d "$ROOTFS" "$OUT_IMG" "$IMG_SIZE"
+EOF
+
+e2fsck -fn "$image"
+python3 "$root/tools/audit_mainline_rootfs.py" "$image" "$bundle" "$hardware"
+chmod 0600 "$image"

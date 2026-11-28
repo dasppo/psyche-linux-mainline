@@ -1,0 +1,211 @@
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -11,12 +11,15 @@
+ #include <linux/soundwire/sdw.h>
+ #include <sound/jack.h>
+ #include <linux/input-event-codes.h>
++#include <sound/cs35l41.h>
+ #include "qdsp6/q6afe.h"
+ #include "common.h"
+ #include "usb_offload_utils.h"
+ #include "sdw.h"
+ 
+ #define MI2S_BCLK_RATE		1536000
++#define TDM_BCLK_RATE		1536000
++#define PSYCHE_TDM_SLOTS	2
+ 
+ struct sm8250_snd_data {
+ 	bool stream_prepared[AFE_PORT_MAX];
+@@ -26,6 +29,7 @@
+ 	bool usb_offload_jack_setup;
+ 	struct snd_soc_jack dp_jack;
+ 	bool jack_setup;
++	int tert_tdm_clk_count;
+ };
+ 
+ static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
+@@ -71,13 +75,110 @@
+ 	return 0;
+ }
+ 
++static int sm8250_tdm_snd_hw_params(struct snd_pcm_substream *substream,
++				    struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai;
++	static const unsigned int slot_map_16[PSYCHE_TDM_SLOTS] = { 0, 2 };
++	static const unsigned int slot_map_32[PSYCHE_TDM_SLOTS] = { 0, 4 };
++	const unsigned int *slot_map;
++	unsigned int channels = params_channels(params);
++	unsigned int slot_width;
++	int ret, j;
++
++	switch (params_format(params)) {
++	case SNDRV_PCM_FORMAT_S16_LE:
++		slot_width = 16;
++		slot_map = slot_map_16;
++		break;
++	case SNDRV_PCM_FORMAT_S24_LE:
++	case SNDRV_PCM_FORMAT_S32_LE:
++		slot_width = 32;
++		slot_map = slot_map_32;
++		break;
++	default:
++		dev_err(rtd->dev, "%s: invalid format 0x%x\n",
++			__func__, params_format(params));
++		return -EINVAL;
++	}
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0, 0x3,
++					       PSYCHE_TDM_SLOTS, slot_width);
++		if (ret < 0)
++			return ret;
++
++		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL,
++						  min_t(unsigned int, channels, PSYCHE_TDM_SLOTS),
++						  slot_map);
++		if (ret < 0)
++			return ret;
++	} else {
++		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0x3, 0,
++					       PSYCHE_TDM_SLOTS, slot_width);
++		if (ret < 0)
++			return ret;
++
++		ret = snd_soc_dai_set_channel_map(cpu_dai,
++						  min_t(unsigned int, channels, PSYCHE_TDM_SLOTS),
++						  slot_map, 0, NULL);
++		if (ret < 0)
++			return ret;
++	}
++
++	for_each_rtd_codec_dais(rtd, j, codec_dai) {
++		const char *prefix = codec_dai->component->name_prefix;
++		unsigned int amp_rx_slot = 0;
++		unsigned int amp_tx_slot = 0;
++
++		if (prefix && !strcmp(prefix, "SPK")) {
++			amp_rx_slot = 1;
++			amp_tx_slot = 1;
++		} else if (prefix && !strcmp(prefix, "RCV")) {
++			amp_rx_slot = 0;
++			amp_tx_slot = 0;
++		} else {
++			continue;
++		}
++
++		ret = snd_soc_dai_set_channel_map(codec_dai, 1, &amp_tx_slot,
++						  1, &amp_rx_slot);
++		if (ret < 0 && ret != -ENOTSUPP) {
++			dev_err(rtd->dev, "%s TDM channel map err: %d\n",
++				prefix, ret);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
++				struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++
++	switch (cpu_dai->id) {
++	case TERTIARY_TDM_RX_0:
++	case TERTIARY_TDM_TX_0:
++		return sm8250_tdm_snd_hw_params(substream, params);
++	default:
++		return 0;
++	}
++}
++
+ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
+ {
+ 	unsigned int fmt = SND_SOC_DAIFMT_BP_FP;
+ 	unsigned int codec_dai_fmt = SND_SOC_DAIFMT_BC_FC;
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	int j, ret;
+ 
+ 	switch (cpu_dai->id) {
+ 	case PRIMARY_MI2S_RX:
+@@ -112,6 +213,38 @@
+ 		snd_soc_dai_set_fmt(cpu_dai, fmt);
+ 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+ 		break;
++	case TERTIARY_TDM_RX_0:
++	case TERTIARY_TDM_TX_0:
++		if (++(data->tert_tdm_clk_count) == 1) {
++			snd_soc_dai_set_sysclk(cpu_dai,
++				Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
++				TDM_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
++		}
++
++		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_DSP_A;
++		for_each_rtd_codec_dais(rtd, j, codec_dai) {
++			ret = snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
++			if (ret < 0 && ret != -ENOTSUPP) {
++				dev_err(rtd->dev, "TDM codec fmt err: %d\n", ret);
++				return ret;
++			}
++
++			ret = snd_soc_component_set_sysclk(codec_dai->component,
++				CS35L41_CLKID_SCLK, 0, TDM_BCLK_RATE,
++				SND_SOC_CLOCK_IN);
++			if (ret < 0 && ret != -ENOTSUPP) {
++				dev_err(rtd->dev, "TDM component sysclk err: %d\n", ret);
++				return ret;
++			}
++
++			ret = snd_soc_dai_set_sysclk(codec_dai, 0,
++				TDM_BCLK_RATE, SND_SOC_CLOCK_IN);
++			if (ret < 0 && ret != -ENOTSUPP) {
++				dev_err(rtd->dev, "TDM dai sysclk err: %d\n", ret);
++				return ret;
++			}
++		}
++		break;
+ 	default:
+ 		break;
+ 	}
+@@ -119,6 +252,24 @@
+ 	return qcom_snd_sdw_startup(substream);
+ }
+ 
++static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++
++	if ((cpu_dai->id == TERTIARY_TDM_RX_0 ||
++	     cpu_dai->id == TERTIARY_TDM_TX_0) &&
++	    data->tert_tdm_clk_count > 0 &&
++	    --(data->tert_tdm_clk_count) == 0) {
++		snd_soc_dai_set_sysclk(cpu_dai,
++			Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
++			0, SNDRV_PCM_STREAM_PLAYBACK);
++	}
++
++	qcom_snd_sdw_shutdown(substream);
++}
++
+ static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+@@ -139,7 +290,8 @@
+ 
+ static const struct snd_soc_ops sm8250_be_ops = {
+ 	.startup = sm8250_snd_startup,
+-	.shutdown = qcom_snd_sdw_shutdown,
++	.shutdown = sm8250_snd_shutdown,
++	.hw_params = sm8250_snd_hw_params,
+ 	.hw_free = sm8250_snd_hw_free,
+ 	.prepare = sm8250_snd_prepare,
+ };
