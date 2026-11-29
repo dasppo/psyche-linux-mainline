@@ -27,7 +27,7 @@ gzip -dc "$work/unpacked/kernel" | cmp "$bundle/Image" -
 cmp "$ramdisk" "$work/unpacked/ramdisk"
 python3 "$root/tools/validate_board_boot.py" --dtb "$work/unpacked/dtb" --dtbo "$dtbo"
 
-read_cpio() { gzip -dc "$work/unpacked/ramdisk" | cpio --quiet -i --to-stdout "./$1"; }
+read_cpio() { gzip -dc "$work/unpacked/ramdisk" | cpio --quiet -i --to-stdout "$1"; }
 read_cpio init | cmp "$root/kernel/initramfs/init" -
 read_cpio usr/lib/modules/f2fs.ko | cmp "$bundle/modules/lib/modules/$release/kernel/fs/f2fs/f2fs.ko" -
 read_cpio etc/psyche-kernel-release | cmp "$bundle/kernel.release" -
