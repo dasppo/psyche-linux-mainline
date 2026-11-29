@@ -1,0 +1,24 @@
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1599,6 +1599,12 @@
+ 	.ops = &ops_1_9_0,
+ };
+ 
++/* SM8250 root complexes do not support ASPM L0s. */
++static const struct qcom_pcie_cfg cfg_sm8250 = {
++	.ops = &ops_1_9_0,
++	.no_l0s = true,
++};
++
+ static const struct qcom_pcie_cfg cfg_1_34_0 = {
+ 	.ops = &ops_1_9_0,
+ 	.override_no_snoop = true,
+@@ -2349,7 +2355,7 @@
+ 	{ .compatible = "qcom,pcie-sdm845", .data = &cfg_2_7_0 },
+ 	{ .compatible = "qcom,pcie-sdx55", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8150", .data = &cfg_1_9_0 },
+-	{ .compatible = "qcom,pcie-sm8250", .data = &cfg_1_9_0 },
++	{ .compatible = "qcom,pcie-sm8250", .data = &cfg_sm8250 },
+ 	{ .compatible = "qcom,pcie-sm8350", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8450-pcie0", .data = &cfg_1_9_0 },
+ 	{ .compatible = "qcom,pcie-sm8450-pcie1", .data = &cfg_1_9_0 },
