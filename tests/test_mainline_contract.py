@@ -17,7 +17,8 @@ from verify_kernel_bundle import TOP, file_digest, verify_manifest
 class MainlineContract(unittest.TestCase):
     def test_only_one_board_and_config(self):
         self.assertEqual([p.name for p in (ROOT / "kernel/dts").glob("*.dts")], ["sm8250-xiaomi-psyche.dts"])
-        self.assertEqual([p.name for p in (ROOT / "kernel/configs").glob("*.fragment")], ["psyche.fragment"])
+        self.assertEqual(sorted(p.name for p in (ROOT / "kernel/configs").glob("*.fragment")),
+                         ["psyche-diag.fragment", "psyche.fragment"])
         makefile = (ROOT / "Makefile").read_text()
         self.assertEqual(makefile.count('$(KBUILD) Image modules'), 1)
 
@@ -44,6 +45,12 @@ class MainlineContract(unittest.TestCase):
 
     def test_modem_sbl1_is_a_required_private_input(self):
         self.assertIn("lib/firmware/qcom/sdx55m/sbl1.mbn", REQUIRED_FILES)
+
+    def test_mhi_debug_is_diagnostic_only(self):
+        base = settings(ROOT / "kernel/configs/psyche.fragment")
+        diag = settings(ROOT / "kernel/configs/psyche-diag.fragment")
+        self.assertEqual(base["CONFIG_MHI_BUS_DEBUG"], "n")
+        self.assertEqual(diag["CONFIG_MHI_BUS_DEBUG"], "y")
 
     def test_assembly_is_offline(self):
         for name in ("assemble_mainline", "build_mainline_rootfs", "build_mainline_initramfs", "pack_mainline_boot"):

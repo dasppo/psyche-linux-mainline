@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Diagnostic-only MHI state and ring visibility. Not applied by default.
+CONFIG_MHI_BUS_DEBUG=y

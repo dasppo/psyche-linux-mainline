@@ -14,6 +14,7 @@ export PYTHONDONTWRITEBYTECODE := 1
 
 BOARD := sm8250-xiaomi-psyche
 FRAGMENT := $(CURDIR)/kernel/configs/psyche.fragment
+EXTRA_FRAGMENT ?=
 KBUILD = $(MAKE) -C "$(KERNEL_SRC)" O="$(KBUILD_OUT)" ARCH=arm64 CROSS_COMPILE="$(CROSS_COMPILE)" LOCALVERSION=
 
 .PHONY: help preflight stage-kernel kernel-bundle assembly-preflight assemble
@@ -41,10 +42,19 @@ stage-kernel:
 kernel-bundle: preflight stage-kernel
 	@mkdir -p "$(KBUILD_OUT)"
 	+$(KBUILD) defconfig
-	@cd "$(KERNEL_SRC)" && ARCH=arm64 CROSS_COMPILE="$(CROSS_COMPILE)" \
-	  bash scripts/kconfig/merge_config.sh -m -O "$(KBUILD_OUT)" "$(KBUILD_OUT)/.config" "$(FRAGMENT)"
+	@if [[ -n "$(EXTRA_FRAGMENT)" ]]; then \
+	  extra="$(abspath $(EXTRA_FRAGMENT))"; \
+	  cd "$(KERNEL_SRC)" && ARCH=arm64 CROSS_COMPILE="$(CROSS_COMPILE)" \
+	    bash scripts/kconfig/merge_config.sh -m -O "$(KBUILD_OUT)" "$(KBUILD_OUT)/.config" "$(FRAGMENT)" "$$extra"; \
+	else \
+	  cd "$(KERNEL_SRC)" && ARCH=arm64 CROSS_COMPILE="$(CROSS_COMPILE)" \
+	    bash scripts/kconfig/merge_config.sh -m -O "$(KBUILD_OUT)" "$(KBUILD_OUT)/.config" "$(FRAGMENT)"; \
+	fi
 	+$(KBUILD) olddefconfig
 	@$(PYTHON) tools/check_kernel_config.py "$(FRAGMENT)" "$(KBUILD_OUT)/.config"
+	@if [[ -n "$(EXTRA_FRAGMENT)" ]]; then \
+	  $(PYTHON) tools/check_kernel_config.py "$(abspath $(EXTRA_FRAGMENT))" "$(KBUILD_OUT)/.config"; \
+	fi
 	+$(KBUILD) qcom/$(BOARD).dtb
 	@$(PYTHON) tools/audit_mainline_dtb.py "$(KBUILD_OUT)/arch/arm64/boot/dts/qcom/$(BOARD).dtb"
 	+$(KBUILD) Image modules
