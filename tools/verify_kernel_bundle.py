@@ -56,13 +56,16 @@ def verify_manifest(bundle):
     return file_digest(manifest)
 
 
-def audit(bundle):
+def audit(bundle, extra_config=None):
     build_id = verify_manifest(bundle)
     release = (bundle / "kernel.release").read_text().strip()
     require(release == "7.2.0-psyche", f"Unexpected kernel release: {release}")
     require(re.fullmatch(r"[0-9a-f]{40}\n", (bundle / "source.commit").read_text()), "Invalid source commit")
     config = settings(bundle / ".config")
-    for key, value in settings(ROOT / "kernel/configs/psyche.fragment").items():
+    expected = settings(ROOT / "kernel/configs/psyche.fragment")
+    if extra_config:
+        expected.update(settings(extra_config))
+    for key, value in expected.items():
         require(config.get(key, "n") == value, f"Bundle .config mismatch: {key}")
     with (bundle / "Image").open("rb") as image:
         image.seek(0x38)
@@ -87,9 +90,10 @@ def audit(bundle):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
+    parser.add_argument("--extra-config", type=Path)
     args = parser.parse_args()
     try:
-        audit(args.bundle)
+        audit(args.bundle, args.extra_config)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"[FAIL] {exc}\n")
 

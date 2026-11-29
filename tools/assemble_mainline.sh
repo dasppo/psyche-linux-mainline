@@ -19,7 +19,11 @@ final="$parent/$(basename -- "$2")"
 work=$(mktemp -d "$parent/.assemble.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
-python3 "$root/tools/verify_kernel_bundle.py" "$bundle"
+if [[ -n "${EXTRA_CONFIG:-}" ]]; then
+    python3 "$root/tools/verify_kernel_bundle.py" --extra-config "$EXTRA_CONFIG" "$bundle"
+else
+    python3 "$root/tools/verify_kernel_bundle.py" "$bundle"
+fi
 python3 "$root/tools/audit_mainline_dtb.py" "$bundle/sm8250-xiaomi-psyche.dtb"
 bash "$root/tools/build_mainline_initramfs.sh" "$bundle" "$work"
 bash "$root/tools/pack_mainline_boot.sh" "$bundle" "$work"

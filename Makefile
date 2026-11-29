@@ -62,7 +62,11 @@ kernel-bundle: preflight stage-kernel
 	@mkdir -- "$(BUNDLE)"
 	+$(KBUILD) INSTALL_MOD_PATH="$(BUNDLE)/modules" INSTALL_MOD_STRIP=1 modules_install
 	@bash tools/export_kernel_bundle.sh "$(KBUILD_OUT)" "$(BUNDLE)" "$${GITHUB_SHA:-$$(git rev-parse HEAD)}" "$(CROSS_COMPILE)gcc"
-	@$(PYTHON) tools/verify_kernel_bundle.py "$(BUNDLE)"
+	@if [[ -n "$(EXTRA_FRAGMENT)" ]]; then \
+	  $(PYTHON) tools/verify_kernel_bundle.py --extra-config "$(abspath $(EXTRA_FRAGMENT))" "$(BUNDLE)"; \
+	else \
+	  $(PYTHON) tools/verify_kernel_bundle.py "$(BUNDLE)"; \
+	fi
 
 assembly-preflight:
 	@bash tools/build_mainline_rootfs.sh --preflight
