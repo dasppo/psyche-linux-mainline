@@ -18,6 +18,7 @@ AUDIO_FILES = tuple(f'{CIRRUS_ROOT}/cs35l41-dsp1-spk-prot-xiaomi-psyche-{amp}.{e
 REQUIRED_FILES = (*SENSOR_PROGRAMS, *PAS_FILES, *AUDIO_FILES,
                   f'{ATH_ROOT}/board.bin', f'{ATH_ROOT}/amss.bin', f'{ATH_ROOT}/m3.bin',
                   'lib/firmware/qcom/a650_sqe.fw', 'lib/firmware/qcom/a650_gmu.bin',
+                  'lib/firmware/qcom/sdx55m/sbl1.mbn',
                   'lib/firmware/qca/htbtfw20.tlv', 'lib/firmware/qca/htnv20.bin',
                   f'{SENSOR_SUBDIR}/sns_reg.conf', f'{SENSOR_SUBDIR}/persist/registry/sns_reg_version')
 REQUIRED_DIRS = (f'{SENSOR_SUBDIR}/config', f'{SENSOR_SUBDIR}/persist/registry/registry')

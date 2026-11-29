@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from audit_mainline_rootfs import ROOTFS_PATH
 from check_kernel_config import settings
+from rootfs_hardware import REQUIRED_FILES
 from verify_kernel_bundle import TOP, file_digest, verify_manifest
 
 
@@ -40,6 +41,9 @@ class MainlineContract(unittest.TestCase):
         self.assertIn('PARTNAME=userdata', init)
         self.assertIn('/newroot/etc/psyche-kernel-build-id', init)
         self.assertNotIn('.img.new', init)
+
+    def test_modem_sbl1_is_a_required_private_input(self):
+        self.assertIn("lib/firmware/qcom/sdx55m/sbl1.mbn", REQUIRED_FILES)
 
     def test_assembly_is_offline(self):
         for name in ("assemble_mainline", "build_mainline_rootfs", "build_mainline_initramfs", "pack_mainline_boot"):
