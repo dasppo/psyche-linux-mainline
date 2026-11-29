@@ -20,8 +20,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('fragment', type=Path)
     parser.add_argument('effective', type=Path)
+    parser.add_argument('--override', type=Path)
     args = parser.parse_args()
     desired = settings(args.fragment)
+    if args.override:
+        desired.update(settings(args.override))
     actual = settings(args.effective)
     if not desired or not actual:
         parser.error('empty configuration')

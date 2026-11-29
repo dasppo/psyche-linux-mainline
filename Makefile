@@ -51,9 +51,10 @@ kernel-bundle: preflight stage-kernel
 	    bash scripts/kconfig/merge_config.sh -m -O "$(KBUILD_OUT)" "$(KBUILD_OUT)/.config" "$(FRAGMENT)"; \
 	fi
 	+$(KBUILD) olddefconfig
-	@$(PYTHON) tools/check_kernel_config.py "$(FRAGMENT)" "$(KBUILD_OUT)/.config"
 	@if [[ -n "$(EXTRA_FRAGMENT)" ]]; then \
-	  $(PYTHON) tools/check_kernel_config.py "$(abspath $(EXTRA_FRAGMENT))" "$(KBUILD_OUT)/.config"; \
+	  $(PYTHON) tools/check_kernel_config.py --override "$(abspath $(EXTRA_FRAGMENT))" "$(FRAGMENT)" "$(KBUILD_OUT)/.config"; \
+	else \
+	  $(PYTHON) tools/check_kernel_config.py "$(FRAGMENT)" "$(KBUILD_OUT)/.config"; \
 	fi
 	+$(KBUILD) qcom/$(BOARD).dtb
 	@$(PYTHON) tools/audit_mainline_dtb.py "$(KBUILD_OUT)/arch/arm64/boot/dts/qcom/$(BOARD).dtb"

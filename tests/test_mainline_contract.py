@@ -51,6 +51,9 @@ class MainlineContract(unittest.TestCase):
         diag = settings(ROOT / "kernel/configs/psyche-diag.fragment")
         self.assertEqual(base["CONFIG_MHI_BUS_DEBUG"], "n")
         self.assertEqual(diag["CONFIG_MHI_BUS_DEBUG"], "y")
+        merged = dict(base)
+        merged.update(diag)
+        self.assertEqual(merged["CONFIG_MHI_BUS_DEBUG"], "y")
 
     def test_assembly_is_offline(self):
         for name in ("assemble_mainline", "build_mainline_rootfs", "build_mainline_initramfs", "pack_mainline_boot"):
