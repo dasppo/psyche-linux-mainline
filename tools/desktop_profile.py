@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Validate and describe the supported desktop rootfs profiles."""
+import argparse
+import json
+import re
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILE_ROOT = ROOT / "nura_pmaports/rootfs/desktops"
+DEFAULT_DESKTOP = "kde"
+PROFILES = {
+    "kde": {
+        "label": "KDE Plasma",
+        "session": "plasma.desktop",
+        "display_manager": "sddm",
+        "service": "sddm",
+        "rootfs_size": "4608M",
+    },
+    "xfce": {
+        "label": "Xfce",
+        "session": "xfce.desktop",
+        "display_manager": "lightdm",
+        "service": "lightdm",
+        "rootfs_size": "3584M",
+    },
+    "gnome": {
+        "label": "GNOME",
+        "session": "gnome.desktop",
+        "display_manager": "gdm",
+        "service": "gdm",
+        "rootfs_size": "4608M",
+    },
+}
+PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+_.-]*")
+SERVICE_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+
+
+def _lines(path):
+    return [line.strip() for line in path.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+
+
+def validate(name):
+    if name not in PROFILES:
+        raise ValueError(f"unsupported desktop {name!r}; choose from {', '.join(PROFILES)}")
+    directory = PROFILE_ROOT / name
+    packages = _lines(directory / "packages.txt")
+    services = _lines(directory / "services.txt")
+    if not packages or len(packages) != len(set(packages)):
+        raise ValueError(f"{name}: package list is empty or contains duplicates")
+    if not services or len(services) != len(set(services)):
+        raise ValueError(f"{name}: service list is empty or contains duplicates")
+    for package in packages:
+        if not PACKAGE_RE.fullmatch(package):
+            raise ValueError(f"{name}: invalid package name {package!r}")
+    for service in services:
+        if not SERVICE_RE.fullmatch(service):
+            raise ValueError(f"{name}: invalid service name {service!r}")
+    profile = profile_data(name)
+    if profile["service"] not in services:
+        raise ValueError(f"{name}: display manager service is missing from services.txt")
+    return profile
+
+
+def profile_data(name):
+    if name not in PROFILES:
+        raise ValueError(f"unsupported desktop {name!r}; choose from {', '.join(PROFILES)}")
+    return {"desktop": name, **PROFILES[name]}
+
+
+def packages(name):
+    validate(name)
+    return _lines(PROFILE_ROOT / name / "packages.txt")
+
+
+def services(name):
+    validate(name)
+    return _lines(PROFILE_ROOT / name / "services.txt")
+
+
+def manifest(name):
+    profile = validate(name)
+    return {
+        "schema": 1,
+        "desktop": name,
+        "label": profile["label"],
+        "session": profile["session"],
+        "display_manager": profile["display_manager"],
+        "service": profile["service"],
+        "rootfs_size": profile["rootfs_size"],
+        "packages": packages(name),
+        "services": services(name),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("validate", "packages", "services", "property", "manifest"))
+    parser.add_argument("desktop", choices=tuple(PROFILES))
+    parser.add_argument("argument", nargs="?")
+    args = parser.parse_args()
+    try:
+        if args.command == "validate":
+            if args.argument is not None:
+                parser.error("validate takes only DESKTOP")
+            profile = validate(args.desktop)
+            print(f"[PASS] Desktop profile: {profile['label']} ({args.desktop})")
+        elif args.command == "packages":
+            if args.argument is not None:
+                parser.error("packages takes only DESKTOP")
+            print("\n".join(packages(args.desktop)))
+        elif args.command == "services":
+            if args.argument is not None:
+                parser.error("services takes only DESKTOP")
+            print("\n".join(services(args.desktop)))
+        elif args.command == "property":
+            allowed = {"rootfs_size", "session", "display_manager", "service"}
+            if args.argument not in allowed:
+                parser.error("property requires one of: rootfs_size, session, display_manager, service")
+            print(profile_data(args.desktop)[args.argument])
+        else:
+            if not args.argument:
+                parser.error("manifest requires OUTPUT")
+            output = Path(args.argument)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps(manifest(args.desktop), indent=2, sort_keys=True) + "\n")
+            print(output)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"[FAIL] {error}\n")
+
+
+if __name__ == "__main__":
+    main()

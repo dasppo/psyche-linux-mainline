@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -42,19 +45,148 @@ class HardwareKeyContract(unittest.TestCase):
             "SPK Digital PCM Volume"), 1)
         config = keyd["parse_config"](
             "long_press_ms=2500\nvolume_step_percent=4\n"
-            "power_long_command=/sbin/poweroff\nsession_lock_command=\n"
+            "power_long_command=/sbin/poweroff\n"
+            "session_lock_command=\nmode_switch_command=/sbin/mode-switch\n"
         )
         self.assertEqual(config["long_press_ms"], 2500)
         self.assertEqual(config["volume_step_percent"], 4)
+        self.assertEqual(config["mode_switch_command"], "/sbin/mode-switch")
+
+    def test_mode_switch_gesture_order_and_timing(self):
+        keyd = load_keyd()
+        gesture_type = keyd["ModeSwitchGesture"]
+        up = keyd["KEY_VOLUMEUP"]
+        down = keyd["KEY_VOLUMEDOWN"]
+
+        gesture = gesture_type()
+        for now in (0.0, 1.0, 2.0):
+            self.assertEqual(gesture.volume_press(up, now), "progress")
+        for now in (3.0, 4.0):
+            self.assertEqual(gesture.volume_press(down, now), "progress")
+        self.assertEqual(gesture.volume_press(down, 5.0), "armed")
+        self.assertTrue(gesture.consume_power(8.0))
+
+        gesture = gesture_type()
+        gesture.volume_press(up, 0.0)
+        self.assertEqual(gesture.volume_press(up, 1.001), "progress")
+        self.assertEqual(gesture.position, 1)
+
+        gesture = gesture_type()
+        gesture.volume_press(up, 0.0)
+        self.assertEqual(gesture.volume_press(down, 1.0), "reset")
+        self.assertEqual(gesture.position, 0)
+
+    def test_backlight_toggle_restores_the_saved_brightness(self):
+        keyd = load_keyd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "backlight"
+            device = root / "panel0"
+            device.mkdir(parents=True)
+            brightness = device / "brightness"
+            brightness.write_text("2048\n")
+            backlight = keyd["BacklightController"](root)
+            self.assertEqual(backlight.toggle(), "off")
+            self.assertEqual(brightness.read_text(), "0\n")
+            self.assertEqual(backlight.toggle(), "on")
+            self.assertEqual(brightness.read_text(), "2048\n")
+
+    def test_mode_switch_power_window_requires_power_inside_three_seconds(self):
+        keyd = load_keyd()
+        gesture_type = keyd["ModeSwitchGesture"]
+        up = keyd["KEY_VOLUMEUP"]
+        down = keyd["KEY_VOLUMEDOWN"]
+
+        gesture = gesture_type()
+        for now in (0.0, 0.5, 1.0):
+            gesture.volume_press(up, now)
+        for now in (1.5, 2.0):
+            gesture.volume_press(down, now)
+        self.assertEqual(gesture.volume_press(down, 2.5), "armed")
+        self.assertEqual(gesture.expire(5.5001), "power")
+        self.assertFalse(gesture.consume_power(5.5002))
+
+        gesture = gesture_type()
+        gesture.volume_press(up, 0.0)
+        self.assertEqual(gesture.expire(1.0001), "volume")
+
+    def test_key_daemon_runs_mode_switch_only_for_power_inside_window(self):
+        keyd = load_keyd()
+        config = keyd["parse_config"]("mode_switch_command=/run/mode-switch\n")
+        daemon = keyd["KeyDaemon"](config)
+        volume_calls = []
+        daemon.volume.adjust = lambda direction: volume_calls.append(direction) or True
+        actions = []
+        keyd["run_command"] = lambda line, **kwargs: actions.append(line) or True
+        keyd["toggle_display"] = lambda config, backlight=None: actions.append("display")
+
+        up = keyd["KEY_VOLUMEUP"]
+        down = keyd["KEY_VOLUMEDOWN"]
+        for now in (0.0, 0.5, 1.0):
+            daemon._volume_event(up, 1, now)
+        for now in (1.5, 2.0):
+            daemon._volume_event(down, 1, now)
+        daemon._volume_event(down, 1, 2.5)
+        daemon._volume_event(down, 2, 2.75)
+        self.assertEqual(volume_calls, [1, 1, 1, -1, -1, -1, -1])
+        self.assertEqual(actions, [])
+        daemon._power_event(1, 4.0)
+        daemon._power_event(0, 4.1)
+        self.assertEqual(volume_calls, [1, 1, 1, -1, -1, -1, -1])
+        self.assertEqual(actions, ["/run/mode-switch"])
+
+    def test_session_switch_toggles_service_and_virtual_terminals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state = base / "state"
+            state.mkdir()
+            bindir = base / "bin"
+            bindir.mkdir()
+            rc_service = bindir / "rc-service"
+            rc_service.write_text(
+                "#!/bin/sh\n"
+                "case \"$1 $2\" in\n"
+                "  \"sddm status\") [ -f \"$FAKE_STATE/running\" ] ;;\n"
+                "  \"sddm start\") : > \"$FAKE_STATE/running\"; printf 'start\\n' >> \"$FAKE_STATE/log\" ;;\n"
+                "  \"sddm stop\") rm -f \"$FAKE_STATE/running\"; printf 'stop\\n' >> \"$FAKE_STATE/log\" ;;\n"
+                "  *) exit 2 ;;\n"
+                "esac\n"
+            )
+            desktop_conf = base / "psyche-desktop.conf"
+            desktop_conf.write_text("desktop=kde\nsession=plasma.desktop\ndisplay_manager=sddm\nservice=sddm\n")
+            chvt = bindir / "chvt"
+            chvt.write_text(
+                "#!/bin/sh\n"
+                "printf 'chvt %s\\n' \"$1\" >> \"$FAKE_STATE/log\"\n"
+            )
+            rc_service.chmod(0o755)
+            chvt.chmod(0o755)
+            env = dict(os.environ, PATH=f"{bindir}:/usr/bin:/bin", FAKE_STATE=str(state),
+                       PSYCHE_DESKTOP_CONFIG=str(desktop_conf))
+            switch = ROOT / "nura_pmaports/rootfs/input/usr/local/sbin/psyche-session-switch"
+
+            subprocess.run([str(switch), "toggle"], env=env, check=True)
+            self.assertTrue((state / "running").exists())
+            subprocess.run([str(switch), "toggle"], env=env, check=True)
+            self.assertFalse((state / "running").exists())
+            self.assertEqual((state / "log").read_text().splitlines(),
+                             ["chvt 2", "start", "chvt 2", "stop", "chvt 1"])
 
     def test_key_daemon_is_installed_and_enabled(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         service = (ROOT / "nura_pmaports/rootfs/input/etc/init.d/psyche-keyd").read_text()
+        switch = (ROOT / "nura_pmaports/rootfs/input/usr/local/sbin/psyche-session-switch").read_text()
         keyd = KEYD.read_text()
         self.assertIn("psyche-keyd", build)
+        self.assertIn("psyche-session-switch", build)
+        self.assertIn("desktop_profile.py", build)
         self.assertIn("enable_svc default", build)
         self.assertIn("command_background=true", service)
         self.assertIn('pidfile="/run/psyche-keyd.pid"', service)
+        self.assertIn("rc-service", switch)
+        self.assertIn("chvt", switch)
+        self.assertIn('SERVICE=$(sed -n \'s/^service=//p\'', switch)
+        self.assertIn("mode_switch_command", keyd)
+        subprocess.run(["sh", "-n", str(ROOT / "nura_pmaports/rootfs/input/usr/local/sbin/psyche-session-switch")], check=True)
         self.assertIn("EVIOCGRAB", keyd)
         self.assertIn("SAFE_ALSA_CONTROLS", keyd)
         self.assertIn("session_lock_command", keyd)

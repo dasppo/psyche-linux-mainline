@@ -19,9 +19,9 @@ The PM8150B driver retains Teguh Sobirin's copyright notice.
 ## Standalone tools, tests and build orchestration
 
 Files marked `GPL-3.0-only`, including standalone build, verification and
-offline assembly tools, tests, the [Makefile](Makefile) and the
-[GitHub Actions workflow](.github/workflows/mainline-kernel.yml), are distributed
-under the [GNU General Public License, version 3 only](LICENSES/GPL-3.0.txt).
+offline assembly tools, tests, the desktop profiles, the [Makefile](Makefile)
+and the [GitHub Actions workflows](.github/workflows/), are distributed under
+the [GNU General Public License, version 3 only](LICENSES/GPL-3.0.txt).
 These tools run separately from the Linux kernel; the files they build retain
 their applicable licenses.
 

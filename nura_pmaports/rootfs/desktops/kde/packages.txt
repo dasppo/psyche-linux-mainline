@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Alpine 3.24 Plasma 6 desktop. The meta package follows the latest Plasma
+# packages available in this pinned Alpine release.
+plasma-desktop-meta
+plasma-desktop-meta-elogind
+konsole
+dolphin
+sddm
+sddm-openrc
+xorg-server

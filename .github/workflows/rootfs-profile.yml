@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: Rootfs profile
+run-name: Rootfs profile ${{ inputs.desktop }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      desktop:
+        description: Desktop environment used by the offline image assembly
+        required: true
+        default: kde
+        type: choice
+        options:
+          - kde
+          - xfce
+          - gnome
+
+permissions:
+  contents: read
+
+concurrency:
+  group: psyche-desktop-profile
+  cancel-in-progress: false
+
+jobs:
+  profile:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Validate all desktop contracts
+        run: python3 -m unittest -v tests.test_desktop_profiles
+      - name: Validate the selected desktop
+        run: make desktop-profile DESKTOP="${{ inputs.desktop }}"
+      - name: Package the selected public profile
+        run: |
+          profile="out/desktop-profile"
+          mkdir -p "$profile"
+          cp out/desktop-profile.json "$profile/manifest.json"
+          cp -R "nura_pmaports/rootfs/desktops/${{ inputs.desktop }}" "$profile/"
+          tar -C out --sort=name -J -cf out/psyche-rootfs-profile.tar.xz desktop-profile
+      - name: Upload the desktop profile
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: psyche-rootfs-profile-${{ inputs.desktop }}
+          path: out/psyche-rootfs-profile.tar.xz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3

@@ -18,7 +18,7 @@ class MainlineContract(unittest.TestCase):
     def test_only_one_board_and_config(self):
         self.assertEqual([p.name for p in (ROOT / "kernel/dts").glob("*.dts")], ["sm8250-xiaomi-psyche.dts"])
         self.assertEqual(sorted(p.name for p in (ROOT / "kernel/configs").glob("*.fragment")),
-                         ["psyche-diag.fragment", "psyche.fragment"])
+                         ["cmdline.fragment", "psyche-diag.fragment", "psyche.fragment"])
         makefile = (ROOT / "Makefile").read_text()
         self.assertEqual(makefile.count('$(KBUILD) Image modules'), 1)
 

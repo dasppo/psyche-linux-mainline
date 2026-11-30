@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-only
+xfce4
+xfce4-terminal
+lightdm
+lightdm-openrc
+lightdm-gtk-greeter
+xorg-server
+xinit
+elogind
+elogind-openrc
+polkit-elogind
+xdg-desktop-portal-gtk

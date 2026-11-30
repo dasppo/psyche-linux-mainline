@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Assemble the one Nura/Alpine rootfs without compiling or networking.
+# Assemble a Nura/Alpine rootfs with a selectable desktop without compiling or networking.
 set -euo pipefail
 umask 022
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 overlays="$root/nura_pmaports/rootfs"
+desktop=${DESKTOP:-${PSYCHE_DESKTOP:-kde}}
+python3 "$root/tools/desktop_profile.py" validate "$desktop" >/dev/null
+desktop_session=$(python3 "$root/tools/desktop_profile.py" property "$desktop" session)
+desktop_display_manager=$(python3 "$root/tools/desktop_profile.py" property "$desktop" display_manager)
+desktop_service=$(python3 "$root/tools/desktop_profile.py" property "$desktop" service)
+mapfile -t desktop_packages < <(python3 "$root/tools/desktop_profile.py" packages "$desktop")
+mapfile -t desktop_services < <(python3 "$root/tools/desktop_profile.py" services "$desktop")
 source "$root/tools/slpi_userspace.sh"
 hardware=${PSYCHE_HARDWARE_ROOT:?Set PSYCHE_HARDWARE_ROOT}
 authorized_keys=${PSYCHE_AUTHORIZED_KEYS:?Set PSYCHE_AUTHORIZED_KEYS}
@@ -13,7 +20,7 @@ minirootfs_tgz=${PSYCHE_ALPINE_ROOTFS:?Set PSYCHE_ALPINE_ROOTFS}
 apk_static=${PSYCHE_APK_EXECUTABLE:?Set PSYCHE_APK_EXECUTABLE}
 cache_base=${PSYCHE_APK_CACHE:?Set PSYCHE_APK_CACHE}
 slpi_ssc_apk=${PSYCHE_SSC_APK:?Set PSYCHE_SSC_APK}
-img_size="${PSYCHE_ROOTFS_SIZE:-2560M}"
+img_size="${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" property "$desktop" rootfs_size)}"
 if [[ $# == 1 && $1 == --preflight ]]; then
     preflight=1
 elif [[ $# == 2 ]]; then
@@ -24,7 +31,7 @@ elif [[ $# == 2 ]]; then
     release=$(<"$bundle/kernel.release")
     build_id=$(sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1)
 else
-    echo 'usage: build_mainline_rootfs.sh --preflight | BUNDLE OUTPUT' >&2
+    echo 'usage: [DESKTOP=kde|xfce|gnome] build_mainline_rootfs.sh --preflight | BUNDLE OUTPUT' >&2
     exit 2
 fi
 
@@ -67,6 +74,7 @@ for cache_source in "$cache_base" "${PSYCHE_APK_EXTRA_CACHE:-}"; do
 done
 mapfile -t packages < "$overlays/camera-packages.txt"
 mapfile -t -O "${#packages[@]}" packages < <(grep -vE '^(#|$)' "$overlays/modem/packages.txt")
+mapfile -t -O "${#packages[@]}" packages < <(printf '%s\n' "${desktop_packages[@]}")
 cached_packages=()
 while IFS= read -r name; do
     [[ -n "$name" && "$name" != \#* ]] || continue
@@ -86,7 +94,7 @@ apk_args=(add --no-scripts
     e2fsprogs util-linux iproute2 ca-certificates tzdata bash chrony curl kmod \
     eudev libdrm-tests mesa-dri-gallium mesa-vulkan-freedreno vulkan-loader mesa-egl mesa-gles \
     kmscube vulkan-tools v4l-utils evtest \
-    seatd seatd-openrc weston weston-backend-drm weston-shell-desktop weston-terminal font-dejavu \
+    seatd seatd-openrc font-dejavu \
     usbutils i2c-tools upower pciutils \
     dbus dbus-openrc iw wireless-regdb wpa_supplicant wpa_supplicant-openrc \
     networkmanager networkmanager-wifi networkmanager-bluetooth networkmanager-cli networkmanager-openrc \
@@ -100,10 +108,73 @@ apk_args=(add --no-scripts
 python3 "$root/tools/rootfs_hardware.py" install "$hardware" "$rootfs"
 configure_slpi_userspace "$rootfs" "$overlays/slpi"
 
+# Record the selected desktop and configure an autologin session. The display
+# manager owns seat allocation and the session's lifecycle.
+python3 "$root/tools/desktop_profile.py" manifest "$desktop" \
+    "$rootfs/etc/psyche-desktop-profile.json" >/dev/null
+cat > "$rootfs/etc/psyche-desktop.conf" <<DESKTOPCONF
+desktop=$desktop
+session=$desktop_session
+display_manager=$desktop_display_manager
+service=$desktop_service
+DESKTOPCONF
+install -d -m 0755 "$rootfs/etc/conf.d"
+conf="$rootfs/etc/conf.d/$desktop_service"
+touch "$conf"
+grep -q '^rc_need=' "$conf" || printf 'rc_need="elogind"\n' >> "$conf"
+
+case "$desktop_display_manager" in
+    sddm)
+        install -d -m 0755 "$rootfs/etc/sddm.conf.d"
+        cat > "$rootfs/etc/sddm.conf.d/10-psyche.conf" <<SDDMCONF
+[Autologin]
+User=psyche
+Session=$desktop_session
+Relogin=false
+
+[General]
+HaltCommand=/sbin/poweroff
+RebootCommand=/sbin/reboot
+Numlock=none
+
+[Users]
+MinimumUid=1000
+SDDMCONF
+        ;;
+    lightdm)
+        install -d -m 0755 "$rootfs/etc/lightdm/lightdm.conf.d"
+        cat > "$rootfs/etc/lightdm/lightdm.conf.d/10-psyche.conf" <<LIGHTDMCONF
+[Seat:*]
+autologin-user=psyche
+autologin-user-timeout=0
+autologin-session=${desktop_session%.desktop}
+greeter-session=lightdm-gtk-greeter
+user-session=${desktop_session%.desktop}
+LIGHTDMCONF
+        ;;
+    gdm)
+        install -d -m 0755 "$rootfs/etc/gdm"
+        cat > "$rootfs/etc/gdm/custom.conf" <<GDMCONF
+[daemon]
+AutomaticLoginEnable=True
+AutomaticLogin=psyche
+DefaultSession=${desktop_session%.desktop}
+WaylandEnable=true
+TimedLoginEnable=false
+GDMCONF
+        ;;
+    *)
+        printf '[FAIL] Unsupported display manager: %s\n' "$desktop_display_manager" >&2
+        exit 1
+        ;;
+esac
+
 # Three-button policy daemon. It owns the built-in power and volume devices so
-# Weston and the daemon cannot apply the same key action twice.
+# the display manager and the daemon cannot apply the same key action twice.
 install -D -m 0755 "$overlays/input/usr/local/sbin/psyche-keyd" \
     "$rootfs/usr/local/sbin/psyche-keyd"
+install -D -m 0755 "$overlays/input/usr/local/sbin/psyche-session-switch" \
+    "$rootfs/usr/local/sbin/psyche-session-switch"
 install -D -m 0755 "$overlays/input/etc/init.d/psyche-keyd" \
     "$rootfs/etc/init.d/psyche-keyd"
 install -D -m 0644 "$overlays/input/etc/psyche-keyd.conf" \
@@ -128,12 +199,14 @@ cat > "$rootfs/etc/conf.d/hexagonrpcd-sdsp" <<'HEXCONF'
 hexagonrpcd_fw_dir="/usr/share/qcom/sm8250/xiaomi/psyche"
 HEXCONF
 
+desktop_services_env="${desktop_services[*]}"
 FAKEROOTDONTTRYCHOWN=1 fakeroot env \
     ROOT_DIR="$root" \
     ROOTFS="$rootfs" \
     AUTHORIZED_KEYS="$authorized_keys" \
     OUT_IMG="$image" \
     IMG_SIZE="$img_size" \
+    DESKTOP_SERVICES="$desktop_services_env" \
     bash -euo pipefail <<'EOF'
 chown -R 0:0 "$ROOTFS"
 chmod 1777 "$ROOTFS/tmp"
@@ -150,7 +223,29 @@ grep -q "^seat:" "$ROOTFS/etc/group" || printf 'seat:x:102:root\n' >> "$ROOTFS/e
 grep -q "^plugdev:" "$ROOTFS/etc/group" || printf 'plugdev:x:104:root\n' >> "$ROOTFS/etc/group"
 grep -q '^video:' "$ROOTFS/etc/group" || printf 'video:x:27:root\n' >> "$ROOTFS/etc/group"
 grep -q '^audio:' "$ROOTFS/etc/group" || printf 'audio:x:18:root\n' >> "$ROOTFS/etc/group"
-mkdir -p "$ROOTFS/var/lib/fastrpc" "$ROOTFS/var/lib/chrony" "$ROOTFS/var/log/chrony" "$ROOTFS/run/dbus"
+grep -q '^input:' "$ROOTFS/etc/group" || printf 'input:x:23:root\n' >> "$ROOTFS/etc/group"
+grep -q '^render:' "$ROOTFS/etc/group" || printf 'render:x:107:root\n' >> "$ROOTFS/etc/group"
+
+# Autologin uses a normal desktop user while root remains available on tty1
+# and through the project's existing key-only SSH policy.
+desktop_home_path="/""home/psyche"
+desktop_home="$ROOTFS$desktop_home_path"
+grep -q '^psyche:' "$ROOTFS/etc/group" || printf 'psyche:x:1000:\n' >> "$ROOTFS/etc/group"
+grep -q '^psyche:' "$ROOTFS/etc/passwd" || \
+    printf 'psyche:x:1000:1000:Desktop user:%s:/bin/sh\n' "$desktop_home_path" >> "$ROOTFS/etc/passwd"
+grep -q '^psyche:' "$ROOTFS/etc/shadow" || \
+    printf 'psyche:!:19000:0:99999:7:::\n' >> "$ROOTFS/etc/shadow"
+for group in wheel seat plugdev video audio input render; do
+    if ! awk -F: -v group="$group" -v user=psyche '
+        $1 == group { split($4, members, ","); for (i in members) if (members[i] == user) found=1 }
+        END { exit !found }
+    ' "$ROOTFS/etc/group"; then
+        sed -i "/^${group}:/ s/$/,psyche/" "$ROOTFS/etc/group"
+    fi
+done
+mkdir -p "$desktop_home" "$ROOTFS/var/lib/fastrpc" "$ROOTFS/var/lib/chrony" "$ROOTFS/var/log/chrony" "$ROOTFS/run/dbus"
+if [ -d "$ROOTFS/etc/skel" ]; then cp -a "$ROOTFS/etc/skel/." "$desktop_home/"; fi
+chown -R 1000:1000 "$desktop_home"
 chown 103:103 "$ROOTFS/var/lib/fastrpc"
 chown -R 103:103 "$ROOTFS/usr/share/qcom/sm8250/xiaomi/psyche/sensors/persist"
 chown 123:123 "$ROOTFS/var/lib/chrony" "$ROOTFS/var/log/chrony"
@@ -236,36 +331,6 @@ qrtr
 qrtr_smd
 qcom_pd_mapper
 MODS
-
-mkdir -p "$ROOTFS/etc/xdg/weston"
-cat > "$ROOTFS/etc/xdg/weston/weston.ini" <<'WESTONINI'
-[core]
-backend=drm-backend.so
-shell=desktop-shell.so
-repaint-window=16
-idle-time=0
-
-[output]
-name=DSI-1
-mode=1080x2400@120
-WESTONINI
-
-cat > "$ROOTFS/usr/local/sbin/start-weston.sh" <<'WESTONSH'
-#!/bin/sh
-set -eu
-mkdir -p /run/user/0
-chmod 0700 /run/user/0
-export XDG_RUNTIME_DIR=/run/user/0
-if [ ! -S /run/seatd.sock ]; then
-    seatd -g root >/tmp/seatd.log 2>&1 &
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-        [ -S /run/seatd.sock ] && break
-        sleep 0.2
-    done
-fi
-exec weston --config=/etc/xdg/weston/weston.ini --log=/tmp/weston.log
-WESTONSH
-chmod 0755 "$ROOTFS/usr/local/sbin/start-weston.sh"
 
 # Hard battery overcharge / thermal guard daemon for PM8150B SMB5 + bq27z561
 cat > "$ROOTFS/usr/local/sbin/psyche-charge-guard" <<'GUARD'
@@ -395,6 +460,14 @@ enable_svc() {
 for s in devfs dmesg udev udev-trigger hwdrivers; do enable_svc sysinit "$s"; done
 for s in modules sysctl hostname bootmisc syslog; do enable_svc boot "$s"; done
 for s in local networking sshd chronyd dbus seatd psyche-keyd psyche-charge-guard bluetooth tqftpserv hexagonrpcd-sdsp iio-sensor-proxy wpa_supplicant networkmanager; do enable_svc default "$s"; done
+read -r -a desktop_services <<< "$DESKTOP_SERVICES"
+for s in "${desktop_services[@]}"; do
+    if [[ ! -e "$ROOTFS/etc/init.d/$s" ]]; then
+        printf '[FAIL] Desktop service is missing: %s\n' "$s" >&2
+        exit 1
+    fi
+    enable_svc default "$s"
+done
 for s in mount-ro killprocs savecache; do enable_svc shutdown "$s"; done
 
 python3 "$ROOT_DIR/tools/install_modem_quarantine.py" "$ROOTFS"

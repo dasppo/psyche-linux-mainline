@@ -19,6 +19,14 @@ final="$parent/$(basename -- "$2")"
 work=$(mktemp -d "$parent/.assemble.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
+desktop=${DESKTOP:-${PSYCHE_DESKTOP:-kde}}
+python3 "$root/tools/desktop_profile.py" validate "$desktop"
+userspace_commit=${PSYCHE_USERSPACE_COMMIT:-}
+if [[ -z "$userspace_commit" ]] && git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+    userspace_commit=$(git -C "$root" rev-parse HEAD)
+fi
+userspace_id=${PSYCHE_USER_SOURCE_ID:-${userspace_commit:-unknown}}
+
 if [[ -n "${EXTRA_CONFIG:-}" ]]; then
     python3 "$root/tools/verify_kernel_bundle.py" --extra-config "$EXTRA_CONFIG" "$bundle"
 else
@@ -27,11 +35,26 @@ fi
 python3 "$root/tools/audit_mainline_dtb.py" "$bundle/sm8250-xiaomi-psyche.dtb"
 bash "$root/tools/build_mainline_initramfs.sh" "$bundle" "$work"
 bash "$root/tools/pack_mainline_boot.sh" "$bundle" "$work"
-bash "$root/tools/build_mainline_rootfs.sh" "$bundle" "$work"
+DESKTOP="$desktop" bash "$root/tools/build_mainline_rootfs.sh" "$bundle" "$work"
 rm -f -- "$work/psyche-initramfs.cpio.gz"
 install -m 0600 "$bundle/source.commit" "$work/"
 sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1 > "$work/kernel-bundle.id"
-(cd "$work" && sha256sum psyche-boot-v2.img psyche-rootfs.img > SHA256SUMS && sha256sum -c SHA256SUMS)
+printf '%s\n' "$userspace_commit" > "$work/userspace.commit"
+printf '%s\n' "$userspace_id" > "$work/userspace.id"
+printf '%s\n' "$desktop" > "$work/desktop"
+python3 "$root/tools/desktop_profile.py" manifest "$desktop" "$work/desktop-profile.json" >/dev/null
+python3 "$root/tools/release_manifest.py" create \
+    --bundle "$bundle" \
+    --boot "$work/psyche-boot-v2.img" \
+    --rootfs "$work/psyche-rootfs.img" \
+    --desktop-profile "$work/desktop-profile.json" \
+    --userspace-commit "$userspace_commit" \
+    --userspace-source-id "$userspace_id" \
+    --output "$work/compatibility.json" >/dev/null
+python3 "$root/tools/release_manifest.py" verify "$work/compatibility.json" --bundle "$bundle"
+(cd "$work" && sha256sum psyche-boot-v2.img psyche-rootfs.img compatibility.json \
+    desktop-profile.json userspace.commit userspace.id desktop kernel-bundle.id source.commit > SHA256SUMS \
+    && sha256sum -c SHA256SUMS)
 mv -T --no-clobber -- "$work" "$final"
 [[ ! -e "$work" ]]
 printf '[OK] Verified boot/rootfs pair: %s\n' "$final"

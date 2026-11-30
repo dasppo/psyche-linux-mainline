@@ -28,6 +28,27 @@ make -j"$(nproc)" kernel-bundle \
 This enables additional `mhi-diag` messages in the kernel log. The default
 production build keeps `CONFIG_MHI_BUS_DEBUG` disabled.
 
+## Desktop selection
+
+The image assembler supports three desktop profiles. The default is `kde`:
+
+| Value | Profile |
+| --- | --- |
+| `kde` | KDE Plasma from the pinned Alpine 3.24 package set |
+| `xfce` | Xfce 4.20 |
+| `gnome` | GNOME from the pinned Alpine 3.24 package set |
+
+Validate a profile without building an image:
+
+```sh
+make desktop-profile DESKTOP=kde
+```
+
+The `Rootfs profile` GitHub Actions workflow exposes the same `kde`, `xfce`
+and `gnome` choice and uploads the selected public package/service profile. It
+does not upload a boot or rootfs image: a deployable image requires user-supplied
+firmware, credentials and other inputs that must remain outside this repository.
+
 ## Offline image assembly
 
 Assembly requires GNU `cpio`, `fakeroot`, `e2fsprogs`, `openssh-client`,
@@ -45,6 +66,7 @@ bindings for libfdt. Supply the following paths as environment variables:
 | `PSYCHE_APK_CACHE` | Signed AArch64 Alpine package indexes and cached packages. It must also contain the exact APKs listed in `nura_pmaports/rootfs/modem/cached-packages.txt`. `PSYCHE_APK_EXTRA_CACHE` may supply other missing packages. |
 | `PSYCHE_SSC_APK` | Compatible libssc APK trusted by the target rootfs. |
 | `PSYCHE_HARDWARE_ROOT` | Staged firmware, sensor registry and FastRPC userspace payloads, laid out as they will be installed. Run `python3 tools/rootfs_hardware.py list` for the required paths. |
+| `DESKTOP` | Desktop profile: `kde` (default), `xfce`, or `gnome`. `PSYCHE_DESKTOP` is accepted as an alias. |
 
 The sensor userspace patches are in [nura_pmaports/patches/slpi/](nura_pmaports/patches/slpi/).
 [pil_squash.py](tools/pil_squash.py) can combine split Qualcomm firmware into a
@@ -53,11 +75,23 @@ single ELF image. Supply inputs you are allowed to use on your device.
 ```sh
 make assembly-preflight
 install -d -m 0700 "$HOME/psyche-images"
-make assemble BUNDLE="$PWD/out/psyche-kernel" ASSEMBLY_OUTPUT="$HOME/psyche-images/psyche"
+make assemble BUNDLE="$PWD/out/psyche-kernel" ASSEMBLY_OUTPUT="$HOME/psyche-images/psyche" DESKTOP=kde
+make assemble BUNDLE="$PWD/out/psyche-kernel" ASSEMBLY_OUTPUT="$HOME/psyche-images/psyche-xfce" DESKTOP=xfce
 ```
 
 The output directory must not already exist. Assembly checks the bundle and
 reads back the boot and ext4 images without accessing a connected device.
+The selected desktop, session, display manager and package manifest are stored
+inside the rootfs as `/etc/psyche-desktop-profile.json`.
+
+Each assembled directory also contains `compatibility.json`, which binds the
+kernel bundle, boot image, rootfs image, desktop profile, userspace source ID,
+cmdline and hashes. Verify a saved pair later with:
+
+```sh
+make release-verify MANIFEST=/path/to/psyche/compatibility.json \
+  BUNDLE=/path/to/verified/psyche-kernel
+```
 
 ## Hardware keys
 
@@ -70,6 +104,13 @@ volume input devices:
 - Volume Up/Down adjust the PipeWire default sink when available. Without
   PipeWire they fall back to the speaker and earpiece ALSA controls, capped at
   the same safe digital gains as the UCM profile.
+- Volume Up three times, then Volume Down three times, then Power toggles
+  between the selected desktop display manager on `tty2` and the command-line
+  console on `tty1`.
+  Each volume press must follow the previous one within one second; Power must
+  be pressed within three seconds after the last volume press, otherwise the
+  sequence is cleared. Volume presses still use the normal volume adjustment
+  path; only the final Power confirmation changes the mode.
 
 The daemon requests a compositor-specific `session_lock_command`, or
 `loginctl lock-sessions` when logind is available, before blanking. Without a

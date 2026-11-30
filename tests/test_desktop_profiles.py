@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-3.0-only
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import desktop_profile
+
+
+class DesktopProfiles(unittest.TestCase):
+    def test_default_and_supported_profiles(self):
+        self.assertEqual(desktop_profile.DEFAULT_DESKTOP, "kde")
+        self.assertEqual(tuple(desktop_profile.PROFILES), ("kde", "xfce", "gnome"))
+
+    def test_profiles_are_complete_and_use_expected_display_managers(self):
+        expected = {
+            "kde": ("plasma-desktop-meta", "sddm", "plasma.desktop"),
+            "xfce": ("xfce4", "lightdm", "xfce.desktop"),
+            "gnome": ("gnome", "gdm", "gnome.desktop"),
+        }
+        for name, (package, manager, session) in expected.items():
+            with self.subTest(desktop=name):
+                manifest = desktop_profile.manifest(name)
+                self.assertIn(package, manifest["packages"])
+                self.assertEqual(manifest["display_manager"], manager)
+                self.assertEqual(manifest["session"], session)
+                self.assertIn(manager, manifest["services"])
+                self.assertGreater(int(manifest["rootfs_size"].removesuffix("M")), 2560)
+
+    def test_manifest_is_deterministic_json(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            first = Path(temporary) / "first.json"
+            second = Path(temporary) / "second.json"
+            first.write_text(json.dumps(desktop_profile.manifest("kde"), indent=2, sort_keys=True) + "\n")
+            second.write_text(json.dumps(desktop_profile.manifest("kde"), indent=2, sort_keys=True) + "\n")
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+
+    def test_rootfs_and_workflow_use_profile_contract(self):
+        build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
+        audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
+        assemble = (ROOT / "tools/assemble_mainline.sh").read_text()
+        makefile = (ROOT / "Makefile").read_text()
+        workflow = (ROOT / ".github/workflows/rootfs-profile.yml").read_text()
+        self.assertIn('${DESKTOP:-${PSYCHE_DESKTOP:-kde}}', build)
+        self.assertIn('desktop_profile.py" packages', build)
+        self.assertIn('desktop_profile.py" services', build)
+        self.assertIn('psyche-desktop-profile.json', build)
+        self.assertIn('expected_manifest = desktop_profile.manifest', audit)
+        self.assertIn('userspace.commit', assemble)
+        self.assertIn('desktop-profile.json', assemble)
+        self.assertIn('DESKTOP ?= kde', makefile)
+        self.assertIn('default: kde', workflow)
+        for name in desktop_profile.PROFILES:
+            self.assertIn(f'          - {name}', workflow)
+
+
+if __name__ == "__main__":
+    unittest.main()

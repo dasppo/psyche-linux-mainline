@@ -14,7 +14,8 @@ trap 'rm -rf -- "$work"' EXIT
 
 gzip -n -c "$bundle/Image" > "$work/Image.gz"
 python3 "$root/tools/add_symbols_node.py" --in "$bundle/sm8250-xiaomi-psyche.dtb" --out "$work/board.dtb"
-cmdline='console=ttyMSM0,115200n8 console=tty0 earlycon=qcom_geni,0x00a90000 loglevel=7 pstore.backend=ramoops cma=256M modprobe.blacklist=mhi_pci_generic'
+cmdline=$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$root/kernel/configs/cmdline.fragment")
+[[ -n "$cmdline" && $(printf '%s\n' "$cmdline" | wc -l) == 1 ]]
 name=psyche-boot-v2.img
 mkbootimg --header_version 2 --kernel "$work/Image.gz" --ramdisk "$ramdisk" \
     --dtb "$work/board.dtb" --pagesize 4096 --base 0x00000000 --kernel_offset 0x00008000 \

@@ -1,0 +1,67 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Toggle the configured graphical session and the text console. The getty
+# remains on tty1; the selected display manager owns the desktop on tty2.
+set -eu
+
+CONFIG=${PSYCHE_DESKTOP_CONFIG:-/etc/psyche-desktop.conf}
+DESKTOP_TTY=${PSYCHE_DESKTOP_TTY:-2}
+CONSOLE_TTY=${PSYCHE_CONSOLE_TTY:-1}
+
+if [ ! -r "$CONFIG" ]; then
+    echo "psyche-session-switch: missing $CONFIG" >&2
+    exit 1
+fi
+SERVICE=$(sed -n 's/^service=//p' "$CONFIG" | sed -n '1p')
+if [ -z "$SERVICE" ]; then
+    echo "psyche-session-switch: no service configured" >&2
+    exit 1
+fi
+if ! command -v rc-service >/dev/null 2>&1 || ! command -v chvt >/dev/null 2>&1; then
+    echo "psyche-session-switch: rc-service and chvt are required" >&2
+    exit 1
+fi
+
+service_running() {
+    rc-service "$SERVICE" status >/dev/null 2>&1
+}
+
+show_desktop() {
+    chvt "$DESKTOP_TTY"
+    if service_running; then
+        return 0
+    fi
+    if ! rc-service "$SERVICE" start; then
+        chvt "$CONSOLE_TTY"
+        return 1
+    fi
+    chvt "$DESKTOP_TTY"
+}
+
+show_console() {
+    if service_running; then
+        rc-service "$SERVICE" stop >/dev/null 2>&1 || true
+    fi
+    chvt "$CONSOLE_TTY"
+}
+
+case "${1:-toggle}" in
+    toggle)
+        if service_running; then
+            show_console
+        else
+            show_desktop
+        fi
+        ;;
+    desktop)
+        show_desktop
+        ;;
+    console)
+        show_console
+        ;;
+    *)
+        echo "usage: $0 [toggle|desktop|console]" >&2
+        exit 2
+        ;;
+esac

@@ -7,6 +7,8 @@ KERNEL_SRC := $(SOURCE_CACHE)/linux-7.2-mainline
 KBUILD_OUT ?= $(CURDIR)/out/mainline-kbuild
 BUNDLE ?= $(CURDIR)/out/psyche-kernel
 ASSEMBLY_OUTPUT ?=
+DESKTOP ?= kde
+MANIFEST ?=
 CROSS_COMPILE ?= aarch64-linux-gnu-
 PYTHON ?= python3
 
@@ -17,15 +19,18 @@ FRAGMENT := $(CURDIR)/kernel/configs/psyche.fragment
 EXTRA_FRAGMENT ?=
 KBUILD = $(MAKE) -C "$(KERNEL_SRC)" O="$(KBUILD_OUT)" ARCH=arm64 CROSS_COMPILE="$(CROSS_COMPILE)" LOCALVERSION=
 
-.PHONY: help preflight stage-kernel kernel-bundle assembly-preflight assemble
+.PHONY: help preflight stage-kernel kernel-bundle desktop-profile boot-image assembly-preflight assemble release-verify
 
 help:
 	@printf '%s\n' 'Xiaomi 12X mainline Linux' \
 	  '  make preflight         Static safety checks and unit tests (no compilation)' \
 	  '  make stage-kernel      Verify/extract Linux and stage board sources' \
 	  '  make kernel-bundle     Build and verify the ARM64 kernel bundle' \
+	  '  make desktop-profile   Validate DESKTOP=kde|xfce|gnome (default: kde)' \
+	  '  make boot-image BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory>' \
 	  '  make assembly-preflight   Check offline image inputs' \
-	  '  make assemble BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory>' \
+	  '  make assemble BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory> DESKTOP=kde|xfce|gnome' \
+	  '  make release-verify MANIFEST=<compatibility.json> [BUNDLE=<directory>]' \
 	  '  See BUILDING.md for requirements.'
 
 preflight:
@@ -68,9 +73,26 @@ kernel-bundle: preflight stage-kernel
 	  $(PYTHON) tools/verify_kernel_bundle.py "$(BUNDLE)"; \
 	fi
 
+desktop-profile:
+	@$(PYTHON) tools/desktop_profile.py validate "$(DESKTOP)"
+	@$(PYTHON) tools/desktop_profile.py manifest "$(DESKTOP)" "out/desktop-profile.json"
+
+boot-image:
+	@DESKTOP="$(DESKTOP)" PSYCHE_USERSPACE_COMMIT="$(PSYCHE_USERSPACE_COMMIT)" \
+	  PSYCHE_USER_SOURCE_ID="$(PSYCHE_USER_SOURCE_ID)" \
+	  bash tools/build_mainline_boot_image.sh "$(BUNDLE)" "$(ASSEMBLY_OUTPUT)"
+
 assembly-preflight:
-	@bash tools/build_mainline_rootfs.sh --preflight
+	@DESKTOP="$(DESKTOP)" bash tools/build_mainline_rootfs.sh --preflight
 	@bash tools/build_mainline_initramfs.sh --preflight
 
 assemble:
-	@bash tools/assemble_mainline.sh "$(BUNDLE)" "$(ASSEMBLY_OUTPUT)"
+	@DESKTOP="$(DESKTOP)" bash tools/assemble_mainline.sh "$(BUNDLE)" "$(ASSEMBLY_OUTPUT)"
+
+release-verify:
+	@test -n "$(MANIFEST)"
+	@if [[ -n "$(BUNDLE)" ]]; then \
+	  $(PYTHON) tools/release_manifest.py verify "$(MANIFEST)" --bundle "$(BUNDLE)"; \
+	else \
+	  $(PYTHON) tools/release_manifest.py verify "$(MANIFEST)"; \
+	fi

@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Create or verify a local boot/rootfs compatibility manifest."""
+import argparse
+import hashlib
+import json
+import re
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = 1
+DEVICE = "sm8250-xiaomi-psyche"
+BOOT_PROTOCOL = "android-header-v2"
+DTB = "sm8250-xiaomi-psyche.dtb"
+INITRAMFS_SOURCES = (ROOT / "kernel/initramfs/init",)
+PACKER_SOURCES = (
+    ROOT / "tools/build_mainline_initramfs.sh",
+    ROOT / "tools/pack_mainline_boot.sh",
+    ROOT / "tools/add_symbols_node.py",
+)
+CMDLINE = ROOT / "kernel/configs/cmdline.fragment"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest_bytes(content):
+    return hashlib.sha256(content).hexdigest()
+
+
+def file_digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def canonical_cmdline():
+    lines = [line.strip() for line in CMDLINE.read_text().splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    require(len(lines) == 1, "Boot cmdline must contain exactly one non-comment line")
+    return lines[0]
+
+
+def source_id(paths):
+    hasher = hashlib.sha256()
+    for path in sorted(set(paths)):
+        relative = path.relative_to(ROOT).as_posix().encode()
+        content = path.read_bytes()
+        hasher.update(len(relative).to_bytes(8, "big"))
+        hasher.update(relative)
+        hasher.update(len(content).to_bytes(8, "big"))
+        hasher.update(content)
+    return hasher.hexdigest()
+
+
+def load_json(path):
+    return json.loads(path.read_text())
+
+
+def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id, output):
+    require(bundle.is_dir(), f"Missing kernel bundle: {bundle}")
+    require(boot.is_file(), f"Missing boot image: {boot}")
+    require(rootfs.is_file(), f"Missing rootfs image: {rootfs}")
+    require(desktop_profile.is_file(), f"Missing desktop profile: {desktop_profile}")
+    require(userspace_id.strip(), "Userspace source ID must not be empty")
+    source_commit = (bundle / "source.commit").read_text().strip()
+    release = (bundle / "kernel.release").read_text().strip()
+    require(bool(re.fullmatch(r"[0-9a-f]{40}", source_commit)),
+            "Kernel source commit must be 40 hexadecimal characters")
+    require(release, "Kernel release must not be empty")
+    desktop = load_json(desktop_profile)
+    require(desktop.get("schema") == SCHEMA and desktop.get("desktop"), "Invalid desktop profile")
+    manifest = {
+        "schema": SCHEMA,
+        "device": DEVICE,
+        "boot_protocol": BOOT_PROTOCOL,
+        "kernel": {
+            "source_commit": source_commit,
+            "bundle_id": file_digest(bundle / "SHA256SUMS"),
+            "release": release,
+            "module_abi": release,
+            "config_sha256": file_digest(bundle / ".config"),
+            "dtb_sha256": file_digest(bundle / DTB),
+        },
+        "boot": {
+            "file": boot.name,
+            "sha256": file_digest(boot),
+            "initramfs_source_id": source_id(INITRAMFS_SOURCES),
+            "packer_source_id": source_id(PACKER_SOURCES),
+            "cmdline": canonical_cmdline(),
+        },
+        "rootfs": {
+            "distro": "alpine-nura",
+            "file": rootfs.name,
+            "desktop": desktop["desktop"],
+            "userspace_commit": userspace_commit.strip() or None,
+            "userspace_source_id": userspace_id.strip(),
+            "image_sha256": file_digest(rootfs),
+            "module_abi": release,
+            "desktop_profile_sha256": file_digest(desktop_profile),
+            "desktop_profile_file": desktop_profile.name,
+        },
+    }
+    output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return manifest
+
+
+def verify(manifest_path, bundle=None):
+    manifest = load_json(manifest_path)
+    base = manifest_path.parent
+    require(manifest.get("schema") == SCHEMA, "Unsupported compatibility manifest schema")
+    require(manifest.get("device") == DEVICE, "Device mismatch")
+    require(manifest.get("boot_protocol") == BOOT_PROTOCOL, "Boot protocol mismatch")
+    kernel = manifest["kernel"]
+    boot = manifest["boot"]
+    rootfs = manifest["rootfs"]
+    release = kernel["release"]
+    require(kernel["module_abi"] == release == rootfs["module_abi"], "Module ABI mismatch")
+    require(rootfs["userspace_source_id"], "Missing userspace source ID")
+    require(rootfs["userspace_commit"] is None or len(rootfs["userspace_commit"]) == 40,
+            "Invalid userspace commit")
+    require(boot["cmdline"] == canonical_cmdline(), "Boot cmdline differs from the canonical file")
+
+    boot_path = base / boot["file"]
+    rootfs_path = base / rootfs["file"]
+    profile_path = base / rootfs["desktop_profile_file"]
+    require(file_digest(boot_path) == boot["sha256"], "Boot image hash mismatch")
+    require(file_digest(rootfs_path) == rootfs["image_sha256"], "Rootfs image hash mismatch")
+    require(file_digest(profile_path) == rootfs["desktop_profile_sha256"],
+            "Desktop profile hash mismatch")
+    profile = load_json(profile_path)
+    require(profile.get("desktop") == rootfs["desktop"], "Desktop profile name mismatch")
+    require(boot["initramfs_source_id"] == source_id(INITRAMFS_SOURCES),
+            "Initramfs source ID mismatch")
+    require(boot["packer_source_id"] == source_id(PACKER_SOURCES), "Boot packer source ID mismatch")
+
+    if bundle is not None:
+        require(bundle.is_dir(), f"Missing kernel bundle: {bundle}")
+        require((bundle / "source.commit").read_text().strip() == kernel["source_commit"],
+                "Kernel source commit mismatch")
+        require(file_digest(bundle / "SHA256SUMS") == kernel["bundle_id"], "Kernel bundle ID mismatch")
+        require((bundle / "kernel.release").read_text().strip() == release, "Kernel release mismatch")
+        require(file_digest(bundle / ".config") == kernel["config_sha256"], "Kernel config hash mismatch")
+        require(file_digest(bundle / DTB) == kernel["dtb_sha256"], "Kernel DTB hash mismatch")
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    create_parser = subparsers.add_parser("create")
+    create_parser.add_argument("--bundle", type=Path, required=True)
+    create_parser.add_argument("--boot", type=Path, required=True)
+    create_parser.add_argument("--rootfs", type=Path, required=True)
+    create_parser.add_argument("--desktop-profile", type=Path, required=True)
+    create_parser.add_argument("--userspace-commit", default="")
+    create_parser.add_argument("--userspace-source-id", required=True)
+    create_parser.add_argument("--output", type=Path, required=True)
+
+    verify_parser = subparsers.add_parser("verify")
+    verify_parser.add_argument("manifest", type=Path)
+    verify_parser.add_argument("--bundle", type=Path)
+
+    args = parser.parse_args()
+    try:
+        if args.command == "create":
+            create(args.bundle.resolve(), args.boot.resolve(), args.rootfs.resolve(),
+                   args.desktop_profile.resolve(), args.userspace_commit,
+                   args.userspace_source_id, args.output.resolve())
+            print(args.output.resolve())
+        else:
+            manifest = verify(args.manifest.resolve(),
+                              args.bundle.resolve() if args.bundle else None)
+            print(f"[PASS] Compatibility manifest: {manifest['rootfs']['desktop']} "
+                  f"{manifest['kernel']['release']}")
+    except (KeyError, OSError, ValueError) as error:
+        parser.exit(1, f"[FAIL] {error}\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
+import desktop_profile
 from install_modem_quarantine import AUTOSTART
 from rootfs_hardware import AUDIO_FILES, PAS_FILES, SENSOR_PROGRAMS, SENSOR_ROOT
 from verify_kernel_bundle import MODULES, file_digest, require
@@ -58,6 +59,44 @@ def audit(image, bundle, hardware):
                 "SLPI registry is not writable by fastrpc (103:103)")
     installed = set(re.findall(rb"(?m)^P:([^\r\n]+)$", read("cat", "/lib/apk/db/installed").replace(b"\r", b"")))
     packages = {name.decode() for name in installed}
+    desktop_manifest = json.loads(read("cat", "/etc/psyche-desktop-profile.json"))
+    desktop = desktop_manifest.get("desktop")
+    require(desktop in desktop_profile.PROFILES, "Invalid desktop profile manifest")
+    expected_manifest = desktop_profile.manifest(desktop)
+    require(desktop_manifest == expected_manifest, "Desktop profile manifest does not match repository data")
+    desktop_packages = set(expected_manifest["packages"])
+    require(desktop_packages <= packages, f"Missing desktop packages: {desktop_packages - packages}")
+    desktop_config = read("cat", "/etc/psyche-desktop.conf").decode().splitlines()
+    require(f"desktop={desktop}" in desktop_config, "Desktop configuration name mismatch")
+    require(f"session={expected_manifest['session']}" in desktop_config, "Desktop session mismatch")
+    require(f"service={expected_manifest['service']}" in desktop_config, "Desktop service mismatch")
+    require(expected_manifest["service"] in names("/etc/runlevels/default"), "Desktop display manager is not enabled")
+    require(expected_manifest["service"] in names("/etc/init.d"), "Desktop display manager init script is missing")
+    read("stat", "/usr/local/sbin/psyche-session-switch")
+    passwd = read("cat", "/etc/passwd").decode().splitlines()
+    desktop_home = "/".join(("", "home", "psyche"))
+    entry = next((line.rsplit(":", 2) for line in passwd if line.startswith("psyche:")), None)
+    require(entry is not None and entry[1] == desktop_home and entry[2] == "/bin/sh",
+            "Desktop user is missing")
+    groups = read("cat", "/etc/group").decode().splitlines()
+    for group in ("wheel", "seat", "plugdev", "video", "audio", "input", "render"):
+        entry = next((line for line in groups if line.startswith(f"{group}:")), None)
+        require(entry is not None and "psyche" in entry.rsplit(":", 1)[1].split(","),
+                f"Desktop user is missing group {group}")
+    if expected_manifest["display_manager"] == "sddm":
+        autologin = read("cat", "/etc/sddm.conf.d/10-psyche.conf")
+        require(f"Session={expected_manifest['session']}".encode() in autologin and b"User=psyche" in autologin,
+                "SDDM autologin configuration mismatch")
+    elif expected_manifest["display_manager"] == "lightdm":
+        autologin = read("cat", "/etc/lightdm/lightdm.conf.d/10-psyche.conf")
+        require(b"autologin-user=psyche" in autologin and
+                f"autologin-session={expected_manifest['session'].removesuffix('.desktop')}".encode() in autologin,
+                "LightDM autologin configuration mismatch")
+    else:
+        autologin = read("cat", "/etc/gdm/custom.conf")
+        require(b"AutomaticLogin=psyche" in autologin and
+                f"DefaultSession={expected_manifest['session'].removesuffix('.desktop')}".encode() in autologin,
+                "GDM autologin configuration mismatch")
     require(AUDIO_PACKAGES <= packages, f"Missing audio packages: {AUDIO_PACKAGES - packages}")
     modem_packages = {line.split("=", 1)[0] for line in
                       (ROOT / "nura_pmaports/rootfs/modem/packages.txt").read_text().splitlines()
@@ -86,7 +125,7 @@ def audit(image, bundle, hardware):
     autoload = read("cat", "/etc/modules").decode().splitlines()
     require({"qrtr", "qrtr_smd", "qcom_pd_mapper"} <= set(autoload) and "mhi_pci_generic" not in autoload,
             "Incorrect ADSP/MHI module startup list")
-    print(f"[PASS] Rootfs: {release}, {len(MODULES)} exact module payloads, audio, four-camera userspace, SLPI registry")
+    print(f"[PASS] Rootfs: {release}, {expected_manifest['label']} desktop, {len(MODULES)} exact module payloads, audio, four-camera userspace, SLPI registry")
 
     for level in names("/etc/runlevels"):
         require(not (AUTOSTART & {name.lower() for name in names(f"/etc/runlevels/{level}")}), f"Modem service auto-starts at {level}")

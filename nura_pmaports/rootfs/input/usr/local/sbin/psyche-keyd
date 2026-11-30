@@ -7,7 +7,9 @@ daemon adds the missing duration policy without sending synthetic input:
 
 * short power press: blank/unblank the connected DRM output;
 * power held for the configured threshold: run an orderly power action;
-* volume press/hold: adjust the active sink with a safe ALSA fallback.
+* volume press/hold: adjust the active sink with a safe ALSA fallback;
+* three Volume Up then three Volume Down presses followed by a short Power
+  press: toggle the configured desktop/console mode.
 
 A secure lock screen cannot be implemented behind the compositor's back.  If a
 session-lock command or loginctl is available, it is requested before the
@@ -53,6 +55,7 @@ DEFAULT_CONFIG = {
     "volume_step_percent": 5,
     "power_long_command": "/sbin/poweroff",
     "session_lock_command": "",
+    "mode_switch_command": "/usr/local/sbin/psyche-session-switch toggle",
 }
 
 INPUT_EVENT = struct.Struct("llHHi")
@@ -60,6 +63,9 @@ RESUME_GAP_SECONDS = 2.0
 VOLUME_REPEAT_DELAY_SECONDS = 0.45
 VOLUME_REPEAT_INTERVAL_SECONDS = 0.16
 WPCTL_RETRY_SECONDS = 10.0
+VOLUME_MODE_MAX_GAP_SECONDS = 1.0
+MODE_SWITCH_POWER_WINDOW_SECONDS = 3.0
+MODE_SWITCH_SEQUENCE = (KEY_VOLUMEUP,) * 3 + (KEY_VOLUMEDOWN,) * 3
 
 
 def _ioc(direction: int, kind: str, number: int, size: int) -> int:
@@ -108,7 +114,7 @@ def parse_config(text: str) -> dict[str, object]:
         key, value = (part.strip() for part in line.split("=", 1))
         if key in ("long_press_ms", "volume_step_percent"):
             config[key] = int(value)
-        elif key in ("power_long_command", "session_lock_command"):
+        elif key in ("power_long_command", "session_lock_command", "mode_switch_command"):
             config[key] = value
         else:
             raise ValueError(f"line {line_number}: unknown key {key}")
@@ -119,6 +125,8 @@ def parse_config(text: str) -> dict[str, object]:
         config["power_long_command"] = ""
     if str(config["session_lock_command"]).strip().lower() == "none":
         config["session_lock_command"] = ""
+    if str(config["mode_switch_command"]).strip().lower() == "none":
+        config["mode_switch_command"] = ""
     return config
 
 
@@ -166,6 +174,46 @@ def run_command(line: str, *, timeout: float = 5.0) -> bool:
     return True
 
 
+class BacklightController:
+    """Toggle panel backlight and restore the saved brightness on wake."""
+
+    def __init__(self, root: Path = Path("/sys/class/backlight")):
+        self.root = root
+        self.saved: dict[Path, int] = {}
+
+    def toggle(self) -> str | None:
+        if not self.root.is_dir():
+            return None
+        for device in sorted(self.root.iterdir()):
+            path = device / "brightness"
+            if not path.is_file():
+                continue
+            try:
+                current = int(path.read_text().strip())
+            except (OSError, ValueError):
+                continue
+            if path in self.saved:
+                target = self.saved[path]
+                action = "on"
+            else:
+                if current <= 0:
+                    continue
+                target = 0
+                action = "off"
+            try:
+                path.write_text(f"{target}\n", encoding="ascii")
+            except OSError as error:
+                logging.debug("failed to write %s: %s", path, error)
+                continue
+            if action == "off":
+                self.saved[path] = current
+            else:
+                self.saved.pop(path, None)
+            logging.info("backlight %s", action)
+            return action
+        return None
+
+
 def request_session_lock(config: dict[str, object]) -> None:
     command = str(config.get("session_lock_command", "")).strip()
     if command:
@@ -177,7 +225,8 @@ def request_session_lock(config: dict[str, object]) -> None:
             logging.info("loginctl lock requested")
 
 
-def toggle_display(config: dict[str, object]) -> str:
+def toggle_display(config: dict[str, object],
+                   backlight: BacklightController | None = None) -> str:
     outputs: list[tuple[Path, str]] = []
     for status in sorted(Path("/sys/class/drm").glob("card*-*/status")):
         try:
@@ -210,6 +259,11 @@ def toggle_display(config: dict[str, object]) -> str:
         if changed:
             logging.info("display %s", target)
             return target
+
+    if backlight is not None:
+        backlight_result = backlight.toggle()
+        if backlight_result is not None:
+            return backlight_result
 
     blank = Path("/sys/class/graphics/fb0/blank")
     if blank.is_file():
@@ -345,6 +399,66 @@ class InputDevice:
     pending: bytearray = field(default_factory=bytearray)
 
 
+@dataclass
+class ModeSwitchGesture:
+    """Track the ordered volume chord and its power confirmation window."""
+
+    position: int = 0
+    last_volume_at: float | None = None
+    armed_at: float | None = None
+
+    def reset(self) -> None:
+        self.position = 0
+        self.last_volume_at = None
+        self.armed_at = None
+
+    def next_deadline(self) -> float | None:
+        if self.armed_at is not None:
+            return self.armed_at + MODE_SWITCH_POWER_WINDOW_SECONDS
+        if self.last_volume_at is not None:
+            return self.last_volume_at + VOLUME_MODE_MAX_GAP_SECONDS
+        return None
+
+    def expire(self, now: float) -> str | None:
+        deadline = self.next_deadline()
+        if deadline is None or now <= deadline:
+            return None
+        expired = "power" if self.armed_at is not None else "volume"
+        self.reset()
+        return expired
+
+    def volume_press(self, code: int, now: float) -> str:
+        if self.armed_at is not None:
+            self.reset()
+        if (self.last_volume_at is not None and
+                now - self.last_volume_at > VOLUME_MODE_MAX_GAP_SECONDS):
+            self.reset()
+        expected = (MODE_SWITCH_SEQUENCE[self.position]
+                    if self.position < len(MODE_SWITCH_SEQUENCE) else None)
+        if code == expected:
+            self.position += 1
+            self.last_volume_at = now
+            if self.position == len(MODE_SWITCH_SEQUENCE):
+                self.armed_at = now
+                self.last_volume_at = None
+                return "armed"
+            return "progress"
+        self.reset()
+        if code == KEY_VOLUMEUP:
+            self.position = 1
+            self.last_volume_at = now
+            return "restarted"
+        return "reset"
+
+    def consume_power(self, now: float) -> bool:
+        if self.armed_at is None:
+            self.reset()
+            return False
+        within_window = now <= self.armed_at + MODE_SWITCH_POWER_WINDOW_SECONDS
+        self.reset()
+        return within_window
+
+
 class KeyDaemon:
     def __init__(self, config: dict[str, object]):
         self.config = config
@@ -353,6 +467,9 @@ class KeyDaemon:
         self.devices: dict[Path, InputDevice] = {}
         self.power_started: float | None = None
         self.power_long_sent = False
+        self.mode_switch_on_release = False
+        self.mode_gesture = ModeSwitchGesture()
+        self.backlight = BacklightController()
         self.resume_ignore_until = 0.0
         self.volume_repeat_at: dict[int, float] = {}
 
@@ -413,8 +530,18 @@ class KeyDaemon:
             events.append((event[2], event[3], event[4]))
         return events
 
+    def _toggle_session_mode(self) -> None:
+        command = str(self.config.get("mode_switch_command", "")).strip()
+        if not command:
+            logging.info("mode switch ignored: no command configured")
+            return
+        logging.warning("toggling desktop/console mode")
+        run_command(command, timeout=10)
+
     def _long_power(self) -> None:
         self.power_long_sent = True
+        self.mode_switch_on_release = False
+        self.mode_gesture.reset()
         command = str(self.config.get("power_long_command", "")).strip()
         if not command:
             logging.info("power long press ignored: no command configured")
@@ -427,9 +554,14 @@ class KeyDaemon:
             if now < self.resume_ignore_until:
                 logging.info("ignoring power press during wake transition")
                 self.power_started = None
+                self.mode_switch_on_release = False
+                self.mode_gesture.reset()
                 return
             self.power_started = now
             self.power_long_sent = False
+            self.mode_switch_on_release = self.mode_gesture.consume_power(now)
+            if self.mode_switch_on_release:
+                logging.info("mode switch power confirmation accepted")
             return
         if value != 0:
             return
@@ -438,13 +570,18 @@ class KeyDaemon:
         held = now - self.power_started
         self.power_started = None
         if self.power_long_sent:
+            self.mode_switch_on_release = False
+            self.mode_gesture.reset()
             return
         action = classify_power(held, int(self.config["long_press_ms"]))
         logging.info("power %s press (%.3fs)", action, held)
         if action == "long":
             self._long_power()
+        elif self.mode_switch_on_release:
+            self.mode_switch_on_release = False
+            self._toggle_session_mode()
         else:
-            toggle_display(self.config)
+            toggle_display(self.config, self.backlight)
 
     def _volume_event(self, code: int, value: int, now: float) -> None:
         if value == 0:
@@ -452,6 +589,12 @@ class KeyDaemon:
             return
         if value not in (1, 2):
             return
+        # Gesture tracking is observational: volume presses must still run the
+        # normal PipeWire/ALSA path, and only the final Power confirmation may
+        # change the desktop/console mode.
+        if value == 1 and self.mode_gesture.volume_press(code, now) == "armed":
+            logging.info("mode switch chord armed; press Power within %.0f seconds",
+                         MODE_SWITCH_POWER_WINDOW_SECONDS)
         direction = 1 if code == KEY_VOLUMEUP else -1
         if self.volume.adjust(direction):
             self.volume_repeat_at[code] = now + (
@@ -470,6 +613,12 @@ class KeyDaemon:
             self._volume_event(code, value, now)
 
     def _run_timers(self, now: float) -> None:
+        expired = self.mode_gesture.expire(now)
+        if expired == "volume":
+            logging.info("mode switch volume sequence cleared after %.0f-second gap",
+                         VOLUME_MODE_MAX_GAP_SECONDS)
+        elif expired == "power":
+            logging.info("mode switch power confirmation window expired")
         if (self.power_started is not None and not self.power_long_sent and
                 now - self.power_started >= self.threshold):
             self._long_power()
@@ -490,6 +639,8 @@ class KeyDaemon:
             now = boottime()
             if now - last_boottime > RESUME_GAP_SECONDS:
                 self.resume_ignore_until = now + 2.0
+                self.mode_switch_on_release = False
+                self.mode_gesture.reset()
                 logging.info("system resume detected; suppressing immediate power action")
             last_boottime = now
 
@@ -500,6 +651,9 @@ class KeyDaemon:
             deadlines = [next_scan]
             if self.power_started is not None and not self.power_long_sent:
                 deadlines.append(self.power_started + self.threshold)
+            gesture_deadline = self.mode_gesture.next_deadline()
+            if gesture_deadline is not None:
+                deadlines.append(gesture_deadline)
             deadlines.extend(self.volume_repeat_at.values())
             timeout = max(0.0, min(0.2, min(deadlines) - now))
 
