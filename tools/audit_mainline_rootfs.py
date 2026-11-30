@@ -59,6 +59,20 @@ def audit(image, bundle, hardware):
     installed = set(re.findall(rb"(?m)^P:([^\r\n]+)$", read("cat", "/lib/apk/db/installed").replace(b"\r", b"")))
     packages = {name.decode() for name in installed}
     require(AUDIO_PACKAGES <= packages, f"Missing audio packages: {AUDIO_PACKAGES - packages}")
+    modem_packages = {line.split("=", 1)[0] for line in
+                      (ROOT / "nura_pmaports/rootfs/modem/packages.txt").read_text().splitlines()
+                      if line and not line.startswith("#")}
+    cached_packages = set()
+    for line in (ROOT / "nura_pmaports/rootfs/modem/cached-packages.txt").read_text().splitlines():
+        if line and not line.startswith("#"):
+            match = re.fullmatch(r"(.+)-[0-9][^/]*\.apk", line)
+            require(match, f"Malformed cached package name: {line}")
+            cached_packages.add(match.group(1))
+    require(modem_packages <= packages, f"Missing modem packages: {modem_packages - packages}")
+    require(cached_packages <= packages, f"Missing cached packages: {cached_packages - packages}")
+    for path in ("/usr/bin/rmtfs", "/usr/bin/81voltd", "/usr/bin/q6voiced",
+                 "/usr/bin/mmcli", "/usr/bin/qmicli", "/usr/bin/qrtr-lookup"):
+        read("stat", path)
     cameras = set((ROOT / "nura_pmaports/rootfs/camera-packages.txt").read_text().splitlines())
     require(cameras <= packages, f"Missing camera packages: {cameras - packages}")
     ucm = "/usr/share/alsa/ucm2"

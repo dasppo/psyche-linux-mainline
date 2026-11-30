@@ -42,7 +42,7 @@ bindings for libfdt. Supply the following paths as environment variables:
 | `PSYCHE_DTBO` | Compatible Android DTBO container with an empty overlay fixup table. |
 | `PSYCHE_ALPINE_ROOTFS` | Alpine 3.24 AArch64 minirootfs archive. |
 | `PSYCHE_APK_EXECUTABLE` | A host-native `apk.static` that can read the Alpine package indexes. |
-| `PSYCHE_APK_CACHE` | Signed AArch64 Alpine package indexes and cached packages. `PSYCHE_APK_EXTRA_CACHE` may supply missing packages. |
+| `PSYCHE_APK_CACHE` | Signed AArch64 Alpine package indexes and cached packages. It must also contain the exact APKs listed in `nura_pmaports/rootfs/modem/cached-packages.txt`. `PSYCHE_APK_EXTRA_CACHE` may supply other missing packages. |
 | `PSYCHE_SSC_APK` | Compatible libssc APK trusted by the target rootfs. |
 | `PSYCHE_HARDWARE_ROOT` | Staged firmware, sensor registry and FastRPC userspace payloads, laid out as they will be installed. Run `python3 tools/rootfs_hardware.py list` for the required paths. |
 

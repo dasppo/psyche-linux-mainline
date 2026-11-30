@@ -67,6 +67,19 @@ for cache_source in "$cache_base" "${PSYCHE_APK_EXTRA_CACHE:-}"; do
 done
 mapfile -t packages < "$overlays/camera-packages.txt"
 mapfile -t -O "${#packages[@]}" packages < <(grep -vE '^(#|$)' "$overlays/modem/packages.txt")
+cached_packages=()
+while IFS= read -r name; do
+    [[ -n "$name" && "$name" != \#* ]] || continue
+    [[ "$name" == "${name##*/}" && "$name" != . && "$name" != .. ]] || {
+        printf '[FAIL] Invalid cached package name: %s\n' "$name" >&2
+        exit 1
+    }
+    [[ -s "$cache_base/$name" ]] || {
+        printf '[FAIL] Missing cached package: %s\n' "$cache_base/$name" >&2
+        exit 1
+    }
+    cached_packages+=("$cache_base/$name")
+done < "$overlays/modem/cached-packages.txt"
 apk=("$apk_static" --no-network --arch aarch64 --root "$rootfs" --keys-dir "$rootfs/etc/apk/keys" --cache-dir "$cache")
 apk_args=(add --no-scripts
     openrc openssh-server openssh-sftp-server openssh-client \
@@ -81,7 +94,7 @@ apk_args=(add --no-scripts
     qrtr tqftpserv tqftpserv-openrc hexagonrpcd hexagonrpcd-openrc hexagonrpcd-udev \
     "$slpi_ssc_apk" sscregistrygen iio-sensor-proxy iio-sensor-proxy-openrc iio-sensor-proxy-udev \
     alsa-utils alsa-ucm-conf alsa-lib pipewire wireplumber pipewire-alsa pipewire-pulse \
-    libnfc libnfc-tools linuxconsoletools python3 "${packages[@]}")
+    libnfc libnfc-tools linuxconsoletools python3 "${packages[@]}" "${cached_packages[@]}")
 "${apk[@]}" "${apk_args[@]}"
 # Validate that the selected overlay can also be installed into the package tree.
 python3 "$root/tools/rootfs_hardware.py" install "$hardware" "$rootfs"
