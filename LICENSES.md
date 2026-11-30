@@ -34,3 +34,9 @@ The [libssc patch](nura_pmaports/patches/slpi/libssc-registry-no-nested-uid.patc
 modifies [libssc](https://codeberg.org/DylanVanAssche/libssc) by Dylan Van Assche.
 Both patches retain the upstream terms of the
 [GNU General Public License, version 3](LICENSES/GPL-3.0.txt) or later.
+
+## Desktop session integration
+
+The [SDDM OpenRC service](nura_pmaports/rootfs/desktops/kde/sddm.initd) is
+derived from Alpine aports `community/sddm/sddm.initd` and retains the
+[GNU General Public License, version 2](LICENSES/GPL-2.0.txt) or later.

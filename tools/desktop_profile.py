@@ -17,6 +17,16 @@ PROFILES = {
         "display_manager": "sddm",
         "service": "sddm",
         "rootfs_size": "4608M",
+        "daemon_account": {
+            "user": "sddm",
+            "uid": 105,
+            "group": "sddm",
+            "gid": 105,
+            "primary_group": "video",
+            "primary_gid": 27,
+            "home": "/var/lib/sddm",
+            "shell": "/sbin/nologin",
+        },
     },
     "xfce": {
         "label": "Xfce",
@@ -24,6 +34,16 @@ PROFILES = {
         "display_manager": "lightdm",
         "service": "lightdm",
         "rootfs_size": "3584M",
+        "daemon_account": {
+            "user": "lightdm",
+            "uid": 106,
+            "group": "lightdm",
+            "gid": 106,
+            "primary_group": "lightdm",
+            "primary_gid": 106,
+            "home": "/var/lib/lightdm",
+            "shell": "/bin/false",
+        },
     },
     "gnome": {
         "label": "GNOME",
@@ -31,6 +51,16 @@ PROFILES = {
         "display_manager": "gdm",
         "service": "gdm",
         "rootfs_size": "4608M",
+        "daemon_account": {
+            "user": "gdm",
+            "uid": 32,
+            "group": "gdm",
+            "gid": 32,
+            "primary_group": "gdm",
+            "primary_gid": 32,
+            "home": "/var/lib/gdm",
+            "shell": "/sbin/nologin",
+        },
     },
 }
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+_.-]*")
@@ -61,6 +91,14 @@ def validate(name):
     profile = profile_data(name)
     if profile["service"] not in services:
         raise ValueError(f"{name}: display manager service is missing from services.txt")
+    account = daemon_account(name)
+    if not account["user"] or not account["group"] or not account["primary_group"]:
+        raise ValueError(f"{name}: display manager account is incomplete")
+    if not account["home"].startswith("/var/lib/"):
+        raise ValueError(f"{name}: display manager home must be under /var/lib")
+    for field in ("uid", "gid", "primary_gid"):
+        if not isinstance(account[field], int) or not 0 < account[field] < 1000:
+            raise ValueError(f"{name}: invalid daemon account {field}")
     return profile
 
 
@@ -68,6 +106,12 @@ def profile_data(name):
     if name not in PROFILES:
         raise ValueError(f"unsupported desktop {name!r}; choose from {', '.join(PROFILES)}")
     return {"desktop": name, **PROFILES[name]}
+
+
+def daemon_account(name):
+    if name not in PROFILES:
+        raise ValueError(f"unsupported desktop {name!r}; choose from {', '.join(PROFILES)}")
+    return dict(PROFILES[name]["daemon_account"])
 
 
 def packages(name):
@@ -90,6 +134,7 @@ def manifest(name):
         "display_manager": profile["display_manager"],
         "service": profile["service"],
         "rootfs_size": profile["rootfs_size"],
+        "daemon_account": daemon_account(name),
         "packages": packages(name),
         "services": services(name),
     }
@@ -97,7 +142,7 @@ def manifest(name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("validate", "packages", "services", "property", "manifest"))
+    parser.add_argument("command", choices=("validate", "packages", "services", "property", "account", "manifest"))
     parser.add_argument("desktop", choices=tuple(PROFILES))
     parser.add_argument("argument", nargs="?")
     args = parser.parse_args()
@@ -120,6 +165,10 @@ def main():
             if args.argument not in allowed:
                 parser.error("property requires one of: rootfs_size, session, display_manager, service")
             print(profile_data(args.desktop)[args.argument])
+        elif args.command == "account":
+            if args.argument is not None:
+                parser.error("account takes only DESKTOP")
+            print(json.dumps(daemon_account(args.desktop), sort_keys=True))
         else:
             if not args.argument:
                 parser.error("manifest requires OUTPUT")

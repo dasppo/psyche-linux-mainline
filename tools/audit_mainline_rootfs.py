@@ -87,6 +87,9 @@ def audit(image, bundle, hardware):
         autologin = read("cat", "/etc/sddm.conf.d/10-psyche.conf")
         require(f"Session={expected_manifest['session']}".encode() in autologin and b"User=psyche" in autologin,
                 "SDDM autologin configuration mismatch")
+        require(read("cat", "/etc/init.d/sddm") ==
+                (ROOT / "nura_pmaports/rootfs/desktops/kde/sddm.initd").read_bytes(),
+                "SDDM OpenRC service differs from the verified override")
     elif expected_manifest["display_manager"] == "lightdm":
         autologin = read("cat", "/etc/lightdm/lightdm.conf.d/10-psyche.conf")
         require(b"autologin-user=psyche" in autologin and
@@ -97,6 +100,25 @@ def audit(image, bundle, hardware):
         require(b"AutomaticLogin=psyche" in autologin and
                 f"DefaultSession={expected_manifest['session'].removesuffix('.desktop')}".encode() in autologin,
                 "GDM autologin configuration mismatch")
+    account = expected_manifest["daemon_account"]
+    passwd_entry = next((line for line in read("cat", "/etc/passwd").decode().splitlines()
+                         if line.startswith(f"{account['user']}:")), None)
+    require(passwd_entry is not None, "Display manager account is missing")
+    passwd_fields = passwd_entry.split(":")
+    require(int(passwd_fields[2]) == account["uid"] and int(passwd_fields[3]) == account["primary_gid"] and
+            passwd_fields[5] == account["home"] and passwd_fields[6] == account["shell"],
+            "Display manager passwd entry mismatch")
+    group_entry = next((line for line in read("cat", "/etc/group").decode().splitlines()
+                        if line.startswith(f"{account['group']}:")), None)
+    require(group_entry is not None and int(group_entry.split(":")[2]) == account["gid"],
+            "Display manager group is missing or has the wrong GID")
+    require(any(int(line.split(":")[2]) == account["primary_gid"] for line in
+                read("cat", "/etc/group").decode().splitlines() if line.count(":") >= 2),
+            "Display manager primary group is missing")
+    require(any(line.startswith(f"{account['user']}:") for line in
+                read("cat", "/etc/shadow").decode().splitlines()),
+            "Display manager shadow entry is missing")
+    require(read("stat", account["home"]), "Display manager state directory is missing")
     require(AUDIO_PACKAGES <= packages, f"Missing audio packages: {AUDIO_PACKAGES - packages}")
     modem_packages = {line.split("=", 1)[0] for line in
                       (ROOT / "nura_pmaports/rootfs/modem/packages.txt").read_text().splitlines()

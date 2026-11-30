@@ -1,0 +1,20 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Derived from Alpine aports community/sddm/sddm.initd.
+
+name="Display Manager"
+description="SDDM Display Manager"
+
+command=/usr/bin/sddm
+command_args="$sddm_opts"
+command_background=true
+pidfile=/run/sddm.pid
+
+depend() {
+	provide display-manager
+	need dbus localmount
+}
+
+start_pre() {
+	checkpath -d -o sddm:video -m755 /var/lib/sddm
+}

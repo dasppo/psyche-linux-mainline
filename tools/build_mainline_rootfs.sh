@@ -11,6 +11,10 @@ python3 "$root/tools/desktop_profile.py" validate "$desktop" >/dev/null
 desktop_session=$(python3 "$root/tools/desktop_profile.py" property "$desktop" session)
 desktop_display_manager=$(python3 "$root/tools/desktop_profile.py" property "$desktop" display_manager)
 desktop_service=$(python3 "$root/tools/desktop_profile.py" property "$desktop" service)
+account_json=$(python3 "$root/tools/desktop_profile.py" account "$desktop")
+read -r daemon_user daemon_uid daemon_group daemon_gid daemon_primary_group daemon_primary_gid daemon_home daemon_shell < <(
+    python3 -c 'import json, sys; a = json.load(sys.stdin); print(*(a[key] for key in ("user", "uid", "group", "gid", "primary_group", "primary_gid", "home", "shell")))' <<<"$account_json"
+)
 mapfile -t desktop_packages < <(python3 "$root/tools/desktop_profile.py" packages "$desktop")
 mapfile -t desktop_services < <(python3 "$root/tools/desktop_profile.py" services "$desktop")
 source "$root/tools/slpi_userspace.sh"
@@ -125,6 +129,8 @@ grep -q '^rc_need=' "$conf" || printf 'rc_need="elogind"\n' >> "$conf"
 
 case "$desktop_display_manager" in
     sddm)
+        install -D -m 0755 "$overlays/desktops/kde/sddm.initd" \
+            "$rootfs/etc/init.d/sddm"
         install -d -m 0755 "$rootfs/etc/sddm.conf.d"
         cat > "$rootfs/etc/sddm.conf.d/10-psyche.conf" <<SDDMCONF
 [Autologin]
@@ -207,6 +213,14 @@ FAKEROOTDONTTRYCHOWN=1 fakeroot env \
     OUT_IMG="$image" \
     IMG_SIZE="$img_size" \
     DESKTOP_SERVICES="$desktop_services_env" \
+    DAEMON_USER="$daemon_user" \
+    DAEMON_UID="$daemon_uid" \
+    DAEMON_GROUP="$daemon_group" \
+    DAEMON_GID="$daemon_gid" \
+    DAEMON_PRIMARY_GROUP="$daemon_primary_group" \
+    DAEMON_PRIMARY_GID="$daemon_primary_gid" \
+    DAEMON_HOME="$daemon_home" \
+    DAEMON_SHELL="$daemon_shell" \
     bash -euo pipefail <<'EOF'
 chown -R 0:0 "$ROOTFS"
 chmod 1777 "$ROOTFS/tmp"
@@ -225,6 +239,29 @@ grep -q '^video:' "$ROOTFS/etc/group" || printf 'video:x:27:root\n' >> "$ROOTFS/
 grep -q '^audio:' "$ROOTFS/etc/group" || printf 'audio:x:18:root\n' >> "$ROOTFS/etc/group"
 grep -q '^input:' "$ROOTFS/etc/group" || printf 'input:x:23:root\n' >> "$ROOTFS/etc/group"
 grep -q '^render:' "$ROOTFS/etc/group" || printf 'render:x:107:root\n' >> "$ROOTFS/etc/group"
+
+# APK package scripts are skipped because the target packages are aarch64 while
+# assembly runs on the host. Recreate the display manager account declared by
+# the upstream package pre-install script and reject any ID collision.
+if awk -F: -v id="$DAEMON_UID" -v name="$DAEMON_USER" \
+    '$3 == id && $1 != name { found = 1 } END { exit !found }' "$ROOTFS/etc/passwd"; then
+    printf '[FAIL] Display manager UID collision: %s (%s)\n' "$DAEMON_USER" "$DAEMON_UID" >&2
+    exit 1
+fi
+if awk -F: -v id="$DAEMON_GID" -v name="$DAEMON_GROUP" \
+    '$3 == id && $1 != name { found = 1 } END { exit !found }' "$ROOTFS/etc/group"; then
+    printf '[FAIL] Display manager GID collision: %s (%s)\n' "$DAEMON_GROUP" "$DAEMON_GID" >&2
+    exit 1
+fi
+grep -q "^${DAEMON_GROUP}:" "$ROOTFS/etc/group" || \
+    printf '%s:x:%s:\n' "$DAEMON_GROUP" "$DAEMON_GID" >> "$ROOTFS/etc/group"
+grep -q "^${DAEMON_USER}:" "$ROOTFS/etc/passwd" || \
+    printf '%s:x:%s:%s:%s:%s:%s\n' "$DAEMON_USER" "$DAEMON_UID" "$DAEMON_PRIMARY_GID" "$DAEMON_USER" "$DAEMON_HOME" "$DAEMON_SHELL" >> "$ROOTFS/etc/passwd"
+grep -q "^${DAEMON_USER}:" "$ROOTFS/etc/shadow" || \
+    printf '%s:!:19000:0:99999:7:::\n' "$DAEMON_USER" >> "$ROOTFS/etc/shadow"
+mkdir -p "$ROOTFS$DAEMON_HOME"
+chown "$DAEMON_UID:$DAEMON_PRIMARY_GID" "$ROOTFS$DAEMON_HOME"
+chmod 0755 "$ROOTFS$DAEMON_HOME"
 
 # Autologin uses a normal desktop user while root remains available on tty1
 # and through the project's existing key-only SSH policy.

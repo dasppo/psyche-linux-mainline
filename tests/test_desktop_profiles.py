@@ -39,6 +39,27 @@ class DesktopProfiles(unittest.TestCase):
             second.write_text(json.dumps(desktop_profile.manifest("kde"), indent=2, sort_keys=True) + "\n")
             self.assertEqual(first.read_bytes(), second.read_bytes())
 
+    def test_profiles_create_display_manager_accounts(self):
+        expected = {
+            "kde": ("sddm", 105, "sddm", 105, "video", 27),
+            "xfce": ("lightdm", 106, "lightdm", 106, "lightdm", 106),
+            "gnome": ("gdm", 32, "gdm", 32, "gdm", 32),
+        }
+        for desktop, values in expected.items():
+            with self.subTest(desktop=desktop):
+                account = desktop_profile.daemon_account(desktop)
+                self.assertEqual((account["user"], account["uid"], account["group"],
+                                  account["gid"], account["primary_group"],
+                                  account["primary_gid"]), values)
+                self.assertEqual(desktop_profile.manifest(desktop)["daemon_account"], account)
+
+    def test_sddm_service_runs_in_background_without_incorrect_start_post_wait(self):
+        service = (ROOT / "nura_pmaports/rootfs/desktops/kde/sddm.initd").read_text()
+        self.assertIn("command_background=true", service)
+        self.assertIn("pidfile=/run/sddm.pid", service)
+        self.assertNotIn("start_post", service)
+        self.assertNotIn("ewaitfile", service)
+
     def test_rootfs_and_workflow_use_profile_contract(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
@@ -48,6 +69,8 @@ class DesktopProfiles(unittest.TestCase):
         self.assertIn('${DESKTOP:-${PSYCHE_DESKTOP:-kde}}', build)
         self.assertIn('desktop_profile.py" packages', build)
         self.assertIn('desktop_profile.py" services', build)
+        self.assertIn('desktop_profile.py" account', build)
+        self.assertIn('desktops/kde/sddm.initd', build)
         self.assertIn('psyche-desktop-profile.json', build)
         self.assertIn('expected_manifest = desktop_profile.manifest', audit)
         self.assertIn('userspace.commit', assemble)
