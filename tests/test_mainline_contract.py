@@ -55,6 +55,18 @@ class MainlineContract(unittest.TestCase):
         merged.update(diag)
         self.assertEqual(merged["CONFIG_MHI_BUS_DEBUG"], "y")
 
+    def test_mhi_startup_tracing_is_opt_in_and_read_only(self):
+        name = "0009-mhi-diagnostic-tracing.patch"
+        stage = (ROOT / "tools/stage_mainline_kernel.py").read_text()
+        patch = (ROOT / "kernel/patches" / name).read_text()
+        added = "\n".join(line[1:] for line in patch.splitlines()
+                           if line.startswith("+") and not line.startswith("+++"))
+        self.assertIn(f'"{name}"', stage)
+        self.assertIn("IS_ENABLED(CONFIG_MHI_BUS_DEBUG)", added)
+        for marker in ("mhi-diag: msi ack", "mhi-diag: ctrl event", "mhi-diag: queue transition"):
+            self.assertIn(marker, added)
+        self.assertNotRegex(added, r"\b(?:mhi_write_reg|mhi_set_mhi_state|mhi_ring_er_db)\s*\(")
+
     def test_assembly_is_offline(self):
         for name in ("assemble_mainline", "build_mainline_rootfs", "build_mainline_initramfs", "pack_mainline_boot"):
             script = (ROOT / f"tools/{name}.sh").read_text()

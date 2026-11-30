@@ -17,6 +17,16 @@ The bundle in `out/psyche-kernel/` contains the kernel, device tree, modules,
 rescue reboot helper and manifest. `BUNDLE` overrides that output location.
 Use a fresh `SOURCE_CACHE` after modifying the kernel patches or staging code.
 The GitHub Actions `Mainline kernel` workflow can build the same bundle.
+To build the opt-in MHI startup diagnostics locally, add the diagnostic
+fragment:
+
+```sh
+make -j"$(nproc)" kernel-bundle \
+  EXTRA_FRAGMENT="$PWD/kernel/configs/psyche-diag.fragment"
+```
+
+This enables additional `mhi-diag` messages in the kernel log. The default
+production build keeps `CONFIG_MHI_BUS_DEBUG` disabled.
 
 ## Offline image assembly
 

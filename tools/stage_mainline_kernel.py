@@ -20,6 +20,7 @@ PATCHES = (
     "0006-camss-cphy-sm8250.patch",
     "0007-pcie-qcom-sm8250-no-l0s.patch",
     "0008-mhi-use-qcom-sdx55-profile.patch",
+    "0009-mhi-diagnostic-tracing.patch",
 )
 
 
