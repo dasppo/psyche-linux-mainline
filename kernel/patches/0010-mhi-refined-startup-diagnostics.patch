@@ -1,0 +1,223 @@
+From: dasppo <362063880+dasppo@users.noreply.github.com>
+Subject: [PATCH] bus: mhi: host: refine startup diagnostics
+
+Trace the DesignWare and Qualcomm PCIe setup that feeds the X55M MSI
+receive path, and expose MHI ring context while the controller is still
+inactive. This distinguishes a missing MSI interrupt from a device that
+has not advanced its event-ring pointers.
+
+Match the intended PCIe controller by device name instead of PCI domain,
+because the X55M controller is not always enumerated in domain 2. Add
+no register writes or state transitions; every diagnostic read and log
+remains gated by CONFIG_MHI_BUS_DEBUG.
+
+Signed-off-by: dasppo <362063880+dasppo@users.noreply.github.com>
+---
+--- a/drivers/pci/controller/dwc/pcie-designware-host.c
++++ b/drivers/pci/controller/dwc/pcie-designware-host.c
+@@ -19,6 +19,7 @@
+ #include <linux/pci.h>
+ #include <linux/pci_regs.h>
+ #include <linux/platform_device.h>
++#include <linux/string.h>
+ 
+ #include "../pci-host-common.h"
+ #include "../../pci.h"
+@@ -28,12 +29,14 @@
+ static struct pci_ops dw_pcie_ecam_ops;
+ static struct pci_ops dw_child_pcie_ops;
+ 
+-#define MHI_DIAG_PCI_DOMAIN 2
++#define MHI_DIAG_PCIE_DEVICE "1c10000.pcie"
+ 
+ static bool dw_pci_is_mhi_diag_target(struct dw_pcie_rp *pp)
+ {
+-	return IS_ENABLED(CONFIG_MHI_BUS_DEBUG) && pp->bridge &&
+-	       pp->bridge->domain_nr == MHI_DIAG_PCI_DOMAIN;
++	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
++
++	return IS_ENABLED(CONFIG_MHI_BUS_DEBUG) && pci->dev &&
++	       !strcmp(dev_name(pci->dev), MHI_DIAG_PCIE_DEVICE);
+ }
+ 
+ #ifdef CONFIG_SMP
+@@ -82,8 +85,8 @@
+ 	num_ctrls = pp->num_vectors / MAX_MSI_IRQS_PER_CTRL;
+ 	if (diag)
+ 		dev_info(pci->dev,
+-			 "mhi-diag: msi irq domain=%d parent_irq=%d vectors=%u ctrls=%u\n",
+-			 pp->bridge->domain_nr, pp->msi_irq[0],
++			 "mhi-diag: msi irq device=%s parent_irq=%d vectors=%u ctrls=%u\n",
++			 dev_name(pci->dev), pp->msi_irq[0],
+ 			 pp->num_vectors, num_ctrls);
+ 
+ 	for (i = 0; i < num_ctrls; i++) {
+@@ -300,6 +303,12 @@
+ 
+ 	num_ctrls = pp->num_vectors / MAX_MSI_IRQS_PER_CTRL;
+ 
++	if (dw_pci_is_mhi_diag_target(pp))
++		dev_info(pci->dev,
++			 "mhi-diag: msi init enter device=%s vectors=%u data=%#llx mask=%#x\n",
++			 dev_name(pci->dev), pp->num_vectors, msi_target,
++			 pp->irq_mask[0]);
++
+ 	/* Initialize IRQ Status array */
+ 	for (ctrl = 0; ctrl < num_ctrls; ctrl++) {
+ 		dw_pcie_writel_dbi(pci, PCIE_MSI_INTR0_MASK +
+@@ -313,6 +322,16 @@
+ 	/* Program the msi_data */
+ 	dw_pcie_writel_dbi(pci, PCIE_MSI_ADDR_LO, lower_32_bits(msi_target));
+ 	dw_pcie_writel_dbi(pci, PCIE_MSI_ADDR_HI, upper_32_bits(msi_target));
++
++	if (dw_pci_is_mhi_diag_target(pp))
++		dev_info(pci->dev,
++			 "mhi-diag: msi init done device=%s addr_lo=%#x addr_hi=%#x enable=%#x mask=%#x status=%#x\n",
++			 dev_name(pci->dev),
++			 dw_pcie_readl_dbi(pci, PCIE_MSI_ADDR_LO),
++			 dw_pcie_readl_dbi(pci, PCIE_MSI_ADDR_HI),
++			 dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_ENABLE),
++			 dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_MASK),
++			 dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS));
+ }
+ EXPORT_SYMBOL_GPL(dw_pcie_msi_init);
+ 
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1080,6 +1080,15 @@
+ 
+ 	qcom_pcie_set_slot_nccs(pcie->pci);
+ 
++	if (IS_ENABLED(CONFIG_MHI_BUS_DEBUG))
++		dev_info(pcie->pci->dev,
++			 "mhi-diag: qcom pcie device=%s halt=%#x halt_v2=%#x bdf_to_sid=%#x sid_offset=%#x\n",
++			 dev_name(pcie->pci->dev),
++			 readl(pcie->parf + PARF_AXI_MSTR_WR_ADDR_HALT),
++			 readl(pcie->parf + PARF_AXI_MSTR_WR_ADDR_HALT_V2),
++			 readl(pcie->parf + PARF_BDF_TO_SID_CFG),
++			 readl(pcie->parf + PARF_SID_OFFSET));
++
+ 	return 0;
+ }
+ 
+@@ -1142,6 +1151,10 @@
+ 	val &= ~BDF_TO_SID_BYPASS;
+ 	writel(val, pcie->parf + PARF_BDF_TO_SID_CFG);
+ 
++	if (IS_ENABLED(CONFIG_MHI_BUS_DEBUG))
++		dev_info(dev, "mhi-diag: qcom pcie sid config=%#x\n",
++			 readl(pcie->parf + PARF_BDF_TO_SID_CFG));
++
+ 	map = kzalloc(size, GFP_KERNEL);
+ 	if (!map)
+ 		return -ENOMEM;
+--- a/drivers/bus/mhi/host/debugfs.c
++++ b/drivers/bus/mhi/host/debugfs.c
+@@ -43,8 +43,10 @@
+ 	struct mhi_event_ctxt *er_ctxt;
+ 	int i;
+ 
+-	if (!mhi_is_active(mhi_cntrl)) {
+-		seq_puts(m, "Device not ready\n");
++	mutex_lock(&mhi_cntrl->pm_mutex);
++	if (!mhi_cntrl->mhi_ctxt) {
++		seq_puts(m, "Device context unavailable\n");
++		mutex_unlock(&mhi_cntrl->pm_mutex);
+ 		return -ENODEV;
+ 	}
+ 
+@@ -76,6 +78,7 @@
+ 			   &mhi_event->db_cfg.db_val);
+ 	}
+ 
++	mutex_unlock(&mhi_cntrl->pm_mutex);
+ 	return 0;
+ }
+ 
+@@ -86,8 +89,10 @@
+ 	struct mhi_chan_ctxt *chan_ctxt;
+ 	int i;
+ 
+-	if (!mhi_is_active(mhi_cntrl)) {
+-		seq_puts(m, "Device not ready\n");
++	mutex_lock(&mhi_cntrl->pm_mutex);
++	if (!mhi_cntrl->mhi_ctxt) {
++		seq_puts(m, "Device context unavailable\n");
++		mutex_unlock(&mhi_cntrl->pm_mutex);
+ 		return -ENODEV;
+ 	}
+ 
+@@ -102,7 +107,7 @@
+ 			continue;
+ 		}
+ 
+-		if (!mhi_chan->mhi_dev)
++		if (!mhi_chan->configured)
+ 			continue;
+ 
+ 		seq_printf(m,
+@@ -120,11 +125,13 @@
+ 			   le64_to_cpu(chan_ctxt->rbase), le64_to_cpu(chan_ctxt->rlen),
+ 			   le64_to_cpu(chan_ctxt->rp), le64_to_cpu(chan_ctxt->wp));
+ 
+-		seq_printf(m, " local rp: 0x%pK local wp: 0x%pK db: 0x%pad\n",
++		seq_printf(m, " local rp: 0x%pK local wp: 0x%pK db: 0x%pad client=%d\n",
+ 			   ring->rp, ring->wp,
+-			   &mhi_chan->db_cfg.db_val);
++			   &mhi_chan->db_cfg.db_val,
++			   !!mhi_chan->mhi_dev);
+ 	}
+ 
++	mutex_unlock(&mhi_cntrl->pm_mutex);
+ 	return 0;
+ }
+ 
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -247,6 +247,7 @@
+ 	/* Add elements to all SW event rings */
+ 	mhi_event = mhi_cntrl->mhi_event;
+ 	for (i = 0; i < mhi_cntrl->total_ev_rings; i++, mhi_event++) {
++		struct mhi_event_ctxt *er_ctxt = &mhi_cntrl->mhi_ctxt->er_ctxt[i];
+ 		struct mhi_ring *ring = &mhi_event->ring;
+ 
+ 		/* Skip if this is an offload or HW event */
+@@ -259,8 +260,13 @@
+ 		smp_wmb();
+ 
+ 		if (IS_ENABLED(CONFIG_MHI_BUS_DEBUG))
+-			dev_info(dev, "mhi-diag: ready event ring er=%u local_off=%td wp_off=%td db=%#llx\n",
++			dev_info(dev,
++				 "mhi-diag: ready event ring er=%u rbase=%#llx rlen=%#llx ctx_rp=%#llx ctx_wp=%#llx local_off=%td wp_off=%td db=%#llx\n",
+ 				 mhi_event->er_index,
++				 (unsigned long long)le64_to_cpu(er_ctxt->rbase),
++				 (unsigned long long)le64_to_cpu(er_ctxt->rlen),
++				 (unsigned long long)le64_to_cpu(er_ctxt->rp),
++				 (unsigned long long)le64_to_cpu(er_ctxt->wp),
+ 				 (char *)ring->rp - (char *)ring->base,
+ 				 (char *)ring->wp - (char *)ring->base,
+ 				 (unsigned long long)le64_to_cpu(*ring->ctxt_wp));
+@@ -276,6 +282,23 @@
+ 		dev_info(dev, "mhi-diag: ready transition writes host M0\n");
+ 	mhi_set_mhi_state(mhi_cntrl, MHI_STATE_M0);
+ 	if (IS_ENABLED(CONFIG_MHI_BUS_DEBUG)) {
++		mhi_event = mhi_cntrl->mhi_event;
++		for (i = 0; i < mhi_cntrl->total_ev_rings; i++, mhi_event++) {
++			struct mhi_event_ctxt *er_ctxt;
++			struct mhi_ring *ring;
++
++			if (mhi_event->offload_ev || mhi_event->hw_ring)
++				continue;
++
++			er_ctxt = &mhi_cntrl->mhi_ctxt->er_ctxt[i];
++			ring = &mhi_event->ring;
++			dev_info(dev,
++				 "mhi-diag: post-M0 ring er=%u ctx_rp=%#llx ctx_wp=%#llx local_off=%td\n",
++				 mhi_event->er_index,
++				 (unsigned long long)le64_to_cpu(er_ctxt->rp),
++				 (unsigned long long)le64_to_cpu(er_ctxt->wp),
++				 (char *)ring->rp - (char *)ring->base);
++		}
+ 		hw_state = mhi_get_mhi_state(mhi_cntrl);
+ 		hw_ee = mhi_get_exec_env(mhi_cntrl);
+ 	}

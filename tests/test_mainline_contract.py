@@ -84,6 +84,20 @@ class MainlineContract(unittest.TestCase):
             self.assertIn(marker, added)
         self.assertNotRegex(added, r"\b(?:mhi_write_reg|mhi_set_mhi_state|mhi_ring_er_db)\s*\(")
 
+    def test_mhi_refined_startup_diagnostics_are_gated(self):
+        name = "0010-mhi-refined-startup-diagnostics.patch"
+        stage = (ROOT / "tools/stage_mainline_kernel.py").read_text()
+        patch = (ROOT / "kernel/patches" / name).read_text()
+        added = "\n".join(line[1:] for line in patch.splitlines()
+                           if line.startswith("+") and not line.startswith("+++"))
+        self.assertIn(f'"{name}"', stage)
+        self.assertIn("IS_ENABLED(CONFIG_MHI_BUS_DEBUG)", added)
+        for marker in ("MHI_DIAG_PCIE_DEVICE", "msi init enter",
+                       "msi init done", "qcom pcie device=",
+                       "ready event ring", "post-M0 ring", "client=%d"):
+            self.assertIn(marker, added)
+        self.assertNotRegex(added, r"\b(?:writel|mhi_write_reg|mhi_set_mhi_state|mhi_ring_er_db)\s*\(")
+
     def test_assembly_is_offline(self):
         for name in ("assemble_mainline", "build_mainline_rootfs", "build_mainline_initramfs", "pack_mainline_boot"):
             script = (ROOT / f"tools/{name}.sh").read_text()

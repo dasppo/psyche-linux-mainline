@@ -21,6 +21,7 @@ PATCHES = (
     "0007-pcie-qcom-sm8250-no-l0s.patch",
     "0008-mhi-use-qcom-sdx55-profile.patch",
     "0009-mhi-diagnostic-tracing.patch",
+    "0010-mhi-refined-startup-diagnostics.patch",
 )
 
 
