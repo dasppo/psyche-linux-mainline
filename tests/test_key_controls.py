@@ -37,6 +37,9 @@ class HardwareKeyContract(unittest.TestCase):
         self.assertEqual(keyd["scale_volume"](0, 673, -5), 0)
         self.assertLessEqual(keyd["scale_volume"](600, 673, 5), 673)
         self.assertEqual(keyd["parse_amixer_values"](": values=673,673"), 673)
+        self.assertEqual(keyd["parse_amixer_control_id"](
+            "numid=1,iface=MIXER,name='SPK Digital PCM Volume'",
+            "SPK Digital PCM Volume"), 1)
         config = keyd["parse_config"](
             "long_press_ms=2500\nvolume_step_percent=4\n"
             "power_long_command=/sbin/poweroff\nsession_lock_command=\n"
@@ -55,6 +58,10 @@ class HardwareKeyContract(unittest.TestCase):
         self.assertIn("EVIOCGRAB", keyd)
         self.assertIn("SAFE_ALSA_CONTROLS", keyd)
         self.assertIn("session_lock_command", keyd)
+        self.assertIn("cset", keyd)
+        self.assertIn("fb0/blank", keyd)
+        self.assertNotIn('"sget"', keyd)
+        self.assertNotIn('"sset"', keyd)
         self.assertNotIn("shell=True", keyd)
 
 
