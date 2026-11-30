@@ -99,6 +99,16 @@ apk_args=(add --no-scripts
 # Validate that the selected overlay can also be installed into the package tree.
 python3 "$root/tools/rootfs_hardware.py" install "$hardware" "$rootfs"
 configure_slpi_userspace "$rootfs" "$overlays/slpi"
+
+# Three-button policy daemon. It owns the built-in power and volume devices so
+# Weston and the daemon cannot apply the same key action twice.
+install -D -m 0755 "$overlays/input/usr/local/sbin/psyche-keyd" \
+    "$rootfs/usr/local/sbin/psyche-keyd"
+install -D -m 0755 "$overlays/input/etc/init.d/psyche-keyd" \
+    "$rootfs/etc/init.d/psyche-keyd"
+install -D -m 0644 "$overlays/input/etc/psyche-keyd.conf" \
+    "$rootfs/etc/psyche-keyd.conf"
+
 if (( preflight )); then
     printf '[PASS] Hardware payload and signed APK installation (offline)\n'
     exit 0
@@ -384,7 +394,7 @@ enable_svc() {
 }
 for s in devfs dmesg udev udev-trigger hwdrivers; do enable_svc sysinit "$s"; done
 for s in modules sysctl hostname bootmisc syslog; do enable_svc boot "$s"; done
-for s in local networking sshd chronyd dbus seatd psyche-charge-guard bluetooth tqftpserv hexagonrpcd-sdsp iio-sensor-proxy wpa_supplicant networkmanager; do enable_svc default "$s"; done
+for s in local networking sshd chronyd dbus seatd psyche-keyd psyche-charge-guard bluetooth tqftpserv hexagonrpcd-sdsp iio-sensor-proxy wpa_supplicant networkmanager; do enable_svc default "$s"; done
 for s in mount-ro killprocs savecache; do enable_svc shutdown "$s"; done
 
 python3 "$ROOT_DIR/tools/install_modem_quarantine.py" "$ROOTFS"

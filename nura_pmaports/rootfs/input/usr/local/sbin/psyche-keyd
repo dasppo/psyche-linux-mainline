@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Policy daemon for the three built-in Xiaomi 12X hardware keys.
+
+The kernel already reports KEY_POWER, KEY_VOLUMEUP and KEY_VOLUMEDOWN.  This
+daemon adds the missing duration policy without sending synthetic input:
+
+* short power press: blank/unblank the connected DRM output;
+* power held for the configured threshold: run an orderly power action;
+* volume press/hold: adjust the active sink with a safe ALSA fallback.
+
+A secure lock screen cannot be implemented behind the compositor's back.  If a
+session-lock command or loginctl is available, it is requested before the
+display is blanked; otherwise this is display blanking, not authentication.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import logging
+import os
+import re
+import select
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+EV_KEY = 1
+KEY_VOLUMEDOWN = 114
+KEY_VOLUMEUP = 115
+KEY_POWER = 116
+
+DEVICE_ROLES = {
+    "pm8941_pwrkey": KEY_POWER,
+    "pm8941_resin": KEY_VOLUMEDOWN,
+    "GPIO Buttons": KEY_VOLUMEUP,
+}
+
+# The UCM baseline uses these raw values as its maximum safe digital gain.
+SAFE_ALSA_CONTROLS = (
+    ("SPK Digital PCM Volume", 673),
+    ("RCV Digital PCM Volume", 577),
+)
+
+DEFAULT_CONFIG_PATH = Path("/etc/psyche-keyd.conf")
+DEFAULT_CONFIG = {
+    "long_press_ms": 2000,
+    "volume_step_percent": 5,
+    "power_long_command": "/sbin/poweroff",
+    "session_lock_command": "",
+}
+
+INPUT_EVENT = struct.Struct("llHHi")
+RESUME_GAP_SECONDS = 2.0
+VOLUME_REPEAT_DELAY_SECONDS = 0.45
+VOLUME_REPEAT_INTERVAL_SECONDS = 0.16
+WPCTL_RETRY_SECONDS = 10.0
+
+
+def _ioc(direction: int, kind: str, number: int, size: int) -> int:
+    return (direction << 30) | (size << 16) | (ord(kind) << 8) | number
+
+
+EVIOCGRAB = _ioc(1, "E", 0x90, struct.calcsize("i"))
+
+
+def boottime() -> float:
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def classify_power(held_seconds: float, threshold_ms: int) -> str:
+    """Classify one completed power press."""
+    return "long" if held_seconds * 1000.0 >= threshold_ms else "short"
+
+
+def scale_volume(current: int, maximum: int, delta_percent: int) -> int:
+    """Move a raw ALSA control without crossing its board-safe maximum."""
+    step = max(1, maximum * abs(delta_percent) // 100)
+    if delta_percent < 0:
+        step = -step
+    return max(0, min(maximum, current + step))
+
+
+def parse_amixer_values(output: str) -> int | None:
+    match = re.search(r"\bvalues=(\d+)", output)
+    return int(match.group(1)) if match else None
+
+
+def parse_config(text: str) -> dict[str, object]:
+    config = dict(DEFAULT_CONFIG)
+    for line_number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise ValueError(f"line {line_number}: expected key=value")
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key in ("long_press_ms", "volume_step_percent"):
+            config[key] = int(value)
+        elif key in ("power_long_command", "session_lock_command"):
+            config[key] = value
+        else:
+            raise ValueError(f"line {line_number}: unknown key {key}")
+
+    config["long_press_ms"] = max(500, min(10000, int(config["long_press_ms"])))
+    config["volume_step_percent"] = max(1, min(20, int(config["volume_step_percent"])))
+    if str(config["power_long_command"]).strip().lower() == "none":
+        config["power_long_command"] = ""
+    if str(config["session_lock_command"]).strip().lower() == "none":
+        config["session_lock_command"] = ""
+    return config
+
+
+def load_config(path: Path) -> dict[str, object]:
+    try:
+        return parse_config(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        logging.info("no %s; using safe defaults", path)
+    except (OSError, ValueError) as error:
+        logging.error("ignoring invalid %s: %s", path, error)
+    return dict(DEFAULT_CONFIG)
+
+
+def run_command(line: str, *, timeout: float = 5.0) -> bool:
+    argv = shlex.split(line)
+    if not argv:
+        return False
+    if not os.path.isabs(argv[0]):
+        executable = shutil.which(argv[0])
+        if executable is None:
+            logging.error("command not found: %s", argv[0])
+            return False
+        argv[0] = executable
+    elif not os.access(argv[0], os.X_OK):
+        logging.error("command is not executable: %s", argv[0])
+        return False
+    try:
+        result = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        logging.error("command %s failed: %s", argv[0], error)
+        return False
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        logging.warning("command %s exited %d%s", argv[0], result.returncode,
+                        f": {detail}" if detail else "")
+        return False
+    return True
+
+
+def request_session_lock(config: dict[str, object]) -> None:
+    command = str(config.get("session_lock_command", "")).strip()
+    if command:
+        if run_command(command):
+            logging.info("session lock requested")
+        return
+    if shutil.which("loginctl"):
+        if run_command("loginctl lock-sessions"):
+            logging.info("loginctl lock requested")
+
+
+def toggle_display(config: dict[str, object]) -> str:
+    outputs: list[tuple[Path, str]] = []
+    for status in sorted(Path("/sys/class/drm").glob("card*-*/status")):
+        try:
+            connected = status.read_text().strip() == "connected"
+        except OSError:
+            continue
+        dpms = status.parent / "dpms"
+        if not connected or not dpms.is_file():
+            continue
+        try:
+            current = dpms.read_text().strip().lower()
+        except OSError:
+            continue
+        outputs.append((dpms, current))
+
+    if outputs:
+        target = "on" if any(current == "off" for _, current in outputs) else "off"
+        if target == "off":
+            request_session_lock(config)
+        for path, _ in outputs:
+            try:
+                path.write_text(f"{target}\n", encoding="ascii")
+            except OSError as error:
+                logging.error("failed to write %s: %s", path, error)
+                return "error"
+        logging.info("display %s", target)
+        return target
+
+    blank = Path("/sys/class/graphics/fb0/blank")
+    if blank.is_file():
+        try:
+            current = int(blank.read_text().strip())
+            target = "on" if current else "off"
+            if target == "off":
+                request_session_lock(config)
+            blank.write_text("0\n" if target == "on" else "4\n", encoding="ascii")
+            logging.info("framebuffer %s", target)
+            return target
+        except (OSError, ValueError) as error:
+            logging.error("framebuffer blank control failed: %s", error)
+
+    logging.error("no writable display blank control")
+    return "error"
+
+
+class VolumeController:
+    def __init__(self, step_percent: int):
+        self.step_percent = step_percent
+        self.wpctl_retry_after = 0.0
+
+    def _pipewire(self) -> bool:
+        now = time.monotonic()
+        if now < self.wpctl_retry_after:
+            return False
+        wpctl = shutil.which("wpctl")
+        if not wpctl:
+            self.wpctl_retry_after = now + WPCTL_RETRY_SECONDS
+            return False
+        direction = "+" if self._delta > 0 else "-"
+        env = os.environ.copy()
+        env.setdefault("XDG_RUNTIME_DIR", "/run/user/0")
+        try:
+            result = subprocess.run(
+                [wpctl, "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@",
+                 f"{self.step_percent}%{direction}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            self.wpctl_retry_after = now + WPCTL_RETRY_SECONDS
+            return False
+        if result.returncode:
+            self.wpctl_retry_after = now + WPCTL_RETRY_SECONDS
+            return False
+        self.wpctl_retry_after = 0.0
+        return True
+
+    def _alsa(self) -> bool:
+        changed = False
+        amixer = shutil.which("amixer")
+        if not amixer:
+            return False
+        for control, maximum in SAFE_ALSA_CONTROLS:
+            try:
+                current_result = subprocess.run(
+                    [amixer, "-c", "0", "sget", control],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2,
+                    check=False,
+                )
+                if current_result.returncode:
+                    continue
+                current = parse_amixer_values(current_result.stdout)
+                if current is None:
+                    continue
+                target = scale_volume(current, maximum, self._delta)
+                set_result = subprocess.run(
+                    [amixer, "-c", "0", "sset", control, str(target)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                    check=False,
+                )
+                if set_result.returncode == 0:
+                    changed = True
+                    logging.info("%s %d -> %d", control, current, target)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+        return changed
+
+    def adjust(self, delta: int) -> bool:
+        self._delta = delta * self.step_percent
+        if self._pipewire():
+            logging.info("PipeWire volume %+d%%", self._delta)
+            return True
+        if self._alsa():
+            return True
+        logging.warning("no controllable audio sink")
+        return False
+
+
+@dataclass
+class InputDevice:
+    path: Path
+    name: str
+    role: int
+    fd: int
+    pending: bytearray = field(default_factory=bytearray)
+
+
+class KeyDaemon:
+    def __init__(self, config: dict[str, object]):
+        self.config = config
+        self.threshold = int(config["long_press_ms"]) / 1000.0
+        self.volume = VolumeController(int(config["volume_step_percent"]))
+        self.devices: dict[Path, InputDevice] = {}
+        self.power_started: float | None = None
+        self.power_long_sent = False
+        self.resume_ignore_until = 0.0
+        self.volume_repeat_at: dict[int, float] = {}
+
+    def scan(self) -> None:
+        present = {Path(f"/dev/input/{entry.name}") for entry in Path("/sys/class/input").glob("event*")}
+        for path, device in list(self.devices.items()):
+            if path not in present:
+                self._drop(device)
+
+        for sys_event in sorted(Path("/sys/class/input").glob("event*")):
+            path = Path("/dev/input") / sys_event.name
+            if path in self.devices:
+                continue
+            try:
+                name = (sys_event / "device/name").read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            role = DEVICE_ROLES.get(name)
+            if role is None:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                fcntl.ioctl(fd, EVIOCGRAB, 1)
+            except OSError as error:
+                try:
+                    os.close(fd)
+                except (UnboundLocalError, OSError):
+                    pass
+                logging.error("cannot grab %s (%s): %s", path, name, error)
+                continue
+            self.devices[path] = InputDevice(path, name, role, fd)
+            logging.info("grabbed %s (%s)", path, name)
+
+    def _drop(self, device: InputDevice) -> None:
+        logging.warning("input device removed: %s", device.path)
+        try:
+            os.close(device.fd)
+        except OSError:
+            pass
+        self.devices.pop(device.path, None)
+
+    def _read(self, device: InputDevice) -> list[tuple[int, int, int]]:
+        try:
+            data = os.read(device.fd, INPUT_EVENT.size * 64)
+        except BlockingIOError:
+            return []
+        except OSError:
+            self._drop(device)
+            return []
+        if not data:
+            self._drop(device)
+            return []
+        device.pending.extend(data)
+        events = []
+        while len(device.pending) >= INPUT_EVENT.size:
+            event = INPUT_EVENT.unpack_from(device.pending)
+            del device.pending[:INPUT_EVENT.size]
+            events.append((event[2], event[3], event[4]))
+        return events
+
+    def _long_power(self) -> None:
+        self.power_long_sent = True
+        command = str(self.config.get("power_long_command", "")).strip()
+        if not command:
+            logging.info("power long press ignored: no command configured")
+            return
+        logging.warning("power long press: %s", command)
+        run_command(command, timeout=10)
+
+    def _power_event(self, value: int, now: float) -> None:
+        if value == 1:
+            if now < self.resume_ignore_until:
+                logging.info("ignoring power press during wake transition")
+                self.power_started = None
+                return
+            self.power_started = now
+            self.power_long_sent = False
+            return
+        if value != 0:
+            return
+        if self.power_started is None:
+            return
+        held = now - self.power_started
+        self.power_started = None
+        if self.power_long_sent:
+            return
+        action = classify_power(held, int(self.config["long_press_ms"]))
+        logging.info("power %s press (%.3fs)", action, held)
+        if action == "long":
+            self._long_power()
+        else:
+            toggle_display(self.config)
+
+    def _volume_event(self, code: int, value: int, now: float) -> None:
+        if value == 0:
+            self.volume_repeat_at.pop(code, None)
+            return
+        if value not in (1, 2):
+            return
+        direction = 1 if code == KEY_VOLUMEUP else -1
+        if self.volume.adjust(direction):
+            self.volume_repeat_at[code] = now + (
+                VOLUME_REPEAT_DELAY_SECONDS if value == 1 else VOLUME_REPEAT_INTERVAL_SECONDS
+            )
+        else:
+            self.volume_repeat_at[code] = now + 1.0
+
+    def _handle(self, device: InputDevice, event: tuple[int, int, int], now: float) -> None:
+        event_type, code, value = event
+        if event_type != EV_KEY or code != device.role:
+            return
+        if code == KEY_POWER:
+            self._power_event(value, now)
+        else:
+            self._volume_event(code, value, now)
+
+    def _run_timers(self, now: float) -> None:
+        if (self.power_started is not None and not self.power_long_sent and
+                now - self.power_started >= self.threshold):
+            self._long_power()
+        for code, deadline in list(self.volume_repeat_at.items()):
+            if now >= deadline:
+                direction = 1 if code == KEY_VOLUMEUP else -1
+                if self.volume.adjust(direction):
+                    self.volume_repeat_at[code] = now + VOLUME_REPEAT_INTERVAL_SECONDS
+                else:
+                    self.volume_repeat_at[code] = now + 1.0
+
+    def run(self) -> None:
+        next_scan = 0.0
+        last_boottime = boottime()
+        logging.info("started; long_press=%dms volume_step=%d%%",
+                     self.config["long_press_ms"], self.config["volume_step_percent"])
+        while True:
+            now = boottime()
+            if now - last_boottime > RESUME_GAP_SECONDS:
+                self.resume_ignore_until = now + 2.0
+                logging.info("system resume detected; suppressing immediate power action")
+            last_boottime = now
+
+            if now >= next_scan:
+                self.scan()
+                next_scan = now + 2.0
+
+            deadlines = [next_scan]
+            if self.power_started is not None and not self.power_long_sent:
+                deadlines.append(self.power_started + self.threshold)
+            deadlines.extend(self.volume_repeat_at.values())
+            timeout = max(0.0, min(0.2, min(deadlines) - now))
+
+            if self.devices:
+                poller = select.poll()
+                by_fd = {}
+                for device in self.devices.values():
+                    poller.register(device.fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+                    by_fd[device.fd] = device
+                for fd, mask in poller.poll(int(timeout * 1000)):
+                    device = by_fd.get(fd)
+                    if device is None:
+                        continue
+                    if mask & (select.POLLERR | select.POLLHUP):
+                        self._drop(device)
+                        continue
+                    event_time = boottime()
+                    for event in self._read(device):
+                        self._handle(device, event, event_time)
+            else:
+                time.sleep(timeout)
+
+            self._run_timers(boottime())
+
+
+def main() -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="psyche-keyd: %(levelname)s: %(message)s",
+        stream=sys.stdout,
+    )
+    config = load_config(DEFAULT_CONFIG_PATH)
+    try:
+        KeyDaemon(config).run()
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

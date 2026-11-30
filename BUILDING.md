@@ -58,3 +58,20 @@ make assemble BUNDLE="$PWD/out/psyche-kernel" ASSEMBLY_OUTPUT="$HOME/psyche-imag
 
 The output directory must not already exist. Assembly checks the bundle and
 reads back the boot and ext4 images without accessing a connected device.
+
+## Hardware keys
+
+The assembled rootfs runs `psyche-keyd`, which owns the built-in power and
+volume input devices:
+
+- A short power press toggles DRM DPMS or framebuffer blanking.
+- A power hold of `long_press_ms` runs `power_long_command`; the default is an
+  orderly `/sbin/poweroff`. Both values are in `/etc/psyche-keyd.conf`.
+- Volume Up/Down adjust the PipeWire default sink when available. Without
+  PipeWire they fall back to the speaker and earpiece ALSA controls, capped at
+  the same safe digital gains as the UCM profile.
+
+The daemon requests a compositor-specific `session_lock_command`, or
+`loginctl lock-sessions` when logind is available, before blanking. Without a
+session locker, the action is display blanking rather than authenticated screen
+locking.

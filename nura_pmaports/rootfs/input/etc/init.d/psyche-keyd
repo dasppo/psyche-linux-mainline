@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-only
+
+name="psyche-keyd"
+description="Power and volume key policy for the Xiaomi 12X"
+command="/usr/local/sbin/psyche-keyd"
+command_background=true
+pidfile="/run/psyche-keyd.pid"
+output_log="/var/log/psyche-keyd.log"
+error_log="/var/log/psyche-keyd.log"
+
+depend() {
+    need devfs
+    after seatd
+}

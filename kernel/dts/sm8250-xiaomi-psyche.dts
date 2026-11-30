@@ -151,6 +151,9 @@
 		compatible = "gpio-keys";
 		label = "GPIO Buttons";
 
+		pinctrl-names = "default";
+		pinctrl-0 = <&vol_up_n>;
+
 		key-vol-up {
 			label = "Volume Up";
 			gpios = <&pm8150_gpios 6 GPIO_ACTIVE_LOW>;
@@ -455,11 +458,15 @@
 };
 
 &pon_pwrkey {
+	debounce = <15625>;
+	linux,code = <KEY_POWER>;
 	status = "okay";
 };
 
 &pon_resin {
+	debounce = <15625>;
 	linux,code = <KEY_VOLUMEDOWN>;
+	wakeup-source;
 	status = "okay";
 };
 
@@ -916,6 +923,16 @@
 	regulator-min-microamp = <500000>;
 	regulator-max-microamp = <3000000>;
 	status = "okay";
+};
+
+&pm8150_gpios {
+	vol_up_n: vol-up-n-state {
+		pins = "gpio6";
+		function = "normal";
+		power-source = <1>;
+		input-enable;
+		bias-pull-up;
+	};
 };
 
 &pm8150b_typec {
