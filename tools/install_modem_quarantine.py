@@ -8,7 +8,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAY = ROOT / "nura_pmaports/rootfs/modem"
-AUTOSTART = {"modemmanager", "ofono", "rmtfs", "pd-mapper", "81voltd", "openimsd", "q6voiced"}
+AUTOSTART = {
+    "modemmanager", "ofono", "rmtfs", "pd-mapper", "81voltd", "openimsd", "q6voiced",
+    "msm-modem-uim-selection", "msm-modem-wwan-port",
+}
 
 
 def contained(root, path):

@@ -71,6 +71,7 @@ def audit(image, bundle, hardware):
     require(modem_packages <= packages, f"Missing modem packages: {modem_packages - packages}")
     require(cached_packages <= packages, f"Missing cached packages: {cached_packages - packages}")
     for path in ("/usr/bin/rmtfs", "/usr/bin/81voltd", "/usr/bin/q6voiced",
+                 "/usr/libexec/msm-modem-uim-selection", "/usr/libexec/msm-modem-wwan-port",
                  "/usr/bin/mmcli", "/usr/bin/qmicli", "/usr/bin/qrtr-lookup"):
         read("stat", path)
     cameras = set((ROOT / "nura_pmaports/rootfs/camera-packages.txt").read_text().splitlines())

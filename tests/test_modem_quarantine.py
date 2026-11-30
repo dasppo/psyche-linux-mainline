@@ -18,7 +18,8 @@ class ModemQuarantine(unittest.TestCase):
             (root / "etc/apk").mkdir(parents=True)
             service_dir = root / "etc/runlevels/default"
             service_dir.mkdir(parents=True)
-            for name in ("modemmanager", "rmtfs", "81voltd", "q6voiced", "sshd"):
+            for name in ("modemmanager", "rmtfs", "81voltd", "q6voiced",
+                         "msm-modem-uim-selection", "msm-modem-wwan-port", "sshd"):
                 target = root / f"etc/init.d/{name}"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("#!/sbin/openrc-run\n")

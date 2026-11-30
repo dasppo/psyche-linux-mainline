@@ -50,12 +50,17 @@ class MainlineContract(unittest.TestCase):
         cached = (ROOT / "nura_pmaports/rootfs/modem/cached-packages.txt").read_text().splitlines()
         self.assertTrue({"rmtfs-1.3-r0.apk", "rmtfs-openrc-1.3-r0.apk",
                          "81voltd-1.2.0-r0.apk", "81voltd-openrc-1.2.0-r0.apk",
-                         "q6voiced-0.2.1-r0.apk", "q6voiced-openrc-0.2.1-r0.apk"} <= set(cached))
+                         "q6voiced-0.2.1-r0.apk", "q6voiced-openrc-0.2.1-r0.apk",
+                         "msm-modem-uim-selection-13-r1.apk",
+                         "msm-modem-uim-selection-openrc-13-r1.apk",
+                         "msm-modem-wwan-port-13-r1.apk",
+                         "msm-modem-wwan-port-openrc-13-r1.apk"} <= set(cached))
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         self.assertIn("cached-packages.txt", build)
         self.assertIn('"${cached_packages[@]}"', build)
         quarantine = (ROOT / "tools/install_modem_quarantine.py").read_text()
-        for service in ("rmtfs", "81voltd", "q6voiced"):
+        for service in ("rmtfs", "81voltd", "q6voiced",
+                        "msm-modem-uim-selection", "msm-modem-wwan-port"):
             self.assertIn(f'"{service}"', quarantine)
 
     def test_mhi_debug_is_diagnostic_only(self):
