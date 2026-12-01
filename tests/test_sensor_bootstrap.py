@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import json
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -30,7 +31,29 @@ class SensorBootstrap(unittest.TestCase):
         self.assertIn('KERNEL=="fastrpc-adsp*"', rule)
         self.assertIn('KERNEL=="fastrpc-sdsp*"', rule)
         self.assertEqual(rule.count('ENV{IIO_SENSOR_PROXY_TYPE}+=" ssc-accel"'), 2)
-        self.assertEqual(rule.count('ENV{ACCEL_MOUNT_MATRIX}="-1,0,0;0,1,0;0,0,1"'), 2)
+
+    def test_mount_matrix_matches_all_four_panel_edges(self):
+        rule = (SENSOR_ROOT / "usr/lib/udev/rules.d/99-psyche-sensor.rules").read_text()
+        matrices = re.findall(r'ENV\{ACCEL_MOUNT_MATRIX\}="([^"]+)"', rule)
+        self.assertEqual(len(matrices), 2)
+        self.assertEqual(matrices[0], matrices[1])
+        # Ideal libssc vectors for the four upright poses. iio-sensor-proxy
+        # calls -Y normal, +X left-up, +Y bottom-up and -X right-up.
+        poses = (
+            ("port-down / normal", (0, 1, 0), (0, -1, 0)),
+            ("port-left / left-up", (-1, 0, 0), (1, 0, 0)),
+            ("port-up / bottom-up", (0, -1, 0), (0, 1, 0)),
+            ("port-right / right-up", (1, 0, 0), (-1, 0, 0)),
+            ("face-up", (0, 0, 1), (0, 0, 1)),
+        )
+        for value in matrices:
+            matrix = [tuple(map(float, row.split(","))) for row in value.split(";")]
+            self.assertEqual(tuple(map(len, matrix)), (3, 3, 3))
+            for name, raw, expected in poses:
+                with self.subTest(matrix=value, pose=name):
+                    corrected = tuple(sum(a * b for a, b in zip(row, raw)) for row in matrix)
+                    self.assertEqual(corrected, expected)
+
 
     def test_polkit_service_prepares_its_runtime_directories(self):
         service = (SENSOR_ROOT / "etc/init.d/polkit").read_text()
