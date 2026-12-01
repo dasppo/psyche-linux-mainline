@@ -106,8 +106,10 @@ volume input devices:
   PipeWire they fall back to the speaker and earpiece ALSA controls, capped at
   the same safe digital gains as the UCM profile.
 - Volume Up three times, then Volume Down three times, then Power toggles
-  between the selected desktop display manager on `tty2` and the command-line
-  console on `tty1`.
+  between the command-line console on `tty1` and the graphical session on
+  the virtual terminal assigned by the display manager. The graphical session
+  keeps running while the console is visible; returning activates that session
+  through `loginctl` without restarting the display manager or desktop apps.
   Each volume press must follow the previous one within one second; Power must
   be pressed within three seconds after the last volume press, otherwise the
   sequence is cleared. Volume presses still use the normal volume adjustment

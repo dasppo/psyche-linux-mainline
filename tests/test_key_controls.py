@@ -190,43 +190,6 @@ class HardwareKeyContract(unittest.TestCase):
         self.assertEqual(volume_calls, [1, 1, 1, -1, -1, -1, -1])
         self.assertEqual(actions, ["/run/mode-switch"])
 
-    def test_session_switch_toggles_service_and_virtual_terminals(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            state = base / "state"
-            state.mkdir()
-            bindir = base / "bin"
-            bindir.mkdir()
-            rc_service = bindir / "rc-service"
-            rc_service.write_text(
-                "#!/bin/sh\n"
-                "case \"$1 $2\" in\n"
-                "  \"sddm status\") [ -f \"$FAKE_STATE/running\" ] ;;\n"
-                "  \"sddm start\") : > \"$FAKE_STATE/running\"; printf 'start\\n' >> \"$FAKE_STATE/log\" ;;\n"
-                "  \"sddm stop\") rm -f \"$FAKE_STATE/running\"; printf 'stop\\n' >> \"$FAKE_STATE/log\" ;;\n"
-                "  *) exit 2 ;;\n"
-                "esac\n"
-            )
-            desktop_conf = base / "psyche-desktop.conf"
-            desktop_conf.write_text("desktop=kde\nsession=plasma.desktop\ndisplay_manager=sddm\nservice=sddm\n")
-            chvt = bindir / "chvt"
-            chvt.write_text(
-                "#!/bin/sh\n"
-                "printf 'chvt %s\\n' \"$1\" >> \"$FAKE_STATE/log\"\n"
-            )
-            rc_service.chmod(0o755)
-            chvt.chmod(0o755)
-            env = dict(os.environ, PATH=f"{bindir}:/usr/bin:/bin", FAKE_STATE=str(state),
-                       PSYCHE_DESKTOP_CONFIG=str(desktop_conf))
-            switch = ROOT / "nura_pmaports/rootfs/input/usr/local/sbin/psyche-session-switch"
-
-            subprocess.run([str(switch), "toggle"], env=env, check=True)
-            self.assertTrue((state / "running").exists())
-            subprocess.run([str(switch), "toggle"], env=env, check=True)
-            self.assertFalse((state / "running").exists())
-            self.assertEqual((state / "log").read_text().splitlines(),
-                             ["chvt 2", "start", "chvt 2", "stop", "chvt 1"])
-
     def test_key_daemon_is_installed_and_enabled(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         service = (ROOT / "nura_pmaports/rootfs/input/etc/init.d/psyche-keyd").read_text()
@@ -254,6 +217,191 @@ class HardwareKeyContract(unittest.TestCase):
         self.assertNotIn('"sget"', keyd)
         self.assertNotIn('"sset"', keyd)
         self.assertNotIn("shell=True", keyd)
+
+
+class SessionSwitchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.state = self.base / "state"
+        self.state.mkdir()
+        (self.state / "sessions").mkdir()
+        (self.state / "active").write_text("tty1\n")
+        bindir = self.base / "bin"
+        bindir.mkdir()
+        commands = {
+            "rc-service": """#!/bin/sh
+case "$1 $2" in
+  "sddm status") [ -f "$FAKE_STATE/running" ] ;;
+  "sddm start")
+    printf 'start\\n' >> "$FAKE_STATE/log"
+    [ ! -f "$FAKE_STATE/start-fails" ] || exit 1
+    : > "$FAKE_STATE/running"
+    if [ -f "$FAKE_STATE/new-session" ]; then
+        cp "$FAKE_STATE/new-session" "$FAKE_STATE/sessions/c1"
+    fi ;;
+  "sddm stop") printf 'stop\\n' >> "$FAKE_STATE/log"; exit 1 ;;
+  *) exit 2 ;;
+esac
+""",
+            "chvt": """#!/bin/sh
+printf 'chvt %s\\n' "$1" >> "$FAKE_STATE/log"
+printf 'tty%s\\n' "$1" > "$FAKE_STATE/active"
+""",
+            "sleep": """#!/bin/sh
+printf 'wait\\n' >> "$FAKE_STATE/log"
+if [ -f "$FAKE_STATE/pending-session" ]; then
+    cp "$FAKE_STATE/pending-session" "$FAKE_STATE/sessions/c1"
+fi
+""",
+            "loginctl": """#!/bin/sh
+case "$1" in
+  list-sessions)
+    [ ! -f "$FAKE_STATE/logind-fails" ] || exit 1
+    for file in "$FAKE_STATE/sessions/"*; do
+        [ -f "$file" ] || continue
+        basename "$file"
+    done ;;
+  show-session) cat "$FAKE_STATE/sessions/$2" ;;
+  activate)
+    printf 'activate %s\\n' "$2" >> "$FAKE_STATE/log"
+    [ ! -f "$FAKE_STATE/activate-fails" ] || exit 1
+    vt=$(sed -n 's/^VTNr=//p' "$FAKE_STATE/sessions/$2")
+    printf 'tty%s\\n' "$vt" > "$FAKE_STATE/active" ;;
+  *) exit 2 ;;
+esac
+""",
+        }
+        for name, text in commands.items():
+            command = bindir / name
+            command.write_text(text)
+            command.chmod(0o755)
+        config = self.base / "desktop.conf"
+        config.write_text("desktop=kde\nservice=sddm\n")
+        self.env = dict(os.environ, PATH=f"{bindir}:/usr/bin:/bin",
+                        FAKE_STATE=str(self.state),
+                        PSYCHE_DESKTOP_CONFIG=str(config),
+                        PSYCHE_ACTIVE_TTY_FILE=str(self.state / "active"),
+                        PSYCHE_DESKTOP_WAIT_SECONDS="0")
+        for name in ("PSYCHE_DESKTOP_TTY", "PSYCHE_CONSOLE_TTY",
+                     "PSYCHE_DESKTOP_SEAT"):
+            self.env.pop(name, None)
+
+    @staticmethod
+    def properties(vt=7, kind="wayland", role="user", seat="seat0",
+                   active="no", state="online"):
+        return (f"VTNr={vt}\nType={kind}\nClass={role}\nSeat={seat}\n"
+                f"Active={active}\nState={state}\n")
+
+    def session(self, name="c1", **kwargs):
+        (self.state / "sessions" / name).write_text(self.properties(**kwargs))
+
+    def switch(self, mode="toggle", check=True):
+        switch = ROOT / "nura_pmaports/rootfs/input/usr/local/sbin/psyche-session-switch"
+        return subprocess.run([str(switch), mode], env=self.env, check=check,
+                              capture_output=True, text=True, timeout=5)
+
+    def actions(self):
+        log = self.state / "log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_round_trip_preserves_running_desktop_on_its_actual_vt(self):
+        (self.state / "running").touch()
+        self.session(active="yes", state="active")
+        (self.state / "active").write_text("tty7\n")
+        self.switch()
+        self.assertEqual((self.state / "active").read_text(), "tty1\n")
+        self.assertTrue((self.state / "running").exists())
+        self.switch()
+        self.assertEqual((self.state / "active").read_text(), "tty7\n")
+        self.assertEqual(self.actions(), ["chvt 1", "activate c1"])
+
+    def test_start_discovers_display_manager_vt_instead_of_assuming_tty2(self):
+        (self.state / "new-session").write_text(self.properties(vt=9))
+        self.switch("desktop")
+        self.assertTrue((self.state / "running").exists())
+        self.assertEqual((self.state / "active").read_text(), "tty9\n")
+        self.assertEqual(self.actions(), ["start", "activate c1"])
+
+    def test_waits_for_session_registration_after_start(self):
+        (self.state / "pending-session").write_text(self.properties(vt=9))
+        self.env["PSYCHE_DESKTOP_WAIT_SECONDS"] = "1"
+        self.switch("desktop")
+        self.assertEqual(self.actions(), ["start", "wait", "activate c1"])
+
+    def test_existing_session_is_reused_when_manager_status_is_stopped(self):
+        self.session()
+        self.switch("desktop")
+        self.assertEqual(self.actions(), ["activate c1"])
+        self.assertFalse((self.state / "running").exists())
+
+    def test_toggle_from_wrong_vt_activates_existing_session(self):
+        (self.state / "running").touch()
+        self.session()
+        (self.state / "active").write_text("tty2\n")
+        self.switch()
+        self.assertEqual(self.actions(), ["activate c1"])
+
+    def test_console_is_idempotent_and_never_stops_the_desktop(self):
+        (self.state / "running").touch()
+        self.session()
+        self.switch("console")
+        self.switch("console")
+        self.assertTrue((self.state / "running").exists())
+        self.assertEqual(self.actions(), ["chvt 1", "chvt 1"])
+
+    def test_ignores_greeter_closing_remote_and_other_seat_sessions(self):
+        (self.state / "running").touch()
+        self.session("a-greeter", role="greeter")
+        self.session("b-closing", state="closing")
+        self.session("c-remote", vt=0)
+        self.session("d-other-seat", seat="seat1")
+        self.session("e-console", kind="tty")
+        self.session("f-desktop", vt=8, kind="x11")
+        self.switch("desktop")
+        self.assertEqual(self.actions(), ["activate f-desktop"])
+        self.assertEqual((self.state / "active").read_text(), "tty8\n")
+
+    def test_prefers_active_graphical_session(self):
+        (self.state / "running").touch()
+        self.session("a-inactive", vt=8)
+        self.session("b-active", vt=9, active="yes", state="active")
+        self.switch("desktop")
+        self.assertEqual(self.actions(), ["activate b-active"])
+
+    def test_no_session_fails_on_console_without_switching_to_unused_vt(self):
+        (self.state / "running").touch()
+        result = self.switch("desktop", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.actions(), ["chvt 1"])
+        self.assertIn("graphical session", result.stderr)
+
+    def test_service_start_failure_keeps_console_available(self):
+        (self.state / "start-fails").touch()
+        result = self.switch("desktop", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.actions(), ["start", "chvt 1"])
+
+    def test_activation_failure_is_reported_on_console(self):
+        (self.state / "running").touch()
+        (self.state / "activate-fails").touch()
+        self.session()
+        result = self.switch("desktop", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.actions(), ["activate c1", "chvt 1"])
+
+    def test_unavailable_session_service_does_not_choose_a_fixed_vt(self):
+        (self.state / "running").touch()
+        (self.state / "logind-fails").touch()
+        result = self.switch("desktop", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.actions(), ["chvt 1"])
+
+    def test_invalid_action_does_not_change_the_display(self):
+        result = self.switch("invalid", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.actions(), [])
 
 
 if __name__ == "__main__":

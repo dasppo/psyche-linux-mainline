@@ -1,14 +1,23 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
 #
-# Toggle the configured graphical session and the text console. The getty
-# remains on tty1; the selected display manager owns the desktop on tty2.
+# Switch between the text console and the display manager's graphical session.
+# Keep the graphical session alive and let logind activate its actual VT.
 set -eu
 
 CONFIG=${PSYCHE_DESKTOP_CONFIG:-/etc/psyche-desktop.conf}
-DESKTOP_TTY=${PSYCHE_DESKTOP_TTY:-2}
 CONSOLE_TTY=${PSYCHE_CONSOLE_TTY:-1}
+SEAT=${PSYCHE_DESKTOP_SEAT:-seat0}
+ACTIVE_TTY_FILE=${PSYCHE_ACTIVE_TTY_FILE:-/sys/class/tty/tty0/active}
+WAIT_SECONDS=${PSYCHE_DESKTOP_WAIT_SECONDS:-5}
 
+case "${1:-toggle}" in
+    toggle|desktop|console) ;;
+    *)
+        echo "usage: $0 [toggle|desktop|console]" >&2
+        exit 2
+        ;;
+esac
 if [ ! -r "$CONFIG" ]; then
     echo "psyche-session-switch: missing $CONFIG" >&2
     exit 1
@@ -18,8 +27,27 @@ if [ -z "$SERVICE" ]; then
     echo "psyche-session-switch: no service configured" >&2
     exit 1
 fi
-if ! command -v rc-service >/dev/null 2>&1 || ! command -v chvt >/dev/null 2>&1; then
-    echo "psyche-session-switch: rc-service and chvt are required" >&2
+for command in rc-service chvt loginctl; do
+    if ! command -v "$command" >/dev/null 2>&1; then
+        echo "psyche-session-switch: $command is required" >&2
+        exit 1
+    fi
+done
+case "$CONSOLE_TTY" in
+    *[!0-9]*|'')
+        echo "psyche-session-switch: invalid console VT or wait interval" >&2
+        exit 1
+        ;;
+esac
+case "$WAIT_SECONDS" in
+    *[!0-9]*|'')
+        echo "psyche-session-switch: invalid wait interval" >&2
+        exit 1
+        ;;
+esac
+if [ "$CONSOLE_TTY" -lt 1 ] || [ "$CONSOLE_TTY" -gt 63 ] ||
+   [ "$WAIT_SECONDS" -gt 5 ]; then
+    echo "psyche-session-switch: invalid console VT or wait interval" >&2
     exit 1
 fi
 
@@ -27,41 +55,84 @@ service_running() {
     rc-service "$SERVICE" status >/dev/null 2>&1
 }
 
-show_desktop() {
-    chvt "$DESKTOP_TTY"
-    if service_running; then
-        return 0
-    fi
-    if ! rc-service "$SERVICE" start; then
-        chvt "$CONSOLE_TTY"
-        return 1
-    fi
-    chvt "$DESKTOP_TTY"
+find_graphical_session() {
+    fallback=
+    for session in $(loginctl list-sessions --no-legend --no-pager 2>/dev/null |
+                     awk '{print $1}'); do
+        properties=$(loginctl show-session "$session" --no-pager \
+            -p VTNr -p Type -p Class -p Seat -p Active -p State 2>/dev/null) || continue
+        candidate=$(printf '%s\n' "$properties" | awk -F= \
+            -v seat="$SEAT" -v console="$CONSOLE_TTY" '
+            { property[$1] = $2 }
+            END {
+                vt = property["VTNr"]
+                if (property["Seat"] == seat && property["Class"] == "user" &&
+                    property["Type"] ~ /^(wayland|x11)$/ &&
+                    property["State"] ~ /^(active|online)$/ &&
+                    vt ~ /^[0-9]+$/ && vt > 0 && vt <= 63 && vt != console)
+                    print vt, property["Active"]
+            }')
+        [ -n "$candidate" ] || continue
+        case "$candidate" in
+            *" yes") printf '%s %s\n' "$session" "$candidate"; return 0 ;;
+        esac
+        if [ -z "$fallback" ]; then
+            fallback="$session $candidate"
+        fi
+    done
+    [ -n "$fallback" ] || return 1
+    printf '%s\n' "$fallback"
 }
 
 show_console() {
-    if service_running; then
-        rc-service "$SERVICE" stop >/dev/null 2>&1 || true
-    fi
     chvt "$CONSOLE_TTY"
+}
+
+show_desktop() {
+    graphical=$(find_graphical_session) || graphical=
+    if [ -z "$graphical" ] && ! service_running; then
+        if ! rc-service "$SERVICE" start; then
+            show_console
+            return 1
+        fi
+        graphical=$(find_graphical_session) || graphical=
+    fi
+    remaining=$WAIT_SECONDS
+    while :; do
+        if [ -n "$graphical" ]; then
+            read -r session vt active <<SESSION
+$graphical
+SESSION
+            if loginctl activate "$session"; then
+                return 0
+            fi
+            break
+        fi
+        [ "$remaining" -gt 0 ] || break
+        sleep 1
+        remaining=$((remaining - 1))
+        graphical=$(find_graphical_session) || graphical=
+    done
+    echo "psyche-session-switch: unable to activate a graphical session on $SEAT" >&2
+    show_console
+    return 1
 }
 
 case "${1:-toggle}" in
     toggle)
-        if service_running; then
-            show_console
-        else
-            show_desktop
+        current=$(cat "$ACTIVE_TTY_FILE")
+        graphical=$(find_graphical_session) || graphical=
+        if [ -n "$graphical" ]; then
+            read -r session vt active <<SESSION
+$graphical
+SESSION
+            if [ "$current" = "tty$vt" ]; then
+                show_console
+                exit 0
+            fi
         fi
-        ;;
-    desktop)
         show_desktop
         ;;
-    console)
-        show_console
-        ;;
-    *)
-        echo "usage: $0 [toggle|desktop|console]" >&2
-        exit 2
-        ;;
+    desktop) show_desktop ;;
+    console) show_console ;;
 esac
