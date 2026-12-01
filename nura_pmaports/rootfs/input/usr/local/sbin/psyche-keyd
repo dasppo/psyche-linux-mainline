@@ -7,7 +7,8 @@ daemon adds the missing duration policy without sending synthetic input:
 
 * short power press: blank/unblank the connected DRM output;
 * power held for the configured threshold: run an orderly power action;
-* volume press/hold: adjust the active sink with a safe ALSA fallback;
+* volume press/hold: adjust the active sink with a safe ALSA fallback and
+  report the resulting level to the Plasma on-screen display;
 * three Volume Up then three Volume Down presses followed by a short Power
   press: toggle the configured desktop/console mode.
 
@@ -66,6 +67,7 @@ RESUME_GAP_SECONDS = 2.0
 VOLUME_REPEAT_DELAY_SECONDS = 0.45
 VOLUME_REPEAT_INTERVAL_SECONDS = 0.16
 WPCTL_RETRY_SECONDS = 10.0
+OSD_RETRY_SECONDS = 10.0
 VOLUME_MODE_MAX_GAP_SECONDS = 1.0
 MODE_SWITCH_POWER_WINDOW_SECONDS = 3.0
 MODE_SWITCH_SEQUENCE = (KEY_VOLUMEUP,) * 3 + (KEY_VOLUMEDOWN,) * 3
@@ -106,7 +108,8 @@ def scale_volume(current: int, maximum: int, delta_percent: int) -> int:
 
 
 def parse_amixer_values(output: str) -> int | None:
-    match = re.search(r"\bvalues=(\d+)", output)
+    """Read the level line; the type line only counts channels."""
+    match = re.search(r":\s*values=(\d+)", output)
     return int(match.group(1)) if match else None
 
 
@@ -114,6 +117,15 @@ def parse_amixer_control_id(output: str, name: str) -> int | None:
     pattern = re.compile(r"numid=(\d+),[^\n]*name='" + re.escape(name) + r"'")
     match = pattern.search(output)
     return int(match.group(1)) if match else None
+
+
+def parse_wpctl_volume(output: str) -> int | None:
+    match = re.fullmatch(r"Volume:\s+(\d+(?:\.\d+)?)\s*(\[MUTED\])?", output.strip())
+    if not match:
+        return None
+    if match.group(2):
+        return 0
+    return int(min(1.0, float(match.group(1))) * 100 + 0.5)
 
 
 def parse_config(text: str) -> dict[str, object]:
@@ -306,10 +318,41 @@ def find_wayland_session(root: Path = Path("/run/user")) -> DesktopSession | Non
     return None
 
 
-def run_desktop_command(session: DesktopSession,
-                        arguments: list[str]) -> tuple[bool, str]:
+def find_session_bus(session: DesktopSession,
+                     proc: Path = Path("/proc")) -> str | None:
+    """Find Plasma's bus, including OpenRC sessions using dbus-run-session."""
+    for process in sorted(proc.glob("[0-9]*")):
+        try:
+            if process.stat().st_uid != session.uid:
+                continue
+            if (process / "comm").read_text().strip() != "plasmashell":
+                continue
+            environment = dict(entry.split("=", 1) for entry in
+                               (process / "environ").read_text().split("\0")
+                               if "=" in entry)
+            if (environment.get("XDG_RUNTIME_DIR") != str(session.runtime_dir)
+                    or environment.get("WAYLAND_DISPLAY") != session.wayland_display):
+                continue
+            address = environment.get("DBUS_SESSION_BUS_ADDRESS", "")
+            if address.startswith("unix:"):
+                return address
+        except (OSError, UnicodeError):
+            continue
+    bus = session.runtime_dir / "bus"
+    try:
+        if bus.is_socket() and bus.stat().st_uid == session.uid:
+            return f"unix:path={bus}"
+    except OSError:
+        pass
+    return None
+
+
+def run_desktop_command(session: DesktopSession, arguments: list[str], *,
+                        bus_address: str | None = None, timeout: float = 5.0,
+                        quiet: bool = False) -> tuple[bool, str]:
     environment = {
         "HOME": session.home,
+        "LC_ALL": "C",
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "QT_QPA_PLATFORM": "wayland",
         "XDG_CURRENT_DESKTOP": "KDE",
@@ -317,6 +360,9 @@ def run_desktop_command(session: DesktopSession,
         "XDG_SESSION_TYPE": "wayland",
         "WAYLAND_DISPLAY": session.wayland_display,
     }
+    if bus_address is not None:
+        environment["DBUS_SESSION_BUS_ADDRESS"] = bus_address
+    report = logging.debug if quiet else logging.warning
     try:
         result = subprocess.run(
             arguments,
@@ -324,7 +370,7 @@ def run_desktop_command(session: DesktopSession,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=5,
+            timeout=timeout,
             check=False,
             env=environment,
             user=session.uid,
@@ -332,14 +378,30 @@ def run_desktop_command(session: DesktopSession,
             extra_groups=session.groups,
         )
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        logging.warning("desktop command %s failed: %s", arguments[0], error)
+        report("desktop command %s failed: %s", arguments[0], error)
         return False, ""
     detail = (result.stdout + result.stderr).strip()
     if result.returncode:
-        logging.warning("desktop command %s exited %d: %s",
-                        arguments[0], result.returncode, detail)
+        report("desktop command %s exited %d: %s", arguments[0],
+               result.returncode, detail)
         return False, detail
-    return True, detail
+    return True, result.stdout.strip()
+
+
+def show_volume_osd(session: DesktopSession, percent: int) -> bool:
+    sender = shutil.which("dbus-send")
+    if not sender:
+        return False
+    address = find_session_bus(session)
+    if address is None:
+        return False
+    ok, _ = run_desktop_command(session, [
+        sender, "--session", "--type=method_call", "--print-reply",
+        "--reply-timeout=300", "--dest=org.kde.plasmashell",
+        "/org/kde/osdService", "org.kde.osdService.volumeChanged",
+        f"int32:{max(0, min(100, percent))}",
+    ], bus_address=address, timeout=0.5, quiet=True)
+    return ok
 
 
 def toggle_wayland_dpms(config: dict[str, object],
@@ -436,7 +498,40 @@ class VolumeController:
     def __init__(self, step_percent: int):
         self.step_percent = step_percent
         self.wpctl_retry_after = 0.0
+        self.osd_retry_after = 0.0
         self.control_ids: dict[str, int] = {}
+        self.session: DesktopSession | None = None
+        self.percent: int | None = None
+
+    def _pipewire_command(self, arguments: list[str]) -> tuple[bool, str]:
+        """Run wpctl against the root/system runtime only.
+
+        keyd deliberately does not attach to the per-user PipeWire socket:
+        when no system instance runs, the hardware-capped ALSA controls below
+        are the verified sink.  The desktop session is used only for
+        show_volume_osd() so the safety caps stay in force.
+        """
+        environment = os.environ.copy()
+        environment.setdefault("XDG_RUNTIME_DIR", "/run/user/0")
+        environment["LC_ALL"] = "C"
+        try:
+            result = subprocess.run(
+                arguments,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=2,
+                check=False,
+                env=environment,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            logging.debug("PipeWire command failed: %s", error)
+            return False, ""
+        if result.returncode:
+            logging.debug("PipeWire command exited %d", result.returncode)
+            return False, (result.stderr or result.stdout).strip()
+        return True, result.stdout.strip()
 
     def _pipewire(self) -> bool:
         now = time.monotonic()
@@ -447,30 +542,23 @@ class VolumeController:
             self.wpctl_retry_after = now + WPCTL_RETRY_SECONDS
             return False
         direction = "+" if self._delta > 0 else "-"
-        env = os.environ.copy()
-        env.setdefault("XDG_RUNTIME_DIR", "/run/user/0")
-        try:
-            result = subprocess.run(
-                [wpctl, "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@",
-                 f"{self.step_percent}%{direction}"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=env,
-                timeout=2,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            self.wpctl_retry_after = now + WPCTL_RETRY_SECONDS
-            return False
-        if result.returncode:
+        ok, _ = self._pipewire_command([
+            wpctl, "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@",
+            f"{self.step_percent}%{direction}",
+        ])
+        if not ok:
             self.wpctl_retry_after = now + WPCTL_RETRY_SECONDS
             return False
         self.wpctl_retry_after = 0.0
+        ok, output = self._pipewire_command(
+            [wpctl, "get-volume", "@DEFAULT_AUDIO_SINK@"])
+        if ok:
+            self.percent = parse_wpctl_volume(output)
         return True
 
     def _alsa(self) -> bool:
         changed = False
+        levels = []
         amixer = shutil.which("amixer")
         if not amixer:
             return False
@@ -515,27 +603,47 @@ class VolumeController:
                 set_result = subprocess.run(
                     [amixer, "-c", "0", "cset", f"numid={numid}", str(target)],
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
+                    text=True,
                     timeout=2,
                     check=False,
                 )
                 if set_result.returncode == 0:
                     changed = True
+                    actual = parse_amixer_values(set_result.stdout)
+                    if actual is not None:
+                        percentage = (actual * 100 + maximum // 2) // maximum
+                        levels.append(max(0, min(100, percentage)))
                     logging.info("%s numid=%d %d -> %d", control, numid, current, target)
             except (OSError, subprocess.TimeoutExpired):
                 continue
+        if levels:
+            self.percent = max(levels)
         return changed
 
     def adjust(self, delta: int) -> bool:
+        session = find_wayland_session()
+        if session != self.session:
+            self.wpctl_retry_after = self.osd_retry_after = 0.0
+        self.session = session
+        self.percent = None
         self._delta = delta * self.step_percent
         if self._pipewire():
             logging.info("PipeWire volume %+d%%", self._delta)
-            return True
-        if self._alsa():
-            return True
-        logging.warning("no controllable audio sink")
-        return False
+        elif not self._alsa():
+            logging.warning("no controllable audio sink")
+            return False
+        if (session is not None and self.percent is not None
+                and time.monotonic() >= self.osd_retry_after):
+            if show_volume_osd(session, self.percent):
+                if self.osd_retry_after:
+                    logging.info("volume OSD feedback available again")
+                    self.osd_retry_after = 0.0
+            else:
+                logging.info("volume OSD feedback unavailable")
+                self.osd_retry_after = time.monotonic() + OSD_RETRY_SECONDS
+        return True
 
 
 @dataclass

@@ -104,7 +104,12 @@ volume input devices:
   orderly `/sbin/poweroff`. Both values are in `/etc/psyche-keyd.conf`.
 - Volume Up/Down adjust the PipeWire default sink when available. Without
   PipeWire they fall back to the speaker and earpiece ALSA controls, capped at
-  the same safe digital gains as the UCM profile.
+  the same safe digital gains as the UCM profile. On KDE Wayland, each
+  successful adjustment displays Plasma's volume OSD using the resulting
+  level. ALSA percentages are relative to those capped gains; a muted
+  PipeWire sink displays the muted icon. Feedback does not change the audio
+  routing, unmute the sink or play a sound, and volume controls remain usable
+  when the desktop OSD is unavailable.
 - Volume Up three times, then Volume Down three times, then Power toggles
   between the command-line console on `tty1` and the graphical session on
   the virtual terminal assigned by the display manager. The graphical session
