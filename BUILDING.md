@@ -119,3 +119,31 @@ the daemon requests `session_lock_command` or `loginctl lock-sessions` before
 blanking. A KDE image without that verified path also disables automatic idle
 blank, suspend and screen lock; a single touch or the Power key remains the
 explicit way to toggle the display.
+
+## Windows Remote Desktop
+
+The KDE profile installs KRDP and starts `krdpserver --plasma` in the logged-in
+Plasma session. It listens on port 3389 and accepts NLA/TLS connections from
+the Windows Remote Desktop client. The first session start creates a random
+username/password and a self-signed TLS certificate under the desktop user's
+private configuration directory; no credential is baked into the image.
+
+Show the connection details from a terminal in the desktop session:
+
+```sh
+psyche-remote-desktop-info
+```
+
+From SSH running as root, execute that helper as the desktop user so it reads
+the correct home directory:
+
+```sh
+runuser -u psyche -- psyche-remote-desktop-info
+```
+
+On Windows, run `mstsc.exe`, enter the phone's Wi-Fi or USB-RNDIS IPv4 address,
+append `:3389` when using the full-address field, and use the reported username
+and password. Accept the self-signed certificate only after comparing its
+reported SHA-256 fingerprint. The server listens on all interfaces by design;
+use a trusted local network, and do not forward port 3389 from the public
+internet.

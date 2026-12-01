@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+set -eu
+
+config_dir=${PSYCHE_KRDP_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:?}/.config}/psyche-krdp}
+port=${PSYCHE_KRDP_PORT:-3389}
+
+if [ ! -s "$config_dir/password" ] || [ ! -s "$config_dir/krdp.crt" ]; then
+    /usr/local/libexec/psyche-krdp-server --setup
+fi
+
+printf 'Windows RDP username: %s\n' "$(cat "$config_dir/username")"
+printf 'Windows RDP password: %s\n' "$(cat "$config_dir/password")"
+printf 'RDP port: %s\n' "$port"
+printf 'TLS certificate SHA-256 fingerprint:\n'
+openssl x509 -in "$config_dir/krdp.crt" -noout -fingerprint -sha256
+printf 'Reachable IPv4 addresses:\n'
+ip -o -4 addr show scope global 2>/dev/null | awk '{split($4, address, "/"); print "  " $2 ": " address[1]}' || true
+printf 'USB RNDIS address, when connected: 172.16.42.1\n'
+printf 'Windows: run mstsc.exe and enter one of the addresses above with port %s.\n' "$port"

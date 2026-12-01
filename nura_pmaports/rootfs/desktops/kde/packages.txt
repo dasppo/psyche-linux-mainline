@@ -9,4 +9,6 @@ sddm
 sddm-openrc
 plasma-keyboard
 libkscreen
+krdp
+openssl
 xorg-server

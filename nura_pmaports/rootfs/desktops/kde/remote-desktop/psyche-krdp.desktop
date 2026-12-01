@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[Desktop Entry]
+Type=Application
+Name=Psyche Remote Desktop
+Comment=KRDP server for Windows Remote Desktop
+Exec=/usr/local/libexec/psyche-krdp-server
+Icon=preferences-system-network-remote
+Terminal=false
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-after=panel

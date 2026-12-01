@@ -139,6 +139,12 @@ case "$desktop_display_manager" in
             "$rootfs/etc/xdg/kscreenlockerrc"
         install -D -m 0644 "$overlays/desktops/kde/plasma-workspace-env/10-psyche-virtual-keyboard.sh" \
             "$rootfs/etc/xdg/plasma-workspace/env/10-psyche-virtual-keyboard.sh"
+        install -D -m 0755 "$overlays/desktops/kde/remote-desktop/psyche-krdp-server" \
+            "$rootfs/usr/local/libexec/psyche-krdp-server"
+        install -D -m 0755 "$overlays/desktops/kde/remote-desktop/psyche-remote-desktop-info" \
+            "$rootfs/usr/local/bin/psyche-remote-desktop-info"
+        install -D -m 0644 "$overlays/desktops/kde/remote-desktop/psyche-krdp.desktop" \
+            "$rootfs/etc/xdg/autostart/psyche-krdp.desktop"
         install -d -m 0755 "$rootfs/etc/sddm.conf.d"
         cat > "$rootfs/etc/sddm.conf.d/10-psyche.conf" <<SDDMCONF
 [Autologin]
