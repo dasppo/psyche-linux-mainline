@@ -137,6 +137,8 @@ case "$desktop_display_manager" in
             "$rootfs/etc/xdg/powerdevilrc"
         install -D -m 0644 "$overlays/desktops/kde/kscreenlockerrc" \
             "$rootfs/etc/xdg/kscreenlockerrc"
+        install -D -m 0644 "$overlays/desktops/kde/plasma-workspace-env/10-psyche-virtual-keyboard.sh" \
+            "$rootfs/etc/xdg/plasma-workspace/env/10-psyche-virtual-keyboard.sh"
         install -d -m 0755 "$rootfs/etc/sddm.conf.d"
         cat > "$rootfs/etc/sddm.conf.d/10-psyche.conf" <<SDDMCONF
 [Autologin]

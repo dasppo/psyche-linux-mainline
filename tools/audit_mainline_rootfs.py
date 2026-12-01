@@ -114,6 +114,9 @@ def audit(image, bundle, hardware):
         require(b"Autolock=false" in lockerrc and b"Lock=false" in lockerrc and
                 b"LockOnResume=false" in lockerrc and b"LockOnStart=false" in lockerrc,
                 "KDE automatic screen lock is not disabled")
+        require(b"KWIN_IM_SHOW_ALWAYS=1" in read(
+                    "cat", "/etc/xdg/plasma-workspace/env/10-psyche-virtual-keyboard.sh"),
+                "KWin virtual keyboard is not forced on for text input")
     elif expected_manifest["display_manager"] == "lightdm":
         autologin = read("cat", "/etc/lightdm/lightdm.conf.d/10-psyche.conf")
         require(b"autologin-user=psyche" in autologin and

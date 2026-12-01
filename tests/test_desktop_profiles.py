@@ -66,6 +66,8 @@ class DesktopProfiles(unittest.TestCase):
         self.assertIn("InputMethod=/usr/share/applications/org.kde.plasma.keyboard.desktop", config)
         self.assertIn("VirtualKeyboardEnabled=true", config)
         self.assertIn("DoubleTapWakeup=false", config)
+        environment = (ROOT / "nura_pmaports/rootfs/desktops/kde/plasma-workspace-env/10-psyche-virtual-keyboard.sh").read_text()
+        self.assertIn("KWIN_IM_SHOW_ALWAYS=1", environment)
 
     def test_kde_disables_unverified_idle_power_and_lock_paths(self):
         powerdevil = (ROOT / "nura_pmaports/rootfs/desktops/kde/powerdevilrc").read_text()
@@ -94,6 +96,7 @@ class DesktopProfiles(unittest.TestCase):
         self.assertIn('desktops/kde/kwinrc', build)
         self.assertIn('desktops/kde/powerdevilrc', build)
         self.assertIn('desktops/kde/kscreenlockerrc', build)
+        self.assertIn('desktops/kde/plasma-workspace-env/10-psyche-virtual-keyboard.sh', build)
         self.assertIn('psyche-desktop-profile.json', build)
         self.assertIn('expected_manifest = desktop_profile.manifest', audit)
         self.assertIn('userspace.commit', assemble)
