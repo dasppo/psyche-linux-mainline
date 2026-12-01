@@ -7,4 +7,9 @@ ACTION=="remove", GOTO="psyche_sensor_end"
 SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", ENV{IIO_SENSOR_PROXY_TYPE}+=" ssc-accel"
 SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}+=" ssc-accel"
 
+# The accelerometer already reports Android device axes. Mirror its X axis so
+# KWin rotates left and right in the same direction as the physical device.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", ENV{ACCEL_MOUNT_MATRIX}="-1,0,0;0,1,0;0,0,1"
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{ACCEL_MOUNT_MATRIX}="-1,0,0;0,1,0;0,0,1"
+
 LABEL="psyche_sensor_end"

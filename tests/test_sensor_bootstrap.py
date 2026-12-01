@@ -30,6 +30,7 @@ class SensorBootstrap(unittest.TestCase):
         self.assertIn('KERNEL=="fastrpc-adsp*"', rule)
         self.assertIn('KERNEL=="fastrpc-sdsp*"', rule)
         self.assertEqual(rule.count('ENV{IIO_SENSOR_PROXY_TYPE}+=" ssc-accel"'), 2)
+        self.assertEqual(rule.count('ENV{ACCEL_MOUNT_MATRIX}="-1,0,0;0,1,0;0,0,1"'), 2)
 
     def test_polkit_service_prepares_its_runtime_directories(self):
         service = (SENSOR_ROOT / "etc/init.d/polkit").read_text()
