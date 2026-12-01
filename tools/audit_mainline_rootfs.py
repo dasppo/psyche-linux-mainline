@@ -165,6 +165,14 @@ def audit(image, bundle, hardware):
         require(read("stat", f"{desktop_home}/.config/psyche-krdp/password",
                      allow_missing=True) is None,
                 "A fixed remote-desktop password was baked into the image")
+        if desktop == "plasma-mobile":
+            session_entry = read("cat", "/usr/share/wayland-sessions/plasma-mobile.desktop")
+            require(b"DesktopNames=KDE" in session_entry and
+                    b"/usr/bin/startplasmamobile" in session_entry,
+                    "Plasma Mobile Wayland session entry is missing or belongs to another desktop")
+            read("stat", "/usr/bin/startplasmamobile")
+            require("plasma-desktop-meta" not in packages and "tinydm" not in packages,
+                    "The Plasma Mobile image must not install the desktop meta package or tinydm")
     elif expected_manifest["display_manager"] == "lightdm":
         autologin = read("cat", "/etc/lightdm/lightdm.conf.d/10-psyche.conf")
         require(b"autologin-user=psyche" in autologin and

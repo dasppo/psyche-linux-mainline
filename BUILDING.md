@@ -30,13 +30,20 @@ production build keeps `CONFIG_MHI_BUS_DEBUG` disabled.
 
 ## Desktop selection
 
-The image assembler supports three desktop profiles. The default is `kde`:
+The image assembler supports four desktop profiles. The default is `kde`:
 
 | Value | Profile |
 | --- | --- |
 | `kde` | KDE Plasma from the pinned Alpine 3.24 package set |
+| `plasma-mobile` | KDE Plasma Mobile phone shell from the same pinned package set |
 | `xfce` | Xfce 4.20 |
 | `gnome` | GNOME from the pinned Alpine 3.24 package set |
+
+`plasma-mobile` installs `plasma-mobile` and starts the `plasma-mobile.desktop`
+Wayland session, which runs `startplasmamobile` instead of the Plasma desktop
+shell. It keeps the SDDM autologin session, KWin, PowerDevil, screen-locker and
+remote-desktop assets of `kde`, and replaces `plasma-desktop-meta` rather than
+adding the desktop shell on top of it.
 
 Validate a profile without building an image:
 
@@ -44,10 +51,11 @@ Validate a profile without building an image:
 make desktop-profile DESKTOP=kde
 ```
 
-The `Rootfs profile` GitHub Actions workflow exposes the same `kde`, `xfce`
-and `gnome` choice and uploads the selected public package/service profile. It
-does not upload a boot or rootfs image: a deployable image requires user-supplied
-firmware, credentials and other inputs that must remain outside this repository.
+The `Rootfs profile` GitHub Actions workflow exposes the same `kde`,
+`plasma-mobile`, `xfce` and `gnome` choice and uploads the selected public
+package/service profile. It does not upload a boot or rootfs image: a deployable
+image requires user-supplied firmware, credentials and other inputs that must
+remain outside this repository.
 
 ## Offline image assembly
 
@@ -66,7 +74,7 @@ bindings for libfdt. Supply the following paths as environment variables:
 | `PSYCHE_APK_CACHE` | Signed AArch64 Alpine package indexes and cached packages. It must also contain the exact APKs listed in `nura_pmaports/rootfs/modem/cached-packages.txt`. `PSYCHE_APK_EXTRA_CACHE` may supply other missing packages. |
 | `PSYCHE_SSC_APK` | Compatible libssc APK trusted by the target rootfs. |
 | `PSYCHE_HARDWARE_ROOT` | Staged firmware, sensor registry and FastRPC userspace payloads, laid out as they will be installed. Run `python3 tools/rootfs_hardware.py list` for the required paths. |
-| `DESKTOP` | Desktop profile: `kde` (default), `xfce`, or `gnome`. `PSYCHE_DESKTOP` is accepted as an alias. |
+| `DESKTOP` | Desktop profile: `kde` (default), `plasma-mobile`, `xfce`, or `gnome`. `PSYCHE_DESKTOP` is accepted as an alias. |
 
 The sensor userspace patches are in [nura_pmaports/patches/slpi/](nura_pmaports/patches/slpi/).
 [pil_squash.py](tools/pil_squash.py) can combine split Qualcomm firmware into a

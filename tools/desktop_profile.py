@@ -10,6 +10,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE_ROOT = ROOT / "nura_pmaports/rootfs/desktops"
 DEFAULT_DESKTOP = "kde"
+
+
+def _sddm_daemon_account():
+    """SDDM runs as uid 105 with the video group so it can own the seat."""
+    return {
+        "user": "sddm",
+        "uid": 105,
+        "group": "sddm",
+        "gid": 105,
+        "primary_group": "video",
+        "primary_gid": 27,
+        "home": "/var/lib/sddm",
+        "shell": "/sbin/nologin",
+    }
+
+
 PROFILES = {
     "kde": {
         "label": "KDE Plasma",
@@ -17,16 +33,18 @@ PROFILES = {
         "display_manager": "sddm",
         "service": "sddm",
         "rootfs_size": "4608M",
-        "daemon_account": {
-            "user": "sddm",
-            "uid": 105,
-            "group": "sddm",
-            "gid": 105,
-            "primary_group": "video",
-            "primary_gid": 27,
-            "home": "/var/lib/sddm",
-            "shell": "/sbin/nologin",
-        },
+        "daemon_account": _sddm_daemon_account(),
+    },
+    # Plasma Mobile is the same plasma-workspace/KWin session as kde, with the
+    # phone shell substituted by startplasmamobile. It keeps SDDM so the two
+    # KDE profiles share one display-manager contract.
+    "plasma-mobile": {
+        "label": "KDE Plasma Mobile",
+        "session": "plasma-mobile.desktop",
+        "display_manager": "sddm",
+        "service": "sddm",
+        "rootfs_size": "4608M",
+        "daemon_account": _sddm_daemon_account(),
     },
     "xfce": {
         "label": "Xfce",

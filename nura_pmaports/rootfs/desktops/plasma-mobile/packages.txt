@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Alpine 3.24 Plasma Mobile 6.6.6. plasma-mobile supplies the phone shell
+# (org.kde.plasma.mobileshell) on top of the same plasma-workspace and KWin
+# session the kde profile uses, so SDDM can autologin either session.
+plasma-mobile
+plasma-keyboard
+polkit-kde-agent-1
+# The phone shell's look-and-feel defaults request the Breeze widget style,
+# colour scheme and cursor theme.
+breeze
+# Bluetooth quick setting and its KCM.
+bluedevil
+# Display KCM, plus kscreen-doctor (libkscreen) for psyche-keyd DPMS control.
+kscreen
+libkscreen
+powerdevil
+konsole
+krdp
+flatpak
+sddm
+sddm-openrc
+elogind
+elogind-openrc

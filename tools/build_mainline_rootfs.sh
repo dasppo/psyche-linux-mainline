@@ -35,7 +35,7 @@ elif [[ $# == 2 ]]; then
     release=$(<"$bundle/kernel.release")
     build_id=$(sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1)
 else
-    echo 'usage: [DESKTOP=kde|xfce|gnome] build_mainline_rootfs.sh --preflight | BUNDLE OUTPUT' >&2
+    echo 'usage: [DESKTOP=kde|plasma-mobile|xfce|gnome] build_mainline_rootfs.sh --preflight | BUNDLE OUTPUT' >&2
     exit 2
 fi
 
@@ -129,6 +129,10 @@ grep -q '^rc_need=' "$conf" || printf 'rc_need="elogind"\n' >> "$conf"
 
 case "$desktop_display_manager" in
     sddm)
+        # kde and plasma-mobile run the same plasma-workspace/KWin session; the
+        # session file only selects the shell startplasma-wayland loads. Both
+        # profiles therefore share these verified KWin, PowerDevil,
+        # screen-locker and KRDP assets.
         install -D -m 0755 "$overlays/desktops/kde/sddm.initd" \
             "$rootfs/etc/init.d/sddm"
         install -D -m 0644 "$overlays/desktops/kde/kwinrc" \

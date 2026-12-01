@@ -3,8 +3,8 @@
 This project aims to run mainline Linux natively on the Xiaomi 12X (`psyche`). It provides the
 [board device tree and kernel configuration](kernel/), [userspace configuration](nura_pmaports/),
 and [image assembly tools](tools/) for an Alpine Linux system on the device.
-The offline assembler defaults to KDE Plasma and can also build Xfce or GNOME
-rootfs variants; see [BUILDING.md](BUILDING.md#desktop-selection).
+The offline assembler defaults to KDE Plasma and can also build Plasma Mobile,
+Xfce or GNOME rootfs variants; see [BUILDING.md](BUILDING.md#desktop-selection).
 
 ## References and acknowledgements
 

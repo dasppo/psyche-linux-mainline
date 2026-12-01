@@ -26,10 +26,10 @@ help:
 	  '  make preflight         Static safety checks and unit tests (no compilation)' \
 	  '  make stage-kernel      Verify/extract Linux and stage board sources' \
 	  '  make kernel-bundle     Build and verify the ARM64 kernel bundle' \
-	  '  make desktop-profile   Validate DESKTOP=kde|xfce|gnome (default: kde)' \
+	  '  make desktop-profile   Validate DESKTOP=kde|plasma-mobile|xfce|gnome (default: kde)' \
 	  '  make boot-image BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory>' \
 	  '  make assembly-preflight   Check offline image inputs' \
-	  '  make assemble BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory> DESKTOP=kde|xfce|gnome' \
+	  '  make assemble BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory> DESKTOP=kde|plasma-mobile|xfce|gnome' \
 	  '  make release-verify MANIFEST=<compatibility.json> [BUNDLE=<directory>]' \
 	  '  See BUILDING.md for requirements.'
 

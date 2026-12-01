@@ -14,11 +14,13 @@ import desktop_profile
 class DesktopProfiles(unittest.TestCase):
     def test_default_and_supported_profiles(self):
         self.assertEqual(desktop_profile.DEFAULT_DESKTOP, "kde")
-        self.assertEqual(tuple(desktop_profile.PROFILES), ("kde", "xfce", "gnome"))
+        self.assertEqual(tuple(desktop_profile.PROFILES),
+                         ("kde", "plasma-mobile", "xfce", "gnome"))
 
     def test_profiles_are_complete_and_use_expected_display_managers(self):
         expected = {
             "kde": ("plasma-desktop-meta", "sddm", "plasma.desktop"),
+            "plasma-mobile": ("plasma-mobile", "sddm", "plasma-mobile.desktop"),
             "xfce": ("xfce4", "lightdm", "xfce.desktop"),
             "gnome": ("gnome", "gdm", "gnome.desktop"),
         }
@@ -43,6 +45,7 @@ class DesktopProfiles(unittest.TestCase):
     def test_profiles_create_display_manager_accounts(self):
         expected = {
             "kde": ("sddm", 105, "sddm", 105, "video", 27),
+            "plasma-mobile": ("sddm", 105, "sddm", 105, "video", 27),
             "xfce": ("lightdm", 106, "lightdm", 106, "lightdm", 106),
             "gnome": ("gdm", 32, "gdm", 32, "gdm", 32),
         }
@@ -53,6 +56,59 @@ class DesktopProfiles(unittest.TestCase):
                                   account["gid"], account["primary_group"],
                                   account["primary_gid"]), values)
                 self.assertEqual(desktop_profile.manifest(desktop)["daemon_account"], account)
+
+    def test_plasma_mobile_replaces_the_desktop_shell_and_keeps_sddm(self):
+        packages = desktop_profile.packages("plasma-mobile")
+        manifest = desktop_profile.manifest("plasma-mobile")
+        self.assertEqual(manifest["label"], "KDE Plasma Mobile")
+        self.assertEqual(manifest["session"], "plasma-mobile.desktop")
+        self.assertEqual(manifest["display_manager"], "sddm")
+        self.assertEqual(manifest["service"], "sddm")
+        self.assertEqual(manifest["rootfs_size"], desktop_profile.manifest("kde")["rootfs_size"])
+        self.assertEqual(desktop_profile.services("plasma-mobile"), ["elogind", "sddm"])
+        for package in ("plasma-mobile", "plasma-keyboard", "polkit-kde-agent-1", "breeze",
+                        "kscreen", "libkscreen", "powerdevil", "krdp", "flatpak"):
+            with self.subTest(package=package):
+                self.assertIn(package, packages)
+        # The phone shell replaces the desktop shell, and SDDM keeps the seat,
+        # so plasma-desktop-meta and the tinydm launcher stay out of the image.
+        self.assertNotIn("plasma-desktop-meta", packages)
+        self.assertNotIn("tinydm", packages)
+
+    def test_plasma_mobile_session_name_matches_the_packaged_session_file(self):
+        session = desktop_profile.profile_data("plasma-mobile")["session"]
+        self.assertEqual(session, "plasma-mobile.desktop")
+        basename = session.removesuffix(".desktop")
+        self.assertEqual(basename, "plasma-mobile")
+        self.assertIn(basename, desktop_profile.packages("plasma-mobile"))
+
+    def test_plasma_mobile_daemon_account_is_independent_of_kde(self):
+        account = desktop_profile.daemon_account("plasma-mobile")
+        self.assertEqual(account, desktop_profile.daemon_account("kde"))
+        account["uid"] = 1
+        self.assertEqual(desktop_profile.daemon_account("kde")["uid"], 105)
+        self.assertEqual(desktop_profile.daemon_account("plasma-mobile")["uid"], 105)
+
+    def test_both_kde_profiles_share_the_verified_kwin_session_assets(self):
+        for desktop in ("kde", "plasma-mobile"):
+            self.assertEqual(desktop_profile.profile_data(desktop)["display_manager"], "sddm")
+        build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
+        branch = build.split("    sddm)\n", 1)[1].split("    lightdm)\n", 1)[0]
+        for asset in ("desktops/kde/sddm.initd", "desktops/kde/kwinrc",
+                      "desktops/kde/powerdevilrc", "desktops/kde/kscreenlockerrc",
+                      "desktops/kde/kwinoutputconfig.json",
+                      "desktops/kde/plasma-workspace-env/10-psyche-virtual-keyboard.sh",
+                      "remote-desktop/psyche-krdp-server",
+                      "Session=$desktop_session"):
+            with self.subTest(asset=asset):
+                self.assertIn(asset, branch)
+
+    def test_audit_verifies_the_plasma_mobile_wayland_session_entry(self):
+        audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
+        self.assertIn('if desktop == "plasma-mobile":', audit)
+        self.assertIn('/usr/share/wayland-sessions/plasma-mobile.desktop', audit)
+        self.assertIn('/usr/bin/startplasmamobile', audit)
+        self.assertIn('b"DesktopNames=KDE"', audit)
 
     def test_sddm_service_runs_in_background_without_incorrect_start_post_wait(self):
         service = (ROOT / "nura_pmaports/rootfs/desktops/kde/sddm.initd").read_text()

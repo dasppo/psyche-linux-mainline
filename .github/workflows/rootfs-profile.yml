@@ -12,6 +12,7 @@ on:
         type: choice
         options:
           - kde
+          - plasma-mobile
           - xfce
           - gnome
 
