@@ -208,6 +208,15 @@ def audit(image, bundle, hardware):
     require(re.search(rb"User:\s+0\s+Group:\s+108\b", rules) and
             re.search(rb"Mode:\s+0750\b", rules),
             "Polkit rules directory ownership or mode mismatch")
+    launch_helper = read("stat", "/usr/libexec/dbus-daemon-launch-helper")
+    require(re.search(rb"User:\s+0\s+Group:\s+101\b", launch_helper) and
+            re.search(rb"Mode:\s+4750\b", launch_helper),
+            "D-Bus launch helper is not setuid root:messagebus")
+    for helper, mode in (("/usr/bin/pkexec", "4755"),
+                         ("/usr/lib/polkit-1/polkit-agent-helper-1", "4755"),
+                         ("/usr/sbin/unix_chkpwd", "2755")):
+        require(re.search(rb"Mode:\s+" + mode.encode() + rb"\b", read("stat", helper)),
+                f"Package-declared special mode is missing: {helper}")
     require(AUDIO_PACKAGES <= packages, f"Missing audio packages: {AUDIO_PACKAGES - packages}")
     modem_packages = {line.split("=", 1)[0] for line in
                       (ROOT / "nura_pmaports/rootfs/modem/packages.txt").read_text().splitlines()

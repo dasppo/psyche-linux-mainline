@@ -372,6 +372,10 @@ chown -R 103:103 "$ROOTFS/usr/share/qcom/sm8250/xiaomi/psyche/sensors/persist"
 chown 123:123 "$ROOTFS/var/lib/chrony" "$ROOTFS/var/log/chrony"
 
 printf 'xiaomi-psyche\n' > "$ROOTFS/etc/hostname"
+# ARM boards carry no DMI chassis record, so desktop software and elogind only
+# see the handset form factor through machine-info. Keep it equal to the DTS
+# chassis-type.
+printf 'CHASSIS=handset\n' > "$ROOTFS/etc/machine-info"
 cat > "$ROOTFS/etc/hosts" <<'HOSTS'
 127.0.0.1	localhost xiaomi-psyche
 ::1		localhost xiaomi-psyche
@@ -592,6 +596,11 @@ done
 for s in mount-ro killprocs savecache; do enable_svc shutdown "$s"; done
 
 python3 "$ROOT_DIR/tools/install_modem_quarantine.py" "$ROOTFS"
+# Running apk as an ordinary user drops the SUID/SGID bits recorded in the
+# package payload and skips package ownership, and the ownership pass above
+# normalises every owner to root. Replay the package-declared special modes as
+# the final staging step so D-Bus activation, Polkit and PAM helpers work.
+python3 "$ROOT_DIR/tools/restore_rootfs_special_modes.py" "$ROOTFS"
 mkfs.ext4 -q -F -b 4096 -L nura-psyche -d "$ROOTFS" "$OUT_IMG" "$IMG_SIZE"
 EOF
 
