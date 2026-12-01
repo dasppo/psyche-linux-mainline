@@ -100,7 +100,7 @@ apk_args=(add --no-scripts
     kmscube vulkan-tools v4l-utils evtest \
     seatd seatd-openrc font-dejavu \
     usbutils i2c-tools upower pciutils \
-    dbus dbus-openrc iw wireless-regdb wpa_supplicant wpa_supplicant-openrc \
+    dbus dbus-openrc polkit-elogind polkit-openrc iw wireless-regdb wpa_supplicant wpa_supplicant-openrc \
     networkmanager networkmanager-wifi networkmanager-bluetooth networkmanager-cli networkmanager-openrc \
     bluez bluez-openrc bluez-btmgmt \
     qrtr tqftpserv tqftpserv-openrc hexagonrpcd hexagonrpcd-openrc hexagonrpcd-udev \
@@ -139,6 +139,8 @@ case "$desktop_display_manager" in
             "$rootfs/etc/xdg/kscreenlockerrc"
         install -D -m 0644 "$overlays/desktops/kde/plasma-workspace-env/10-psyche-virtual-keyboard.sh" \
             "$rootfs/etc/xdg/plasma-workspace/env/10-psyche-virtual-keyboard.sh"
+        install -D -m 0644 "$overlays/desktops/kde/kwinoutputconfig.json" \
+            "$rootfs/etc/xdg/kwinoutputconfig.json"
         install -D -m 0755 "$overlays/desktops/kde/remote-desktop/psyche-krdp-server" \
             "$rootfs/usr/local/libexec/psyche-krdp-server"
         install -D -m 0755 "$overlays/desktops/kde/remote-desktop/psyche-remote-desktop-info" \
@@ -197,6 +199,17 @@ GDMCONF
         exit 1
         ;;
 esac
+
+# SLPI sensors need one FastRPC service restart after Sensor Core finishes its
+# own registry initialization. The one-shot service also starts the sensor
+# proxy before the display manager so KWin can claim orientation at session
+# startup.
+install -D -m 0755 "$overlays/sensors/etc/init.d/polkit" \
+    "$rootfs/etc/init.d/polkit"
+install -D -m 0755 "$overlays/sensors/etc/init.d/psyche-sensor-init" \
+    "$rootfs/etc/init.d/psyche-sensor-init"
+install -D -m 0644 "$overlays/sensors/usr/lib/udev/rules.d/99-psyche-sensor.rules" \
+    "$rootfs/etc/udev/rules.d/99-psyche-sensor.rules"
 
 # Three-button policy daemon. It owns the built-in power and volume devices so
 # the display manager and the daemon cannot apply the same key action twice.
@@ -262,6 +275,49 @@ grep -q '^video:' "$ROOTFS/etc/group" || printf 'video:x:27:root\n' >> "$ROOTFS/
 grep -q '^audio:' "$ROOTFS/etc/group" || printf 'audio:x:18:root\n' >> "$ROOTFS/etc/group"
 grep -q '^input:' "$ROOTFS/etc/group" || printf 'input:x:23:root\n' >> "$ROOTFS/etc/group"
 grep -q '^render:' "$ROOTFS/etc/group" || printf 'render:x:107:root\n' >> "$ROOTFS/etc/group"
+
+# APK pre-install scripts are skipped for cross-architecture assembly. Polkit
+# needs the account declared by polkit-common's pre-install script before dbus
+# starts, and its rules directory must be readable by that account. Keep the
+# service account deterministic so repeated rootfs builds have stable ownership.
+polkitd_uid=108
+polkitd_gid=108
+existing_uid=$(awk -F: '$1 == "polkitd" { print $3 }' "$ROOTFS/etc/passwd")
+existing_gid=$(awk -F: '$1 == "polkitd" { print $3 }' "$ROOTFS/etc/group")
+if [[ -n "$existing_uid" && "$existing_uid" != "$polkitd_uid" ]]; then
+    printf '[FAIL] Polkit UID mismatch: polkitd=%s expected=%s\n' \
+        "$existing_uid" "$polkitd_uid" >&2
+    exit 1
+fi
+if [[ -n "$existing_gid" && "$existing_gid" != "$polkitd_gid" ]]; then
+    printf '[FAIL] Polkit GID mismatch: polkitd=%s expected=%s\n' \
+        "$existing_gid" "$polkitd_gid" >&2
+    exit 1
+fi
+if awk -F: -v id="$polkitd_uid" -v name=polkitd \
+    '$3 == id && $1 != name { found = 1 } END { exit !found }' "$ROOTFS/etc/passwd"; then
+    printf '[FAIL] Polkit UID collision: polkitd (%s)\n' "$polkitd_uid" >&2
+    exit 1
+fi
+if awk -F: -v id="$polkitd_gid" -v name=polkitd \
+    '$3 == id && $1 != name { found = 1 } END { exit !found }' "$ROOTFS/etc/group"; then
+    printf '[FAIL] Polkit GID collision: polkitd (%s)\n' "$polkitd_gid" >&2
+    exit 1
+fi
+grep -q '^polkitd:' "$ROOTFS/etc/group" || \
+    printf 'polkitd:x:%s:\n' "$polkitd_gid" >> "$ROOTFS/etc/group"
+grep -q '^polkitd:' "$ROOTFS/etc/passwd" || \
+    printf 'polkitd:x:%s:%s:Polkit daemon:/var/empty:/sbin/nologin\n' \
+        "$polkitd_uid" "$polkitd_gid" >> "$ROOTFS/etc/passwd"
+grep -q '^polkitd:' "$ROOTFS/etc/shadow" || \
+    printf 'polkitd:!:19000:0:99999:7:::\n' >> "$ROOTFS/etc/shadow"
+mkdir -p "$ROOTFS/var/lib/polkit-1"
+chown "$polkitd_uid:$polkitd_gid" "$ROOTFS/var/lib/polkit-1"
+chmod 0700 "$ROOTFS/var/lib/polkit-1"
+if [ -d "$ROOTFS/etc/polkit-1/rules.d" ]; then
+    chown "0:$polkitd_gid" "$ROOTFS/etc/polkit-1/rules.d"
+    chmod 0750 "$ROOTFS/etc/polkit-1/rules.d"
+fi
 
 # APK package scripts are skipped because the target packages are aarch64 while
 # assembly runs on the host. Recreate the display manager account declared by
@@ -520,7 +576,7 @@ enable_svc() {
 }
 for s in devfs dmesg udev udev-trigger hwdrivers; do enable_svc sysinit "$s"; done
 for s in modules sysctl hostname bootmisc syslog; do enable_svc boot "$s"; done
-for s in local networking sshd chronyd dbus seatd psyche-keyd psyche-charge-guard bluetooth tqftpserv hexagonrpcd-sdsp iio-sensor-proxy wpa_supplicant networkmanager; do enable_svc default "$s"; done
+for s in local networking sshd chronyd dbus polkit seatd psyche-keyd psyche-charge-guard bluetooth tqftpserv hexagonrpcd-sdsp psyche-sensor-init wpa_supplicant networkmanager; do enable_svc default "$s"; done
 read -r -a desktop_services <<< "$DESKTOP_SERVICES"
 for s in "${desktop_services[@]}"; do
     if [[ ! -e "$ROOTFS/etc/init.d/$s" ]]; then

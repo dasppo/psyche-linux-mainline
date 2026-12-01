@@ -1,0 +1,15 @@
+[
+  {
+    "name": "outputs",
+    "data": [
+      {
+        "connectorName": "DSI-1",
+        "autoRotation": "Always"
+      }
+    ]
+  },
+  {
+    "name": "setups",
+    "data": []
+  }
+]

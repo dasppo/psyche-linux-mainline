@@ -1,0 +1,67 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-only
+
+name="Qualcomm Sensor Core initialization"
+description="Prepare SLPI sensors and iio-sensor-proxy before the desktop"
+
+depend() {
+	need dbus elogind polkit hexagonrpcd-sdsp
+	before display-manager
+}
+
+start() {
+	local i rc=0 polkit_ready=0 sensor_core_ready=0 accel_ready=0
+
+	ebegin "Initializing Qualcomm Sensor Core"
+	for i in $(seq 1 10); do
+		if gdbus call --system \
+			--dest org.freedesktop.PolicyKit1 \
+			--object-path /org/freedesktop/PolicyKit1/Authority \
+			--method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+			polkit_ready=1
+			break
+		fi
+		sleep 1
+	done
+	if [ "$polkit_ready" -ne 1 ]; then
+		logger -t psyche-sensor-init "polkit did not become ready"
+		rc=1
+	fi
+
+	for i in $(seq 1 30); do
+		if qrtr-lookup 2>/dev/null | awk '$1 == 400 { found = 1 } END { exit !found }'; then
+			sensor_core_ready=1
+			break
+		fi
+		sleep 1
+	done
+	if [ "$sensor_core_ready" -ne 1 ]; then
+		logger -t psyche-sensor-init "Snapdragon Sensor Core service did not appear"
+		eend 1
+		return 1
+	fi
+
+	rc-service iio-sensor-proxy stop >/dev/null 2>&1 || true
+	rc-service hexagonrpcd-sdsp restart >/dev/null 2>&1 || rc=1
+	sleep 3
+	rc-service iio-sensor-proxy start >/dev/null 2>&1 || rc=1
+
+	for i in $(seq 1 20); do
+		if gdbus call --system \
+			--dest net.hadess.SensorProxy \
+			--object-path /net/hadess/SensorProxy \
+			--method org.freedesktop.DBus.Properties.Get \
+			net.hadess.SensorProxy HasAccelerometer 2>/dev/null | grep -q true; then
+			accel_ready=1
+			break
+		fi
+		sleep 1
+	done
+	if [ "$accel_ready" -ne 1 ]; then
+		logger -t psyche-sensor-init "accelerometer did not become available"
+		rc=1
+	fi
+
+	eend "$rc"
+	return "$rc"
+}

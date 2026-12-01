@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+ACTION=="remove", GOTO="psyche_sensor_end"
+
+# Alpine 3.24's rule tags libssc FastRPC devices for light and compass only.
+# Add the supported accelerometer driver without replacing the packaged rule.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", ENV{IIO_SENSOR_PROXY_TYPE}+=" ssc-accel"
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}+=" ssc-accel"
+
+LABEL="psyche_sensor_end"

@@ -1,0 +1,20 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-only
+
+name="Polkit System Daemon"
+description="Provide system authentication through PolicyKit1"
+
+supervisor=supervise-daemon
+command=/usr/lib/polkit-1/polkitd
+command_args="${POLKIT_OPTS:---no-debug}"
+
+depend() {
+	need dbus elogind
+}
+
+start_pre() {
+	checkpath -d -o polkitd:polkitd -m0755 /run/polkit-1
+	checkpath -d -o polkitd:polkitd -m0755 /run/polkit-1/rules.d
+	checkpath -d -o polkitd:polkitd -m0700 /var/lib/polkit-1
+	checkpath -d -o root:polkitd -m0750 /etc/polkit-1/rules.d
+}

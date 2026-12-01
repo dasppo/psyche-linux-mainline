@@ -66,12 +66,26 @@ def audit(image, bundle, hardware):
     require(desktop_manifest == expected_manifest, "Desktop profile manifest does not match repository data")
     desktop_packages = set(expected_manifest["packages"])
     require(desktop_packages <= packages, f"Missing desktop packages: {desktop_packages - packages}")
+    require({"polkit-elogind", "polkit-openrc", "iio-sensor-proxy", "iio-sensor-proxy-udev"} <= packages,
+            "Sensor and Polkit packages are incomplete")
     desktop_config = read("cat", "/etc/psyche-desktop.conf").decode().splitlines()
     require(f"desktop={desktop}" in desktop_config, "Desktop configuration name mismatch")
     require(f"session={expected_manifest['session']}" in desktop_config, "Desktop session mismatch")
     require(f"service={expected_manifest['service']}" in desktop_config, "Desktop service mismatch")
     require(expected_manifest["service"] in names("/etc/runlevels/default"), "Desktop display manager is not enabled")
     require(expected_manifest["service"] in names("/etc/init.d"), "Desktop display manager init script is missing")
+    default_services = names("/etc/runlevels/default")
+    require({"polkit", "psyche-sensor-init"} <= default_services,
+            "Sensor bootstrap is not enabled before the desktop")
+    require(read("cat", "/etc/init.d/polkit") ==
+            (ROOT / "nura_pmaports/rootfs/sensors/etc/init.d/polkit").read_bytes(),
+            "Polkit service differs from the verified override")
+    require(read("cat", "/etc/init.d/psyche-sensor-init") ==
+            (ROOT / "nura_pmaports/rootfs/sensors/etc/init.d/psyche-sensor-init").read_bytes(),
+            "Sensor bootstrap differs from the verified override")
+    require(read("cat", "/etc/udev/rules.d/99-psyche-sensor.rules") ==
+            (ROOT / "nura_pmaports/rootfs/sensors/usr/lib/udev/rules.d/99-psyche-sensor.rules").read_bytes(),
+            "Sensor udev override differs from the verified input")
     read("stat", "/usr/local/sbin/psyche-session-switch")
     passwd = read("cat", "/etc/passwd").decode().splitlines()
     desktop_home = "/".join(("", "home", "psyche"))
@@ -117,6 +131,11 @@ def audit(image, bundle, hardware):
         require(b"KWIN_IM_SHOW_ALWAYS=1" in read(
                     "cat", "/etc/xdg/plasma-workspace/env/10-psyche-virtual-keyboard.sh"),
                 "KWin virtual keyboard is not forced on for text input")
+        kwin_output = json.loads(read("cat", "/etc/xdg/kwinoutputconfig.json"))
+        outputs = next((item.get("data", []) for item in kwin_output if item.get("name") == "outputs"), [])
+        require(any(output.get("connectorName") == "DSI-1" and
+                    output.get("autoRotation") == "Always" for output in outputs),
+                "KDE DSI-1 automatic rotation policy is not Always")
         require("krdp" in packages, "KRDP package is missing")
         for path in ("/usr/bin/krdpserver",
                      "/usr/local/libexec/psyche-krdp-server",
@@ -166,6 +185,19 @@ def audit(image, bundle, hardware):
                 read("cat", "/etc/shadow").decode().splitlines()),
             "Display manager shadow entry is missing")
     require(read("stat", account["home"]), "Display manager state directory is missing")
+    polkitd = next((line.split(":") for line in passwd if line.startswith("polkitd:")), None)
+    require(polkitd is not None and polkitd[2:4] == ["108", "108"] and
+            polkitd[5:7] == ["/var/empty", "/sbin/nologin"],
+            "Polkit daemon account mismatch")
+    polkit_group = next((line for line in groups if line.startswith("polkitd:")), None)
+    require(polkit_group is not None and polkit_group.split(":")[2] == "108",
+            "Polkit daemon group is missing or has the wrong GID")
+    require(any(line.startswith("polkitd:") for line in
+                read("cat", "/etc/shadow").decode().splitlines()),
+            "Polkit daemon shadow entry is missing")
+    rules = read("stat", "/etc/polkit-1/rules.d")
+    require(re.search(rb"User:\s+0\s+Group:\s+108\b", rules) and re.search(rb"Mode:\s+0750\b", rules),
+            "Polkit rules directory ownership or mode mismatch")
     require(AUDIO_PACKAGES <= packages, f"Missing audio packages: {AUDIO_PACKAGES - packages}")
     modem_packages = {line.split("=", 1)[0] for line in
                       (ROOT / "nura_pmaports/rootfs/modem/packages.txt").read_text().splitlines()
