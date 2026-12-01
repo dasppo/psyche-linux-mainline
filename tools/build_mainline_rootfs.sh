@@ -147,6 +147,8 @@ case "$desktop_display_manager" in
             "$rootfs/usr/local/bin/psyche-remote-desktop-info"
         install -D -m 0644 "$overlays/desktops/kde/remote-desktop/psyche-krdp.desktop" \
             "$rootfs/etc/xdg/autostart/psyche-krdp.desktop"
+        install -D -m 0644 "$overlays/desktops/kde/remote-desktop/psyche-krdp.desktop" \
+            "$rootfs/usr/share/applications/psyche-krdp.desktop"
         install -d -m 0700 "$rootfs/etc/psyche-krdp"
         openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 \
             -subj '/CN=psyche-remote' \

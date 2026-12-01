@@ -39,6 +39,9 @@ if [ "${1:-}" = '--setup' ] && [ "$#" -eq 1 ]; then
     exit 0
 fi
 
+flatpak permission-set kde-authorized remote-desktop org.kde.krdpserver yes \
+    >/dev/null 2>&1 || true
+
 if [ -f "$log_file" ] && [ "$(wc -c < "$log_file")" -gt 1048576 ]; then
     : > "$log_file"
 fi
@@ -47,13 +50,15 @@ flock -n 9 || exit 0
 exec >>"$log_file" 2>&1
 
 rdp_user=$(cat "$username_file")
+unset XDG_ACTIVATION_TOKEN XDG_ACTIVATION_TOKEN_FILE
 while :; do
     printf '%s starting KRDP on %s:%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$address" "$port"
-    krdpserver --plasma \
-        --address "$address" --port "$port" \
+    rc=0
+    krdpserver --address "$address" --port "$port" \
         --username "$rdp_user" --password "$(cat "$password_file")" \
         --certificate "$certificate_file" --certificate-key "$certificate_key_file" \
-        --quality "$quality"
-    printf '%s KRDP exited; restarting in 3 seconds\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" || true
+        --quality "$quality" || rc=$?
+    printf '%s KRDP exited with status %d; restarting in 3 seconds\n' \
+        "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$rc"
     sleep 3
 done

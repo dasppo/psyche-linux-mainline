@@ -136,22 +136,27 @@ def audit(image, bundle, hardware):
         require(any(output.get("connectorName") == "DSI-1" and
                     output.get("autoRotation") == "Always" for output in outputs),
                 "KDE DSI-1 automatic rotation policy is not Always")
-        require("krdp" in packages, "KRDP package is missing")
+        require({"krdp", "flatpak"} <= packages, "KRDP or Flatpak package is missing")
         for path in ("/usr/bin/krdpserver",
                      "/usr/local/libexec/psyche-krdp-server",
                      "/usr/local/bin/psyche-remote-desktop-info",
                      "/etc/xdg/autostart/psyche-krdp.desktop",
+                     "/usr/share/applications/psyche-krdp.desktop",
                      "/etc/psyche-krdp/krdp.crt",
                      "/etc/psyche-krdp/krdp.key",
                      "/etc/psyche-krdp/krdp.fingerprint"):
             read("stat", path)
         krdp_server = read("cat", "/usr/local/libexec/psyche-krdp-server")
-        require(b"krdpserver --plasma" in krdp_server and
+        require(b"krdpserver --address" in krdp_server and
                 b"address=${PSYCHE_KRDP_ADDRESS:-0.0.0.0}" in krdp_server and
                 b"/dev/urandom" in krdp_server,
                 "KRDP runtime configuration mismatch")
+        require(b"flatpak permission-set kde-authorized remote-desktop org.kde.krdpserver yes" in krdp_server,
+                "KRDP portal permission is not configured")
         require(read("cat", "/etc/xdg/autostart/psyche-krdp.desktop").find(
-                    b"Exec=/usr/local/libexec/psyche-krdp-server") >= 0,
+                    b"Exec=/usr/local/libexec/psyche-krdp-server") >= 0 and
+                b"zkde_screencast_unstable_v1" in read(
+                    "cat", "/etc/xdg/autostart/psyche-krdp.desktop"),
                 "KRDP autostart entry mismatch")
         require(read("stat", f"{desktop_home}/.config/psyche-krdp/password",
                      allow_missing=True) is None,

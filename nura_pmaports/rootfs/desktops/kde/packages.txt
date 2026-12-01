@@ -10,4 +10,5 @@ sddm-openrc
 plasma-keyboard
 libkscreen
 krdp
+flatpak
 xorg-server
