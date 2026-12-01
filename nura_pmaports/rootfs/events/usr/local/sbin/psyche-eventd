@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Display selected USB, built-in key and touchscreen events."""
+import argparse
+import errno
+import fcntl
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import socket
+import struct
+import sys
+import time
+
+RUNTIME = Path('/run/psyche-events')
+KEY_NAMES = {114: 'VolumeDown', 115: 'VolumeUp', 116: 'Power'}
+TOUCH_NAME = 'STMicroelectronics FTS5 Touchscreen'
+INPUT_SYSFS = Path('/sys/class/input')
+INPUT_DEV = Path('/dev/input')
+INPUT_EVENT = struct.Struct('llHHi')
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+SYN_REPORT, SYN_DROPPED = 0, 3
+ABS_MT_SLOT, ABS_MT_TRACKING_ID, BTN_TOUCH = 47, 57, 330
+KDGETMODE = 0x4B3B
+MAX_MESSAGE = 300
+
+
+def clean_text(text):
+    # Device strings must never be interpreted as terminal commands.
+    return ''.join(c if c.isprintable() and c not in '\r\n' else
+                   f'\\x{ord(c):02x}' for c in str(text)[:MAX_MESSAGE])[:MAX_MESSAGE]
+
+
+def key_message(payload):
+    match = re.fullmatch(rb'(114|115|116) ([01])', payload)
+    if not match:
+        return None
+    key, value = map(int, match.groups())
+    return f'{KEY_NAMES[key]} {"pressed" if value else "released"}'
+
+
+class ConsoleMirror:
+    """Write only to the visible text VT; never switch, unblank or seize it."""
+    def __init__(self, active=Path('/sys/class/tty/tty0/active')):
+        self.active = active
+
+    def write(self, text):
+        fd = None
+        try:
+            if self.active.read_text().strip() != 'tty1':
+                return
+            fd = os.open('/dev/tty1', os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_CLOEXEC)
+            mode = struct.unpack('i', fcntl.ioctl(fd, KDGETMODE, struct.pack('i', 0)))[0]
+            if mode == 0:
+                os.write(fd, ('\r\n' + text + '\r\n').encode('utf-8'))
+        except OSError:
+            pass  # A missing, busy or graphical console must not stop collection.
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
+class EventSink:
+    def __init__(self, path, mirror=None, max_bytes=256 * 1024):
+        self.path = path
+        self.mirror = mirror
+        self.handler = RotatingFileHandler(path, maxBytes=max_bytes, backupCount=1, encoding='utf-8')
+        self.handler.setFormatter(logging.Formatter('%(asctime)s %(message)s', '%H:%M:%S'))
+        path.chmod(0o644)
+
+    def emit(self, kind, message):
+        if kind not in ('USB', 'KEY', 'TOUCH', 'EVENTS'):
+            raise ValueError('unsupported event category')
+        record = logging.LogRecord('psyche-events', logging.INFO, '', 0,
+                                   f'[{kind}] {clean_text(message)}', (), None)
+        self.handler.handle(record)
+        self.path.chmod(0o644)
+        if self.mirror:
+            self.mirror.write(self.handler.format(record))
+
+    def close(self):
+        self.handler.close()
+
+
+class TouchState:
+    def __init__(self):
+        self.resync(0, {})
+        self.dropped = False
+        self.needs_resync = False
+
+    def resync(self, slot, contacts):
+        self.slot = slot
+        self.contacts = dict(contacts)
+        self.was_down = bool(contacts)
+        self.peak = len(contacts)
+        self.dropped = self.needs_resync = False
+
+    def feed(self, kind, code, value):
+        if kind == EV_SYN and code == SYN_DROPPED:
+            self.dropped = True
+            return []
+        if self.dropped:
+            if kind == EV_SYN and code == SYN_REPORT:
+                self.needs_resync = True
+            return []
+        if kind == EV_ABS:
+            if code == ABS_MT_SLOT and 0 <= value < 64:
+                self.slot = value
+            elif code == ABS_MT_TRACKING_ID:
+                if value >= 0:
+                    self.contacts[self.slot] = value
+                else:
+                    self.contacts.pop(self.slot, None)
+        # The built-in FTS5 is type B; BTN_TOUCH duplicates its slot reports.
+        if kind != EV_SYN or code != SYN_REPORT:
+            return []
+        count = len(self.contacts)
+        self.peak = max(self.peak, count)
+        if count and not self.was_down:
+            self.was_down = True
+            return ['Touch down']
+        if not count and self.was_down:
+            self.was_down = False
+            message = f'Touch up (max contacts={self.peak})'
+            self.peak = 0
+            return [message]
+        return []
+
+
+def touch_snapshot(fd):
+    def ior(number, size):
+        return (2 << 30) | (size << 16) | (ord('E') << 8) | number
+    info = struct.unpack('6i', fcntl.ioctl(fd, ior(0x40 + ABS_MT_SLOT, 24), bytes(24)))
+    slot, minimum, maximum = info[:3]
+    if minimum != 0 or not 0 <= maximum < 64 or not 0 <= slot <= maximum:
+        raise OSError(errno.EINVAL, 'invalid multitouch slot range')
+    count = maximum + 1
+    data = struct.pack(f'{count + 1}i', ABS_MT_TRACKING_ID, *([-1] * count))
+    values = struct.unpack(f'{count + 1}i', fcntl.ioctl(fd, ior(0x0A, len(data)), data))[1:]
+    return slot, {index: value for index, value in enumerate(values) if value >= 0}
+
+
+class TouchDevice:
+    def __init__(self, path):
+        self.path = path
+        self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        self.pending = bytearray()
+        self.state = TouchState()
+        try:
+            self.state.resync(*touch_snapshot(self.fd))
+        except OSError:
+            os.close(self.fd)
+            raise
+
+    def read(self):
+        data = os.read(self.fd, INPUT_EVENT.size * 64)
+        if not data:
+            raise OSError(errno.ENODEV, 'touchscreen removed')
+        self.pending.extend(data)
+        messages = []
+        while len(self.pending) >= INPUT_EVENT.size:
+            event = INPUT_EVENT.unpack_from(self.pending)
+            del self.pending[:INPUT_EVENT.size]
+            messages.extend(self.state.feed(*event[2:]))
+            if self.state.needs_resync:
+                self.state.resync(*touch_snapshot(self.fd))
+                # The snapshot is newer than the rest of this read buffer.
+                self.pending.clear()
+                messages.append('Touch input resynchronized after overflow')
+                break
+        return messages
+
+    def close(self):
+        os.close(self.fd)
+
+
+class UsbMonitor:
+    def __init__(self, usb=Path('/sys/bus/usb/devices'), udc=Path('/sys/class/udc')):
+        self.usb, self.udc = usb, udc
+        self.devices = {}
+        self.cables = {}
+        self.initial = True
+
+    def description(self, name, product=''):
+        node = self.usb / name
+        try:
+            vid = int((node / 'idVendor').read_text().strip(), 16)
+            pid = int((node / 'idProduct').read_text().strip(), 16)
+        except (OSError, ValueError):
+            try:
+                vid, pid = [int(part, 16) for part in product.split('/')[:2]]
+            except ValueError:
+                return None
+        label = f'{name} {vid:04x}:{pid:04x}'
+        try:
+            label += ' ' + clean_text((node / 'product').read_text().strip())
+        except OSError:
+            pass
+        return label
+
+    def uevent(self, data):
+        fields = {}
+        for item in data.decode('utf-8', 'replace').split('\0'):
+            if '=' in item:
+                key, value = item.split('=', 1)
+                fields[key] = value
+        if fields.get('SUBSYSTEM') != 'usb' or fields.get('DEVTYPE') != 'usb_device':
+            return []
+        name = fields.get('DEVPATH', '').rsplit('/', 1)[-1]
+        if not re.fullmatch(r'\d+-\d+(?:\.\d+)*', name):
+            return []
+        action = fields.get('ACTION')
+        if action == 'add' and name not in self.devices:
+            label = self.description(name, fields.get('PRODUCT', ''))
+            if label:
+                self.devices[name] = label
+                return [f'connected {label}']
+        if action == 'remove' and name in self.devices:
+            return [f'disconnected {self.devices.pop(name)}']
+        return []
+
+    def scan(self):
+        messages, devices = [], {}
+        for node in sorted(self.usb.glob('*')):
+            if re.fullmatch(r'\d+-\d+(?:\.\d+)*', node.name):
+                label = self.description(node.name)
+                if label:
+                    devices[node.name] = label
+        for name, label in devices.items():
+            if name not in self.devices:
+                messages.append(f'{"present" if self.initial else "connected"} {label}')
+        for name, label in self.devices.items():
+            if name not in devices:
+                messages.append(f'disconnected {label}')
+        self.devices = devices
+        cables = {}
+        for state in sorted(self.udc.glob('*/state')):
+            try:
+                value = state.read_text().strip()
+            except OSError:
+                continue
+            connected = value in ('attached', 'powered', 'default', 'addressed', 'configured', 'suspended')
+            cables[state.parent.name] = connected
+            if connected != self.cables.get(state.parent.name, False):
+                messages.append(f'USB cable {"connected" if connected else "disconnected"}')
+        for name, connected in self.cables.items():
+            if connected and name not in cables:
+                messages.append('USB cable disconnected')
+        self.cables = cables
+        self.initial = False
+        return messages
+
+
+def run(runtime, mirror):
+    runtime.mkdir(mode=0o755, parents=True, exist_ok=True)
+    runtime.chmod(0o755)
+    # Hold a lock before removing a stale socket, so restarts cannot steal it.
+    with (runtime / 'daemon.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run_locked(runtime, mirror)
+
+
+def run_locked(runtime, mirror):
+    sink = EventSink(runtime / 'events.log', ConsoleMirror() if mirror else None)
+    selector = selectors.DefaultSelector()
+    inputs = {}
+    keys = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    uevents = None
+    path = runtime / 'keys.sock'
+    path.unlink(missing_ok=True)
+    running = True
+
+    def stop(_signal, _frame):
+        nonlocal running
+        running = False
+
+    old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        keys.bind(str(path))
+        path.chmod(0o600)
+        keys.setblocking(False)
+        selector.register(keys, selectors.EVENT_READ, 'key')
+        try:
+            uevents = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)
+            uevents.setblocking(False)
+            uevents.bind((0, 1))
+            selector.register(uevents, selectors.EVENT_READ, 'usb')
+        except OSError:
+            if uevents:
+                uevents.close()
+                uevents = None
+            sink.emit('EVENTS', 'USB notifications unavailable; polling every 0.5s')
+        usb = UsbMonitor()
+        sink.emit('EVENTS', 'Watching USB, Power, VolumeUp/Down and touchscreen contacts')
+        next_scan = 0
+        while running:
+            now = time.monotonic()
+            if now >= next_scan:
+                next_scan = now + 0.5
+                for message in usb.scan():
+                    sink.emit('USB', message)
+                present = set()
+                for node in sorted(INPUT_SYSFS.glob('event*')):
+                    try:
+                        if (node / 'device/name').read_text().strip() != TOUCH_NAME:
+                            continue
+                    except OSError:
+                        continue
+                    device_path = INPUT_DEV / node.name
+                    present.add(device_path)
+                    if device_path not in inputs:
+                        try:
+                            device = TouchDevice(device_path)
+                            selector.register(device.fd, selectors.EVENT_READ, device)
+                            inputs[device_path] = device
+                            sink.emit('TOUCH', 'Touchscreen monitoring ready')
+                        except OSError:
+                            continue
+                for device_path in inputs.keys() - present:
+                    device = inputs.pop(device_path)
+                    selector.unregister(device.fd)
+                    device.close()
+                    sink.emit('TOUCH', 'Touchscreen disconnected')
+            for ready, _mask in selector.select(max(0, next_scan - time.monotonic())):
+                if not running:
+                    break
+                try:
+                    if ready.data == 'key':
+                        for _ in range(64):
+                            message = key_message(keys.recv(128))
+                            if message:
+                                sink.emit('KEY', message)
+                    elif ready.data == 'usb':
+                        for _ in range(64):
+                            data, address = uevents.recvfrom(8192)
+                            if address[0] == 0:
+                                for message in usb.uevent(data):
+                                    sink.emit('USB', message)
+                    else:
+                        for message in ready.data.read():
+                            sink.emit('TOUCH', message)
+                except BlockingIOError:
+                    pass
+                except OSError as error:
+                    if isinstance(ready.data, TouchDevice):
+                        device = inputs.pop(ready.data.path)
+                        selector.unregister(device.fd)
+                        device.close()
+                        sink.emit('TOUCH', 'Touchscreen input unavailable; retrying')
+                    elif error.errno != errno.ENOBUFS:
+                        raise
+    finally:
+        for device in inputs.values():
+            device.close()
+        if uevents:
+            uevents.close()
+        keys.close()
+        path.unlink(missing_ok=True)
+        selector.close()
+        sink.close()
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--no-console', action='store_true', help='collect without mirroring the active tty1')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error('the event collector requires root; use psyche-events to read events')
+    os.umask(0o022)
+    try:
+        run(RUNTIME, not args.no_console)
+    except (OSError, ValueError) as error:
+        print(f'psyche-eventd: {error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

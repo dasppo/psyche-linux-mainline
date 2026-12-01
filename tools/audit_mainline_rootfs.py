@@ -7,6 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 import desktop_profile
+import install_event_logging
 from install_modem_quarantine import AUTOSTART
 from rootfs_hardware import AUDIO_FILES, PAS_FILES, SENSOR_PROGRAMS, SENSOR_ROOT
 from verify_kernel_bundle import MODULES, file_digest, require
@@ -44,6 +45,8 @@ def audit(image, bundle, hardware):
     for path in MODULES:
         payload = read("cat", f"{modules}/kernel/{path}")
         require(payload == (origin / "kernel" / path).read_bytes(), f"Module bytes differ from kernel bundle: {path}")
+
+    install_event_logging.audit(read)
 
     overlay = ROOT / "nura_pmaports/rootfs/slpi"
     for path in (*SENSOR_PROGRAMS, *PAS_FILES, *AUDIO_FILES):

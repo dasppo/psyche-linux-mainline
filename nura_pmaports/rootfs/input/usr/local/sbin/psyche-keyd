@@ -26,6 +26,7 @@ import re
 import select
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -75,6 +76,16 @@ def _ioc(direction: int, kind: str, number: int, size: int) -> int:
 
 
 EVIOCGRAB = _ioc(1, "E", 0x90, struct.calcsize("i"))
+
+
+def emit_hardware_key(code: int, value: int, path="/run/psyche-events/keys.sock") -> None:
+    """Best-effort event copy; logging must never delay a key action."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+            channel.setblocking(False)
+            channel.sendto(f"{code} {value}".encode("ascii"), path)
+    except OSError:
+        pass
 
 
 def boottime() -> float:
@@ -744,6 +755,8 @@ class KeyDaemon:
         event_type, code, value = event
         if event_type != EV_KEY or code != device.role:
             return
+        if value in (0, 1):
+            emit_hardware_key(code, value)
         if code == KEY_POWER:
             self._power_event(value, now)
         else:

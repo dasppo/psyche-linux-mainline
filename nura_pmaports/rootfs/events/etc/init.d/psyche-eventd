@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-only
+name="psyche-eventd"
+description="Selected USB, hardware key and touchscreen event log"
+command="/usr/local/sbin/psyche-eventd"
+command_args="${eventd_args:-}"
+command_background=true
+pidfile="/run/psyche-eventd.pid"
+umask="0022"
+
+depend() {
+    need devfs
+    after udev
+    before psyche-keyd
+}

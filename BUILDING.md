@@ -148,3 +148,31 @@ and password. Accept the self-signed certificate only after comparing its
 reported SHA-256 fingerprint. The server listens on all interfaces by design;
 use a trusted local network, and do not forward port 3389 from the public
 internet.
+
+## Hardware event log
+
+The rootfs starts `psyche-eventd` to collect a small set of hardware events:
+
+- USB device connections/disconnections and the phone's USB cable state.
+- Power, Volume Up and Volume Down presses/releases, forwarded by `psyche-keyd`.
+- Touch contact start/end, including the maximum simultaneous contact count.
+
+Key auto-repeat, touch movement/coordinates, keyboard typing and the general
+kernel/syslog stream are omitted. The touch observer does not take exclusive
+ownership of the input device. Collection does not change key actions.
+
+When the phone's `tty1` text console is visible, selected events are printed
+there automatically. The existing desktop/console key gesture continues to
+select that console. The collector does not switch virtual terminals or change
+screen power. To view the same events in a terminal on the phone:
+
+```sh
+psyche-events                 # Recent events, followed live; Ctrl-C exits
+psyche-events --once -n 20     # Most recent 20 events
+```
+
+The log is in `/run/psyche-events/events.log`, with a 256 KiB limit and one
+rotated copy. It is cleared on reboot. To collect without printing over the
+text console, set `eventd_args="--no-console"` in `/etc/conf.d/psyche-eventd` and
+run `rc-service psyche-eventd restart`. `rc-service psyche-eventd stop` stops
+collection; `rc-update del psyche-eventd default` disables automatic startup.

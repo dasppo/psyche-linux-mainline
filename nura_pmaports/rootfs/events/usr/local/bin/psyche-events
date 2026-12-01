@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+set -eu
+lines=30
+follow=1
+log=/run/psyche-events/events.log
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --once) follow=0; shift ;;
+        -n|--lines|--log-file)
+            [ "$#" -ge 2 ] || { echo "missing argument for $1" >&2; exit 2; }
+            if [ "$1" = --log-file ]; then log=$2; else lines=$2; fi
+            shift 2 ;;
+        -h|--help)
+            echo 'usage: psyche-events [--once] [-n LINES] [--log-file FILE]'
+            echo 'Show USB, Power, VolumeUp/Down and touchscreen contact events.'
+            echo 'Ctrl-C stops viewing; collection continues in the background.'
+            exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+case "$lines" in ''|*[!0-9]*) echo 'LINES must be an integer from 0 to 1000' >&2; exit 2 ;; esac
+[ "${#lines}" -le 4 ] && [ "$lines" -le 1000 ] || { echo 'LINES must be 0..1000' >&2; exit 2; }
+if [ "$follow" = 1 ]; then
+    exec tail -n "$lines" -F -- "$log"
+fi
+exec tail -n "$lines" -- "$log"

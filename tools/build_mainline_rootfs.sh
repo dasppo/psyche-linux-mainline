@@ -224,6 +224,8 @@ install -D -m 0755 "$overlays/input/etc/init.d/psyche-keyd" \
 install -D -m 0644 "$overlays/input/etc/psyche-keyd.conf" \
     "$rootfs/etc/psyche-keyd.conf"
 
+python3 "$root/tools/install_event_logging.py" "$rootfs"
+
 if (( preflight )); then
     printf '[PASS] Hardware payload and signed APK installation (offline)\n'
     exit 0
