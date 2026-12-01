@@ -135,7 +135,8 @@ def audit(image, bundle, hardware):
                     "cat", "/etc/xdg/plasma-workspace/env/10-psyche-virtual-keyboard.sh"),
                 "KWin virtual keyboard is not forced on for text input")
         kwin_output = json.loads(read("cat", "/etc/xdg/kwinoutputconfig.json"))
-        outputs = next((item.get("data", []) for item in kwin_output if item.get("name") == "outputs"), [])
+        outputs = next((item.get("data", []) for item in kwin_output
+                        if item.get("name") == "outputs"), [])
         require(any(output.get("connectorName") == "DSI-1" and
                     output.get("autoRotation") == "Always" for output in outputs),
                 "KDE DSI-1 automatic rotation policy is not Always")
@@ -204,7 +205,8 @@ def audit(image, bundle, hardware):
                 read("cat", "/etc/shadow").decode().splitlines()),
             "Polkit daemon shadow entry is missing")
     rules = read("stat", "/etc/polkit-1/rules.d")
-    require(re.search(rb"User:\s+0\s+Group:\s+108\b", rules) and re.search(rb"Mode:\s+0750\b", rules),
+    require(re.search(rb"User:\s+0\s+Group:\s+108\b", rules) and
+            re.search(rb"Mode:\s+0750\b", rules),
             "Polkit rules directory ownership or mode mismatch")
     require(AUDIO_PACKAGES <= packages, f"Missing audio packages: {AUDIO_PACKAGES - packages}")
     modem_packages = {line.split("=", 1)[0] for line in
