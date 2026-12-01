@@ -90,6 +90,15 @@ def audit(image, bundle, hardware):
         require(read("cat", "/etc/init.d/sddm") ==
                 (ROOT / "nura_pmaports/rootfs/desktops/kde/sddm.initd").read_bytes(),
                 "SDDM OpenRC service differs from the verified override")
+        require("plasma-keyboard" in packages, "KDE virtual keyboard package is missing")
+        require(read("cat", "/usr/share/applications/org.kde.plasma.keyboard.desktop").find(
+                    b"X-KDE-Wayland-VirtualKeyboard=true") >= 0,
+                "Plasma Keyboard Wayland input-method registration is missing")
+        kwinrc = read("cat", "/etc/xdg/kwinrc")
+        require(b"InputMethod=/usr/share/applications/org.kde.plasma.keyboard.desktop" in kwinrc and
+                b"VirtualKeyboardEnabled=true" in kwinrc,
+                "KWin virtual-keyboard backend configuration is missing")
+        read("stat", "/usr/bin/plasma-keyboard")
     elif expected_manifest["display_manager"] == "lightdm":
         autologin = read("cat", "/etc/lightdm/lightdm.conf.d/10-psyche.conf")
         require(b"autologin-user=psyche" in autologin and

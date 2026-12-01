@@ -131,6 +131,8 @@ case "$desktop_display_manager" in
     sddm)
         install -D -m 0755 "$overlays/desktops/kde/sddm.initd" \
             "$rootfs/etc/init.d/sddm"
+        install -D -m 0644 "$overlays/desktops/kde/kwinrc" \
+            "$rootfs/etc/xdg/kwinrc"
         install -d -m 0755 "$rootfs/etc/sddm.conf.d"
         cat > "$rootfs/etc/sddm.conf.d/10-psyche.conf" <<SDDMCONF
 [Autologin]

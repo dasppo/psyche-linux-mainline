@@ -7,4 +7,5 @@ konsole
 dolphin
 sddm
 sddm-openrc
+plasma-keyboard
 xorg-server

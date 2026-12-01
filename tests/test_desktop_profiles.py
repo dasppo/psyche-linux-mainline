@@ -30,6 +30,7 @@ class DesktopProfiles(unittest.TestCase):
                 self.assertEqual(manifest["session"], session)
                 self.assertIn(manager, manifest["services"])
                 self.assertGreater(int(manifest["rootfs_size"].removesuffix("M")), 2560)
+        self.assertIn("plasma-keyboard", desktop_profile.packages("kde"))
 
     def test_manifest_is_deterministic_json(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -60,6 +61,11 @@ class DesktopProfiles(unittest.TestCase):
         self.assertNotIn("start_post", service)
         self.assertNotIn("ewaitfile", service)
 
+    def test_kde_selects_the_plasma_wayland_virtual_keyboard(self):
+        config = (ROOT / "nura_pmaports/rootfs/desktops/kde/kwinrc").read_text()
+        self.assertIn("InputMethod=/usr/share/applications/org.kde.plasma.keyboard.desktop", config)
+        self.assertIn("VirtualKeyboardEnabled=true", config)
+
     def test_rootfs_and_workflow_use_profile_contract(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
@@ -71,6 +77,7 @@ class DesktopProfiles(unittest.TestCase):
         self.assertIn('desktop_profile.py" services', build)
         self.assertIn('desktop_profile.py" account', build)
         self.assertIn('desktops/kde/sddm.initd', build)
+        self.assertIn('desktops/kde/kwinrc', build)
         self.assertIn('psyche-desktop-profile.json', build)
         self.assertIn('expected_manifest = desktop_profile.manifest', audit)
         self.assertIn('userspace.commit', assemble)
