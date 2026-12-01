@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+# The current image has no password-capable desktop login or secure lock UI.
+# Do not trap the session behind a lock screen that cannot be dismissed.
+[Daemon]
+Autolock=false
+Timeout=0
+Lock=false
+RequirePassword=false
+LockOnResume=false
+LockOnStart=false

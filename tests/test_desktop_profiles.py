@@ -65,6 +65,20 @@ class DesktopProfiles(unittest.TestCase):
         config = (ROOT / "nura_pmaports/rootfs/desktops/kde/kwinrc").read_text()
         self.assertIn("InputMethod=/usr/share/applications/org.kde.plasma.keyboard.desktop", config)
         self.assertIn("VirtualKeyboardEnabled=true", config)
+        self.assertIn("DoubleTapWakeup=false", config)
+
+    def test_kde_disables_unverified_idle_power_and_lock_paths(self):
+        powerdevil = (ROOT / "nura_pmaports/rootfs/desktops/kde/powerdevilrc").read_text()
+        locker = (ROOT / "nura_pmaports/rootfs/desktops/kde/kscreenlockerrc").read_text()
+        for profile in ("AC", "Battery", "LowBattery"):
+            self.assertIn(f"[{profile}][Display]", powerdevil)
+            self.assertIn(f"[{profile}][SuspendAndShutdown]", powerdevil)
+        for setting in ("DimDisplayWhenIdle=false", "TurnOffDisplayWhenIdle=false",
+                        "AutoSuspendAction=0", "PowerButtonAction=0"):
+            self.assertIn(setting, powerdevil)
+        for setting in ("Autolock=false", "Lock=false", "LockOnResume=false",
+                        "LockOnStart=false"):
+            self.assertIn(setting, locker)
 
     def test_rootfs_and_workflow_use_profile_contract(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
@@ -78,6 +92,8 @@ class DesktopProfiles(unittest.TestCase):
         self.assertIn('desktop_profile.py" account', build)
         self.assertIn('desktops/kde/sddm.initd', build)
         self.assertIn('desktops/kde/kwinrc', build)
+        self.assertIn('desktops/kde/powerdevilrc', build)
+        self.assertIn('desktops/kde/kscreenlockerrc', build)
         self.assertIn('psyche-desktop-profile.json', build)
         self.assertIn('expected_manifest = desktop_profile.manifest', audit)
         self.assertIn('userspace.commit', assemble)

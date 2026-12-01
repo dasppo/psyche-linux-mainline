@@ -8,4 +8,5 @@ dolphin
 sddm
 sddm-openrc
 plasma-keyboard
+libkscreen
 xorg-server

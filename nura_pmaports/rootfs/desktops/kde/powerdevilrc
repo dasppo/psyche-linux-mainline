@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Keep the panel awake until KDE idle blank/suspend and panel wake have passed
+# a dedicated hardware test. psyche-keyd owns the built-in Power key.
+[AC][Display]
+DimDisplayWhenIdle=false
+TurnOffDisplayWhenIdle=false
+LockBeforeTurnOffDisplay=false
+TurnOffDisplayIdleTimeoutSec=0
+
+[AC][SuspendAndShutdown]
+AutoSuspendAction=0
+AutoSuspendIdleTimeoutSec=0
+PowerButtonAction=0
+PowerDownAction=0
+
+[Battery][Display]
+DimDisplayWhenIdle=false
+TurnOffDisplayWhenIdle=false
+LockBeforeTurnOffDisplay=false
+TurnOffDisplayIdleTimeoutSec=0
+
+[Battery][SuspendAndShutdown]
+AutoSuspendAction=0
+AutoSuspendIdleTimeoutSec=0
+PowerButtonAction=0
+PowerDownAction=0
+
+[LowBattery][Display]
+DimDisplayWhenIdle=false
+TurnOffDisplayWhenIdle=false
+LockBeforeTurnOffDisplay=false
+TurnOffDisplayIdleTimeoutSec=0
+
+[LowBattery][SuspendAndShutdown]
+AutoSuspendAction=0
+AutoSuspendIdleTimeoutSec=0
+PowerButtonAction=0
+PowerDownAction=0

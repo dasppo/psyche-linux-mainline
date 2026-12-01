@@ -46,10 +46,12 @@ class HardwareKeyContract(unittest.TestCase):
         config = keyd["parse_config"](
             "long_press_ms=2500\nvolume_step_percent=4\n"
             "power_long_command=/sbin/poweroff\n"
-            "session_lock_command=\nmode_switch_command=/sbin/mode-switch\n"
+            "session_lock_enabled=0\nsession_lock_command=\n"
+            "mode_switch_command=/sbin/mode-switch\n"
         )
         self.assertEqual(config["long_press_ms"], 2500)
         self.assertEqual(config["volume_step_percent"], 4)
+        self.assertFalse(config["session_lock_enabled"])
         self.assertEqual(config["mode_switch_command"], "/sbin/mode-switch")
 
     def test_mode_switch_gesture_order_and_timing(self):
@@ -89,6 +91,60 @@ class HardwareKeyContract(unittest.TestCase):
             self.assertEqual(brightness.read_text(), "0\n")
             self.assertEqual(backlight.toggle(), "on")
             self.assertEqual(brightness.read_text(), "2048\n")
+
+    def test_backlight_wake_recovers_from_an_externally_zeroed_panel(self):
+        keyd = load_keyd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "backlight"
+            device = root / "panel0"
+            device.mkdir(parents=True)
+            brightness = device / "brightness"
+            maximum = device / "max_brightness"
+            brightness.write_text("0\n")
+            maximum.write_text("2048\n")
+            backlight = keyd["BacklightController"](root)
+            self.assertEqual(backlight.wake(), "on")
+            self.assertEqual(brightness.read_text(), "1024\n")
+
+    def test_keyd_uses_kscreen_doctor_to_toggle_and_wake_wayland_dpms(self):
+        keyd = load_keyd()
+        session = keyd["DesktopSession"](
+            "psyche", 1000, 1000, (1000,), "/var/empty",
+            Path("/run/user/1000"), "wayland-0")
+        calls = []
+
+        def run_desktop_command(_session, arguments):
+            calls.append(arguments)
+            if arguments[-1] == "show":
+                return True, "dpms mode for screen DSI-1: off\n"
+            return True, ""
+
+        class Backlight:
+            wakes = 0
+
+            def wake(self):
+                self.wakes += 1
+                return "on"
+
+        backlight = Backlight()
+        keyd["shutil"].which = lambda name: "/usr/bin/kscreen-doctor" if name == "kscreen-doctor" else None
+        keyd["find_wayland_session"] = lambda: session
+        keyd["run_desktop_command"] = run_desktop_command
+        config = keyd["parse_config"]("session_lock_enabled=0\n")
+        self.assertEqual(keyd["toggle_wayland_dpms"](config, backlight), "on")
+        self.assertEqual(calls, [
+            ["/usr/bin/kscreen-doctor", "--dpms", "show"],
+            ["/usr/bin/kscreen-doctor", "--dpms", "on"],
+        ])
+        self.assertEqual(backlight.wakes, 1)
+
+    def test_disabled_session_lock_skips_loginctl(self):
+        keyd = load_keyd()
+        calls = []
+        keyd["shutil"].which = lambda name: "/usr/bin/loginctl"
+        keyd["run_command"] = lambda line, **kwargs: calls.append(line) or True
+        keyd["request_session_lock"](keyd["parse_config"]("session_lock_enabled=0\n"))
+        self.assertEqual(calls, [])
 
     def test_mode_switch_power_window_requires_power_inside_three_seconds(self):
         keyd = load_keyd()
@@ -190,6 +246,9 @@ class HardwareKeyContract(unittest.TestCase):
         self.assertIn("EVIOCGRAB", keyd)
         self.assertIn("SAFE_ALSA_CONTROLS", keyd)
         self.assertIn("session_lock_command", keyd)
+        self.assertIn("session_lock_enabled", keyd)
+        self.assertIn("kscreen-doctor", keyd)
+        self.assertIn("toggle_wayland_dpms", keyd)
         self.assertIn("cset", keyd)
         self.assertIn("fb0/blank", keyd)
         self.assertNotIn('"sget"', keyd)

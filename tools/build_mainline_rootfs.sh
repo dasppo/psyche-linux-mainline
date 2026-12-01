@@ -133,6 +133,10 @@ case "$desktop_display_manager" in
             "$rootfs/etc/init.d/sddm"
         install -D -m 0644 "$overlays/desktops/kde/kwinrc" \
             "$rootfs/etc/xdg/kwinrc"
+        install -D -m 0644 "$overlays/desktops/kde/powerdevilrc" \
+            "$rootfs/etc/xdg/powerdevilrc"
+        install -D -m 0644 "$overlays/desktops/kde/kscreenlockerrc" \
+            "$rootfs/etc/xdg/kscreenlockerrc"
         install -d -m 0755 "$rootfs/etc/sddm.conf.d"
         cat > "$rootfs/etc/sddm.conf.d/10-psyche.conf" <<SDDMCONF
 [Autologin]

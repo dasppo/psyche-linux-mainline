@@ -96,9 +96,24 @@ def audit(image, bundle, hardware):
                 "Plasma Keyboard Wayland input-method registration is missing")
         kwinrc = read("cat", "/etc/xdg/kwinrc")
         require(b"InputMethod=/usr/share/applications/org.kde.plasma.keyboard.desktop" in kwinrc and
-                b"VirtualKeyboardEnabled=true" in kwinrc,
+                b"VirtualKeyboardEnabled=true" in kwinrc and b"DoubleTapWakeup=false" in kwinrc,
                 "KWin virtual-keyboard backend configuration is missing")
         read("stat", "/usr/bin/plasma-keyboard")
+        read("stat", "/usr/bin/kscreen-doctor")
+        powerdevilrc = read("cat", "/etc/xdg/powerdevilrc")
+        for profile in (b"AC", b"Battery", b"LowBattery"):
+            require(f"[{profile.decode()}][Display]".encode() in powerdevilrc and
+                    f"[{profile.decode()}][SuspendAndShutdown]".encode() in powerdevilrc,
+                    f"KDE power profile is missing: {profile.decode()}")
+        require(b"DimDisplayWhenIdle=false" in powerdevilrc and
+                b"TurnOffDisplayWhenIdle=false" in powerdevilrc and
+                b"AutoSuspendAction=0" in powerdevilrc and
+                b"PowerButtonAction=0" in powerdevilrc,
+                "KDE automatic display/suspend policy is not disabled")
+        lockerrc = read("cat", "/etc/xdg/kscreenlockerrc")
+        require(b"Autolock=false" in lockerrc and b"Lock=false" in lockerrc and
+                b"LockOnResume=false" in lockerrc and b"LockOnStart=false" in lockerrc,
+                "KDE automatic screen lock is not disabled")
     elif expected_manifest["display_manager"] == "lightdm":
         autologin = read("cat", "/etc/lightdm/lightdm.conf.d/10-psyche.conf")
         require(b"autologin-user=psyche" in autologin and

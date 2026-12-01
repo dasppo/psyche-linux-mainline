@@ -98,7 +98,8 @@ make release-verify MANIFEST=/path/to/psyche/compatibility.json \
 The assembled rootfs runs `psyche-keyd`, which owns the built-in power and
 volume input devices:
 
-- A short power press toggles DRM DPMS or framebuffer blanking.
+- A short power press toggles KWin Wayland DPMS through `kscreen-doctor` when
+  available, then falls back to DRM sysfs, backlight, or framebuffer blanking.
 - A power hold of `long_press_ms` runs `power_long_command`; the default is an
   orderly `/sbin/poweroff`. Both values are in `/etc/psyche-keyd.conf`.
 - Volume Up/Down adjust the PipeWire default sink when available. Without
@@ -112,7 +113,9 @@ volume input devices:
   sequence is cleared. Volume presses still use the normal volume adjustment
   path; only the final Power confirmation changes the mode.
 
-The daemon requests a compositor-specific `session_lock_command`, or
-`loginctl lock-sessions` when logind is available, before blanking. Without a
-session locker, the action is display blanking rather than authenticated screen
-locking.
+Session locking is disabled by default with `session_lock_enabled=0`, because
+the desktop profile currently has no password-capable lock UI. When enabled,
+the daemon requests `session_lock_command` or `loginctl lock-sessions` before
+blanking. A KDE image without that verified path also disables automatic idle
+blank, suspend and screen lock; a single touch or the Power key remains the
+explicit way to toggle the display.

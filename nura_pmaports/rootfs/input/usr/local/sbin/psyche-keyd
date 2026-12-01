@@ -21,6 +21,7 @@ from __future__ import annotations
 import fcntl
 import logging
 import os
+import pwd
 import re
 import select
 import shlex
@@ -54,6 +55,7 @@ DEFAULT_CONFIG = {
     "long_press_ms": 2000,
     "volume_step_percent": 5,
     "power_long_command": "/sbin/poweroff",
+    "session_lock_enabled": False,
     "session_lock_command": "",
     "mode_switch_command": "/usr/local/sbin/psyche-session-switch toggle",
 }
@@ -114,6 +116,14 @@ def parse_config(text: str) -> dict[str, object]:
         key, value = (part.strip() for part in line.split("=", 1))
         if key in ("long_press_ms", "volume_step_percent"):
             config[key] = int(value)
+        elif key == "session_lock_enabled":
+            normalized = value.strip().lower()
+            if normalized in ("1", "true", "yes", "on"):
+                config[key] = True
+            elif normalized in ("0", "false", "no", "off"):
+                config[key] = False
+            else:
+                raise ValueError(f"line {line_number}: invalid boolean {value!r}")
         elif key in ("power_long_command", "session_lock_command", "mode_switch_command"):
             config[key] = value
         else:
@@ -213,8 +223,38 @@ class BacklightController:
             return action
         return None
 
+    def wake(self) -> str | None:
+        """Restore saved brightness or recover from an externally zeroed panel."""
+        if not self.root.is_dir():
+            return None
+        for device in sorted(self.root.iterdir()):
+            path = device / "brightness"
+            if not path.is_file():
+                continue
+            try:
+                current = int(path.read_text().strip())
+                maximum = max(1, int((device / "max_brightness").read_text().strip()))
+            except (OSError, ValueError):
+                continue
+            target = self.saved.pop(path, None)
+            if target is None:
+                if current > 0:
+                    continue
+                target = max(1, maximum // 2)
+            try:
+                path.write_text(f"{target}\n", encoding="ascii")
+            except OSError as error:
+                logging.debug("failed to restore %s: %s", path, error)
+                continue
+            logging.info("backlight restored to %d", target)
+            return "on"
+        return None
+
 
 def request_session_lock(config: dict[str, object]) -> None:
+    if not bool(config.get("session_lock_enabled", False)):
+        logging.info("session lock disabled")
+        return
     command = str(config.get("session_lock_command", "")).strip()
     if command:
         if run_command(command):
@@ -225,8 +265,103 @@ def request_session_lock(config: dict[str, object]) -> None:
             logging.info("loginctl lock requested")
 
 
+@dataclass(frozen=True)
+class DesktopSession:
+    user: str
+    uid: int
+    gid: int
+    groups: tuple[int, ...]
+    home: str
+    runtime_dir: Path
+    wayland_display: str
+
+
+def find_wayland_session(root: Path = Path("/run/user")) -> DesktopSession | None:
+    if not root.is_dir():
+        return None
+    for socket in sorted(root.glob("*/wayland-[0-9]*")):
+        try:
+            if not socket.is_socket() or not socket.parent.name.isdigit():
+                continue
+            uid = int(socket.parent.name)
+            if socket.stat().st_uid != uid:
+                continue
+            user = pwd.getpwuid(uid)
+            groups = tuple(os.getgrouplist(user.pw_name, user.pw_gid))
+        except (KeyError, OSError, ValueError):
+            continue
+        return DesktopSession(user.pw_name, uid, user.pw_gid, groups, user.pw_dir,
+                              socket.parent, socket.name)
+    return None
+
+
+def run_desktop_command(session: DesktopSession,
+                        arguments: list[str]) -> tuple[bool, str]:
+    environment = {
+        "HOME": session.home,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "QT_QPA_PLATFORM": "wayland",
+        "XDG_CURRENT_DESKTOP": "KDE",
+        "XDG_RUNTIME_DIR": str(session.runtime_dir),
+        "XDG_SESSION_TYPE": "wayland",
+        "WAYLAND_DISPLAY": session.wayland_display,
+    }
+    try:
+        result = subprocess.run(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+            check=False,
+            env=environment,
+            user=session.uid,
+            group=session.gid,
+            extra_groups=session.groups,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        logging.warning("desktop command %s failed: %s", arguments[0], error)
+        return False, ""
+    detail = (result.stdout + result.stderr).strip()
+    if result.returncode:
+        logging.warning("desktop command %s exited %d: %s",
+                        arguments[0], result.returncode, detail)
+        return False, detail
+    return True, detail
+
+
+def toggle_wayland_dpms(config: dict[str, object],
+                        backlight: BacklightController | None = None) -> str | None:
+    doctor = shutil.which("kscreen-doctor")
+    session = find_wayland_session()
+    if not doctor or session is None:
+        return None
+    ok, status = run_desktop_command(session, [doctor, "--dpms", "show"])
+    if not ok:
+        return None
+    modes = [mode.lower() for mode in re.findall(
+        r"dpms mode for screen .*?:\s*(on|off)", status, re.IGNORECASE)]
+    if not modes:
+        return None
+    target = "on" if "off" in modes else "off"
+    if target == "off":
+        request_session_lock(config)
+    ok, _ = run_desktop_command(session, [doctor, "--dpms", target])
+    if not ok:
+        return None
+    if target == "on" and backlight is not None:
+        backlight.wake()
+    logging.info("Wayland display %s", target)
+    return target
+
+
 def toggle_display(config: dict[str, object],
                    backlight: BacklightController | None = None) -> str:
+    wayland_result = toggle_wayland_dpms(config, backlight)
+    if wayland_result is not None:
+        return wayland_result
+
     outputs: list[tuple[Path, str]] = []
     for status in sorted(Path("/sys/class/drm").glob("card*-*/status")):
         try:
@@ -258,6 +393,8 @@ def toggle_display(config: dict[str, object],
                 logging.debug("failed to write %s: %s", path, error)
         if changed:
             logging.info("display %s", target)
+            if target == "on" and backlight is not None:
+                backlight.wake()
             return target
 
     if backlight is not None:
