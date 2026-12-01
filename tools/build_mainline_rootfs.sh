@@ -145,6 +145,15 @@ case "$desktop_display_manager" in
             "$rootfs/usr/local/bin/psyche-remote-desktop-info"
         install -D -m 0644 "$overlays/desktops/kde/remote-desktop/psyche-krdp.desktop" \
             "$rootfs/etc/xdg/autostart/psyche-krdp.desktop"
+        install -d -m 0700 "$rootfs/etc/psyche-krdp"
+        openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 \
+            -subj '/CN=psyche-remote' \
+            -keyout "$rootfs/etc/psyche-krdp/krdp.key" \
+            -out "$rootfs/etc/psyche-krdp/krdp.crt" >/dev/null 2>&1
+        chmod 0600 "$rootfs/etc/psyche-krdp/krdp.key" "$rootfs/etc/psyche-krdp/krdp.crt"
+        openssl x509 -in "$rootfs/etc/psyche-krdp/krdp.crt" -noout -fingerprint -sha256 |
+            sed 's/^.*=//' > "$rootfs/etc/psyche-krdp/krdp.fingerprint"
+        chmod 0600 "$rootfs/etc/psyche-krdp/krdp.fingerprint"
         install -d -m 0755 "$rootfs/etc/sddm.conf.d"
         cat > "$rootfs/etc/sddm.conf.d/10-psyche.conf" <<SDDMCONF
 [Autologin]
@@ -295,6 +304,7 @@ for group in wheel seat plugdev video audio input render; do
     fi
 done
 mkdir -p "$desktop_home" "$ROOTFS/var/lib/fastrpc" "$ROOTFS/var/lib/chrony" "$ROOTFS/var/log/chrony" "$ROOTFS/run/dbus"
+chown -R 1000:1000 "$ROOTFS/etc/psyche-krdp"
 if [ -d "$ROOTFS/etc/skel" ]; then cp -a "$ROOTFS/etc/skel/." "$desktop_home/"; fi
 chown -R 1000:1000 "$desktop_home"
 chown 103:103 "$ROOTFS/var/lib/fastrpc"

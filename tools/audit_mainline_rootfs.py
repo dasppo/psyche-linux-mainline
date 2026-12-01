@@ -117,16 +117,19 @@ def audit(image, bundle, hardware):
         require(b"KWIN_IM_SHOW_ALWAYS=1" in read(
                     "cat", "/etc/xdg/plasma-workspace/env/10-psyche-virtual-keyboard.sh"),
                 "KWin virtual keyboard is not forced on for text input")
-        require({"krdp", "openssl"} <= packages, "KRDP or OpenSSL package is missing")
-        for path in ("/usr/bin/krdpserver", "/usr/bin/openssl",
+        require("krdp" in packages, "KRDP package is missing")
+        for path in ("/usr/bin/krdpserver",
                      "/usr/local/libexec/psyche-krdp-server",
                      "/usr/local/bin/psyche-remote-desktop-info",
-                     "/etc/xdg/autostart/psyche-krdp.desktop"):
+                     "/etc/xdg/autostart/psyche-krdp.desktop",
+                     "/etc/psyche-krdp/krdp.crt",
+                     "/etc/psyche-krdp/krdp.key",
+                     "/etc/psyche-krdp/krdp.fingerprint"):
             read("stat", path)
         krdp_server = read("cat", "/usr/local/libexec/psyche-krdp-server")
         require(b"krdpserver --plasma" in krdp_server and
                 b"address=${PSYCHE_KRDP_ADDRESS:-0.0.0.0}" in krdp_server and
-                b"openssl rand -hex 16" in krdp_server,
+                b"/dev/urandom" in krdp_server,
                 "KRDP runtime configuration mismatch")
         require(read("cat", "/etc/xdg/autostart/psyche-krdp.desktop").find(
                     b"Exec=/usr/local/libexec/psyche-krdp-server") >= 0,

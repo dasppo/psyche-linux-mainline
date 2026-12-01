@@ -124,9 +124,10 @@ explicit way to toggle the display.
 
 The KDE profile installs KRDP and starts `krdpserver --plasma` in the logged-in
 Plasma session. It listens on port 3389 and accepts NLA/TLS connections from
-the Windows Remote Desktop client. The first session start creates a random
-username/password and a self-signed TLS certificate under the desktop user's
-private configuration directory; no credential is baked into the image.
+the Windows Remote Desktop client. Local image assembly uses the host OpenSSL
+tool to generate a per-image self-signed TLS certificate. The first desktop
+session creates a random username/password under the user's private
+configuration directory; no password is baked into the image.
 
 Show the connection details from a terminal in the desktop session:
 

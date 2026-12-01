@@ -17,7 +17,7 @@ class RemoteDesktopContract(unittest.TestCase):
     def test_kde_profile_installs_krdp_without_a_baked_password(self):
         packages = (ROOT / "nura_pmaports/rootfs/desktops/kde/packages.txt").read_text().splitlines()
         self.assertIn("krdp", packages)
-        self.assertIn("openssl", packages)
+        self.assertNotIn("openssl", packages)
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         self.assertIn("remote-desktop/psyche-krdp-server", build)
         self.assertIn("remote-desktop/psyche-remote-desktop-info", build)
@@ -28,7 +28,7 @@ class RemoteDesktopContract(unittest.TestCase):
         self.assertIn("krdpserver --plasma", server)
         self.assertIn("address=${PSYCHE_KRDP_ADDRESS:-0.0.0.0}", server)
         self.assertIn("--address \"$address\" --port \"$port\"", server)
-        self.assertIn("openssl rand -hex 16", server)
+        self.assertIn("/dev/urandom", server)
         self.assertNotIn("password=", server)
         autostart = AUTOSTART.read_text()
         self.assertIn("Exec=/usr/local/libexec/psyche-krdp-server", autostart)
@@ -42,15 +42,19 @@ class RemoteDesktopContract(unittest.TestCase):
                 HOME=str(base / "home"),
                 XDG_CONFIG_HOME=str(base / "config"),
                 XDG_STATE_HOME=str(base / "state"),
+                PSYCHE_KRDP_CERT_DIR=str(base / "certificate"),
             )
             (base / "home").mkdir()
+            certificate = base / "certificate"
+            certificate.mkdir()
+            (certificate / "krdp.crt").write_text("test certificate\n")
+            (certificate / "krdp.key").write_text("test key\n")
+            (certificate / "krdp.fingerprint").write_text("AA:BB:CC\n")
             subprocess.run([str(SERVER), "--setup"], env=environment, check=True)
             config = base / "config" / "psyche-krdp"
             password = config / "password"
             self.assertRegex(password.read_text().strip(), r"^[0-9a-f]{32}$")
-            self.assertTrue((config / "krdp.crt").stat().st_size > 0)
-            self.assertTrue((config / "krdp.key").stat().st_size > 0)
-            for path in (config / "username", password, config / "krdp.crt", config / "krdp.key"):
+            for path in (config / "username", password):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
             info = subprocess.run([str(INFO)], env=environment, check=True,

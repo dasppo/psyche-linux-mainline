@@ -8,14 +8,15 @@ umask 077
 
 config_dir=${PSYCHE_KRDP_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME:?}/.config}/psyche-krdp}
 state_dir=${PSYCHE_KRDP_STATE_DIR:-${XDG_STATE_HOME:-${HOME:?}/.local/state}/psyche-krdp}
+certificate_dir=${PSYCHE_KRDP_CERT_DIR:-/etc/psyche-krdp}
 address=${PSYCHE_KRDP_ADDRESS:-0.0.0.0}
 port=${PSYCHE_KRDP_PORT:-3389}
 quality=${PSYCHE_KRDP_QUALITY:-60}
 
 username_file=$config_dir/username
 password_file=$config_dir/password
-certificate_file=$config_dir/krdp.crt
-certificate_key_file=$config_dir/krdp.key
+certificate_file=$certificate_dir/krdp.crt
+certificate_key_file=$certificate_dir/krdp.key
 lock_file=$state_dir/server.lock
 log_file=$state_dir/server.log
 
@@ -26,15 +27,13 @@ if [ ! -s "$username_file" ]; then
     printf '%s\n' 'psyche-remote' > "$username_file"
 fi
 if [ ! -s "$password_file" ]; then
-    openssl rand -hex 16 > "$password_file"
+    hexdump -n 16 -v -e '16/1 "%02x"' /dev/urandom > "$password_file"
 fi
 if [ ! -s "$certificate_file" ] || [ ! -s "$certificate_key_file" ]; then
-    openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 \
-        -subj '/CN=psyche-remote' \
-        -keyout "$certificate_key_file" -out "$certificate_file" \
-        >/dev/null 2>&1
+    printf 'KRDP TLS certificate or key is missing from %s\n' "$certificate_dir" >&2
+    exit 1
 fi
-chmod 0600 "$username_file" "$password_file" "$certificate_file" "$certificate_key_file"
+chmod 0600 "$username_file" "$password_file"
 
 if [ "${1:-}" = '--setup' ] && [ "$#" -eq 1 ]; then
     exit 0
