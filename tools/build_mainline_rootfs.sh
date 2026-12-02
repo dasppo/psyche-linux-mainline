@@ -417,6 +417,9 @@ cat > "$ROOTFS/etc/NetworkManager/conf.d/10-unmanaged-usb0.conf" <<'NMCONF'
 unmanaged-devices=interface-name:usb0
 NMCONF
 
+install -D -m 0644 "$overlays/network/20-wifi-mac.conf" \
+    "$ROOTFS/etc/NetworkManager/conf.d/20-wifi-mac.conf"
+
 cat > "$ROOTFS/etc/udev/rules.d/90-psyche-usb0.rules" <<'UDEVUSB'
 ACTION=="add|change", SUBSYSTEM=="net", KERNEL=="usb0", RUN+="/sbin/ip addr replace 172.16.42.1/24 dev usb0", RUN+="/sbin/ip link set usb0 up"
 UDEVUSB

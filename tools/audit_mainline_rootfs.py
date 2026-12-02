@@ -48,6 +48,10 @@ def audit(image, bundle, hardware):
 
     install_event_logging.audit(read)
 
+    require(read("cat", "/etc/NetworkManager/conf.d/20-wifi-mac.conf") ==
+            (ROOT / "nura_pmaports/rootfs/network/20-wifi-mac.conf").read_bytes(),
+            "Wi-Fi activation address policy differs from its overlay")
+
     overlay = ROOT / "nura_pmaports/rootfs/slpi"
     for path in (*SENSOR_PROGRAMS, *PAS_FILES, *AUDIO_FILES):
         payload = read("cat", f"/{path}")
