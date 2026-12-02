@@ -274,10 +274,13 @@ class EventInstall(unittest.TestCase):
             root = Path(tmp)
             (root / 'etc/runlevels/default').mkdir(parents=True)
             (root / 'etc/runlevels/default/sddm').symlink_to('/etc/init.d/sddm')
+            (root / 'var/cache/rc').mkdir(parents=True)
+            (root / 'var/cache/rc/deptree').write_text('stale')
             install(root)
             install(root)
             self.assertEqual(os.readlink(root / 'etc/runlevels/default/psyche-eventd'), '/etc/init.d/psyche-eventd')
             self.assertEqual(os.readlink(root / 'etc/runlevels/default/sddm'), '/etc/init.d/sddm')
+            self.assertFalse((root / 'var/cache/rc/deptree').exists())
             for path, mode in FILES.items():
                 self.assertEqual((root / path).stat().st_mode & 0o777, mode)
 
@@ -287,6 +290,15 @@ class EventInstall(unittest.TestCase):
             root = Path(tmp) / 'rootfs'
             root.mkdir()
             (root / 'etc').symlink_to(Path(tmp))
+            with self.assertRaises(ValueError):
+                install(root)
+
+    def test_installer_refuses_deptree_symlink(self):
+        from install_event_logging import install
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'rootfs'
+            (root / 'var/cache/rc').mkdir(parents=True)
+            (root / 'var/cache/rc/deptree').symlink_to('/tmp/outside')
             with self.assertRaises(ValueError):
                 install(root)
 

@@ -37,6 +37,11 @@ def install(root):
     elif link.exists():
         raise ValueError(f'expected a service symlink: {link}')
     link.symlink_to('/etc/init.d/psyche-eventd')
+    deptree = root / 'var/cache/rc/deptree'
+    if deptree.is_symlink():
+        raise ValueError(f'openrc dependency cache is a symlink: {deptree}')
+    if deptree.exists():
+        deptree.unlink()
 
 
 def audit(read):
