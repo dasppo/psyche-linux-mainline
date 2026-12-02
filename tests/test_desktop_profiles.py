@@ -67,7 +67,8 @@ class DesktopProfiles(unittest.TestCase):
         self.assertEqual(manifest["rootfs_size"], desktop_profile.manifest("kde")["rootfs_size"])
         self.assertEqual(desktop_profile.services("plasma-mobile"), ["elogind", "sddm"])
         for package in ("plasma-mobile", "plasma-keyboard", "polkit-kde-agent-1", "breeze",
-                        "kscreen", "libkscreen", "powerdevil", "krdp", "flatpak"):
+                        "kscreen", "libkscreen", "powerdevil", "krdp", "xdg-desktop-portal-kde",
+                        "gsettings-desktop-schemas"):
             with self.subTest(package=package):
                 self.assertIn(package, packages)
         # The phone shell replaces the desktop shell, and SDDM keeps the seat,

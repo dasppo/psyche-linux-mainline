@@ -98,10 +98,15 @@ class MainlineContract(unittest.TestCase):
             self.assertIn(marker, added)
         self.assertNotRegex(added, r"\b(?:writel|mhi_write_reg|mhi_set_mhi_state|mhi_ring_er_db)\s*\(")
 
-    def test_assembly_is_offline(self):
+    def test_assembly_stays_offline_and_does_not_build_the_kernel(self):
         for name in ("assemble_mainline", "build_mainline_rootfs", "build_mainline_initramfs", "pack_mainline_boot"):
             script = (ROOT / f"tools/{name}.sh").read_text()
-            self.assertNotRegex(script, r"(?m)^[^#\n]*\b(?:fastboot|adb|modules_install|CROSS_COMPILE)\b")
+            self.assertNotRegex(script, r"(?m)^[^#\n]*\b(?:fastboot|adb|modules_install)\b")
+        rootfs = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
+        self.assertIn('cross_cc="${CROSS_COMPILE:-aarch64-linux-gnu-}gcc"', rootfs)
+        self.assertIn("rdp-h264-level-shim.c", rootfs)
+        for name in ("build_mainline_initramfs", "pack_mainline_boot"):
+            self.assertNotIn("CROSS_COMPILE", (ROOT / f"tools/{name}.sh").read_text())
 
 
 class BundleManifest(unittest.TestCase):

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Assemble and verify the single pair, without compiling, mounting, or flashing.
+# Assemble and verify the single pair. Only the standalone RDP compatibility
+# helper is compiled; the script does not mount or flash a device.
 set -euo pipefail
 umask 077
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)

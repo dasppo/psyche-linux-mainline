@@ -16,7 +16,8 @@ libkscreen
 powerdevil
 konsole
 krdp
-flatpak
+xdg-desktop-portal-kde
+gsettings-desktop-schemas
 sddm
 sddm-openrc
 elogind

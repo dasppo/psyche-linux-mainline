@@ -144,12 +144,20 @@ def audit(image, bundle, hardware):
         require(any(output.get("connectorName") == "DSI-1" and
                     output.get("autoRotation") == "Always" for output in outputs),
                 "KDE DSI-1 automatic rotation policy is not Always")
-        require({"krdp", "flatpak"} <= packages, "KRDP or Flatpak package is missing")
+        require({"krdp", "xdg-desktop-portal-kde", "gsettings-desktop-schemas"} <= packages,
+                "KRDP portal packages are missing")
+        schema_cache = "/usr/share/glib-2.0/schemas/gschemas.compiled"
+        require(read("cat", schema_cache).startswith(b"GVariant") and
+                re.search(rb"Mode:\s+0644\b", read("stat", schema_cache)),
+                "The desktop portal needs a readable compiled GSettings cache")
         for path in ("/usr/bin/krdpserver",
+                     "/usr/bin/gdbus",
+                     "/usr/libexec/xdg-permission-store",
                      "/usr/local/libexec/psyche-krdp-server",
+                     "/usr/local/lib/psyche-krdp/h264-level.so",
                      "/usr/local/bin/psyche-remote-desktop-info",
                      "/etc/xdg/autostart/psyche-krdp.desktop",
-                     "/usr/share/applications/psyche-krdp.desktop",
+                     "/usr/share/applications/org.kde.krdp-server.desktop",
                      "/etc/psyche-krdp/krdp.crt",
                      "/etc/psyche-krdp/krdp.key",
                      "/etc/psyche-krdp/krdp.fingerprint"):
@@ -159,8 +167,16 @@ def audit(image, bundle, hardware):
                 b"address=${PSYCHE_KRDP_ADDRESS:-0.0.0.0}" in krdp_server and
                 b"/dev/urandom" in krdp_server,
                 "KRDP runtime configuration mismatch")
-        require(b"flatpak permission-set kde-authorized remote-desktop org.kde.krdpserver yes" in krdp_server,
-                "KRDP portal permission is not configured")
+        require(krdp_server == (ROOT / "nura_pmaports/rootfs/desktops/kde/remote-desktop" /
+                                "psyche-krdp-server").read_bytes(), "KRDP launcher differs from its overlay")
+        h264_level_shim = read("cat", "/usr/local/lib/psyche-krdp/h264-level.so")
+        require(h264_level_shim.startswith(b"\x7fELF") and
+                h264_level_shim[18:20] == b"\xb7\x00" and
+                re.search(rb"Mode:\s+0755\b", read(
+                    "stat", "/usr/local/lib/psyche-krdp/h264-level.so")),
+                "The AArch64 KRDP H.264 compatibility helper is missing")
+        require(b"LD_PRELOAD=$h264_level_shim" in krdp_server,
+                "KRDP does not load the H.264 compatibility helper")
         require(read("cat", "/etc/xdg/autostart/psyche-krdp.desktop").find(
                     b"Exec=/usr/local/libexec/psyche-krdp-server") >= 0 and
                 b"zkde_screencast_unstable_v1" in read(

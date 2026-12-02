@@ -10,5 +10,6 @@ sddm-openrc
 plasma-keyboard
 libkscreen
 krdp
-flatpak
+xdg-desktop-portal-kde
+gsettings-desktop-schemas
 xorg-server

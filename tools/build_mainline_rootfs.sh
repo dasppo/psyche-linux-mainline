@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Assemble a Nura/Alpine rootfs with a selectable desktop without compiling or networking.
+# Assemble a Nura/Alpine rootfs with a selectable desktop offline. Only the
+# standalone RDP H.264 compatibility helper is compiled.
 set -euo pipefail
 umask 022
 
@@ -49,6 +50,33 @@ python3 "$root/tools/rootfs_hardware.py" check "$hardware"
 work=$(mktemp -d "${output:-${TMPDIR:-/tmp}}/.rootfs.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 rootfs="$work/rootfs"
+
+# KPipeWire 6.6 passes libx264 a 1/1000 time base without a frame rate. The
+# software encoder then labels otherwise valid desktop streams as H.264 Level
+# 6.2, which supported RDP clients can reject. Compile only this dependency-free
+# helper during image assembly; the preflight path checks its source instead.
+rdp_h264_level_shim=
+if [[ $desktop_display_manager == sddm ]]; then
+    require_file "$overlays/desktops/kde/remote-desktop/rdp-h264-level-shim.c"
+    if (( ! preflight )); then
+        cross_cc="${CROSS_COMPILE:-aarch64-linux-gnu-}gcc"
+        command -v "$cross_cc" >/dev/null || {
+            printf '[FAIL] Missing cross compiler: %s\n' "$cross_cc" >&2
+            exit 1
+        }
+        rdp_h264_level_shim="$work/rdp-h264-level.so"
+        "$cross_cc" -Os -s -shared -fPIC -nostdlib -fno-stack-protector \
+            -Wl,-z,now -Wl,-z,relro \
+            -o "$rdp_h264_level_shim" "$overlays/desktops/kde/remote-desktop/rdp-h264-level-shim.c"
+        python3 - "$rdp_h264_level_shim" <<'PYELF'
+from pathlib import Path
+import sys
+data = Path(sys.argv[1]).read_bytes()
+if data[:4] != b"\x7fELF" or data[18:20] != b"\xb7\x00":
+    raise SystemExit("RDP H.264 helper is not an AArch64 ELF shared object")
+PYELF
+    fi
+fi
 cache="$work/apk"
 mkdir -p "$rootfs" "$cache"
 tar --no-same-owner -xzf "$minirootfs_tgz" -C "$rootfs" --exclude='./dev/*' --exclude='dev/*'
@@ -129,6 +157,11 @@ grep -q '^rc_need=' "$conf" || printf 'rc_need="elogind"\n' >> "$conf"
 
 case "$desktop_display_manager" in
     sddm)
+        # apk --no-scripts skips GLib's trigger. The portal reads this cache
+        # during D-Bus activation in the Plasma user's session.
+        schema_dir="$rootfs/usr/share/glib-2.0/schemas"
+        glib-compile-schemas --strict "$schema_dir"
+        chmod 0644 "$schema_dir/gschemas.compiled"
         # kde and plasma-mobile run the same plasma-workspace/KWin session; the
         # session file only selects the shell startplasma-wayland loads. Both
         # profiles therefore share these verified KWin, PowerDevil,
@@ -147,12 +180,16 @@ case "$desktop_display_manager" in
             "$rootfs/etc/xdg/kwinoutputconfig.json"
         install -D -m 0755 "$overlays/desktops/kde/remote-desktop/psyche-krdp-server" \
             "$rootfs/usr/local/libexec/psyche-krdp-server"
+        if (( ! preflight )); then
+            install -D -m 0755 "$rdp_h264_level_shim" \
+                "$rootfs/usr/local/lib/psyche-krdp/h264-level.so"
+        fi
         install -D -m 0755 "$overlays/desktops/kde/remote-desktop/psyche-remote-desktop-info" \
             "$rootfs/usr/local/bin/psyche-remote-desktop-info"
         install -D -m 0644 "$overlays/desktops/kde/remote-desktop/psyche-krdp.desktop" \
             "$rootfs/etc/xdg/autostart/psyche-krdp.desktop"
         install -D -m 0644 "$overlays/desktops/kde/remote-desktop/psyche-krdp.desktop" \
-            "$rootfs/usr/share/applications/psyche-krdp.desktop"
+            "$rootfs/usr/share/applications/org.kde.krdp-server.desktop"
         install -d -m 0700 "$rootfs/etc/psyche-krdp"
         openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 \
             -subj '/CN=psyche-remote' \

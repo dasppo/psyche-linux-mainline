@@ -61,7 +61,12 @@ remain outside this repository.
 
 Assembly requires GNU `cpio`, `fakeroot`, `e2fsprogs`, `openssh-client`,
 `dropbearkey`, `readelf`, the `mkbootimg` and `unpack_bootimg` tools, and Python
-bindings for libfdt. Supply the following paths as environment variables:
+bindings for libfdt. KDE profiles also require host OpenSSL, AArch64 GCC
+(prefix defaulting to `aarch64-linux-gnu-`), and `glib-compile-schemas`. The
+compiler builds only the small RDP H.264 compatibility helper; the rootfs and
+Alpine packages are installed offline. `glib-compile-schemas` generates the
+architecture-independent GSettings cache required when the desktop portal
+starts. Supply the following paths as environment variables:
 
 | Variable | Input |
 | --- | --- |
@@ -75,6 +80,7 @@ bindings for libfdt. Supply the following paths as environment variables:
 | `PSYCHE_SSC_APK` | Compatible libssc APK trusted by the target rootfs. |
 | `PSYCHE_HARDWARE_ROOT` | Staged firmware, sensor registry and FastRPC userspace payloads, laid out as they will be installed. Run `python3 tools/rootfs_hardware.py list` for the required paths. |
 | `DESKTOP` | Desktop profile: `kde` (default), `plasma-mobile`, `xfce`, or `gnome`. `PSYCHE_DESKTOP` is accepted as an alias. |
+| `CROSS_COMPILE` | Compiler prefix for the RDP helper in KDE profiles. Defaults to `aarch64-linux-gnu-`. |
 
 The sensor userspace patches are in [nura_pmaports/patches/slpi/](nura_pmaports/patches/slpi/).
 [pil_squash.py](tools/pil_squash.py) can combine split Qualcomm firmware into a
@@ -137,12 +143,20 @@ explicit way to toggle the display.
 
 ## Windows Remote Desktop
 
-The KDE profile installs KRDP and starts `krdpserver` in the logged-in Plasma
-session through the Remote Desktop portal. It listens on port 3389 and accepts TLS connections from
-the Windows Remote Desktop client. Local image assembly uses the host OpenSSL
-tool to generate a per-image self-signed TLS certificate. The first desktop
-session creates a random username/password under the user's private
-configuration directory; no password is baked into the image.
+The `kde` and `plasma-mobile` profiles install KRDP and start `krdpserver` in
+the logged-in Plasma Wayland session. Windows Remote Desktop connects to port
+3389 to view and control that session through the KDE Remote Desktop portal.
+The launcher grants access to `org.kde.krdp-server` through the session D-Bus
+PermissionStore and retries if permission setup or the server fails. The
+[small AArch64 helper](nura_pmaports/rootfs/desktops/kde/remote-desktop/rdp-h264-level-shim.c)
+sets the libx264 software-encoder level to H.264 Level 5.1;
+without it, the pinned KPipeWire encoder labels the phone's 2400x1080 stream as
+Level 6.2 and some otherwise supported clients discard every frame.
+
+Local image assembly uses host OpenSSL to generate a per-image self-signed TLS
+certificate. The first desktop session creates the username `psyche-remote`
+and a random password under the user's private configuration directory. Later
+starts reuse those credentials.
 
 Show the connection details from a terminal in the desktop session:
 
@@ -157,12 +171,29 @@ the correct home directory:
 runuser -u psyche -- psyche-remote-desktop-info
 ```
 
-On Windows, run `mstsc.exe`, enter the phone's Wi-Fi or USB-RNDIS IPv4 address,
-append `:3389` when using the full-address field, and use the reported username
-and password. Accept the self-signed certificate only after comparing its
-reported SHA-256 fingerprint. The server listens on all interfaces by design;
-use a trusted local network, and do not forward port 3389 from the public
-internet.
+On Windows, open **Show options**, enter the username and password before
+connecting, then use the phone's Wi-Fi or USB-RNDIS IPv4 address and append
+`:3389` when using the full-address field. The pinned KRDP uses TLS rather than
+NLA, so Windows can terminate a default connection that relies on saved or
+empty credentials without showing a prompt. Accept the self-signed certificate
+only after comparing its reported SHA-256 fingerprint. The server listens on
+all interfaces by design; use a trusted local network, and do not forward port
+3389 from the public internet. The phone must have an active Plasma session, a
+running PipeWire server and a reachable network address. The client must
+support the RDP graphics pipeline with H.264.
+
+When the phone's USB network belongs to a development VM, Windows can connect
+through that VM's SSH server. Keep this tunnel open and enter
+`127.0.0.1:13389` in Remote Desktop.
+
+```powershell
+ssh -N -L 13389:172.16.42.1:3389 <user>@<development-host>
+mstsc.exe /v:127.0.0.1:13389
+```
+
+Server diagnostics are in `~/.local/state/psyche-krdp/server.log`. The portal
+requires `/usr/share/glib-2.0/schemas/gschemas.compiled`, generated during image
+assembly because cross-architecture APK installation skips package triggers.
 
 ## Hardware event log
 
