@@ -107,6 +107,24 @@ make release-verify MANIFEST=/path/to/psyche/compatibility.json \
   BUNDLE=/path/to/verified/psyche-kernel
 ```
 
+## NFC controller diagnostics
+
+Run [nfc_genl.py](tools/nfc_genl.py) on the Linux system containing the NFC
+controller. It uses Python's standard library and discovers the NFC Netlink
+family at runtime. List controllers to obtain the device index, then supply
+that index when enabling one.
+
+```sh
+python3 tools/nfc_genl.py list
+python3 tools/nfc_genl.py up <device-index>
+```
+
+Both commands return JSON. Enabling a controller requires administrative
+privileges and returns its powered state after a successful acknowledgement
+and readback. Timeouts, kernel errors and incomplete replies return a nonzero
+exit status. Use `--timeout <seconds>` before the command to change the default
+three-second request timeout.
+
 ## Hardware keys
 
 The assembled rootfs runs `psyche-keyd`, which owns the built-in power and
