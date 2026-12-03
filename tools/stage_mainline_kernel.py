@@ -22,6 +22,7 @@ PATCHES = (
     "0008-mhi-use-qcom-sdx55-profile.patch",
     "0009-mhi-diagnostic-tracing.patch",
     "0010-mhi-refined-startup-diagnostics.patch",
+    "0011-drm-msm-dsi-stabilize-link-clocks.patch",
 )
 
 

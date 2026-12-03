@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from audit_mainline_rootfs import ROOTFS_PATH
 from check_kernel_config import settings
 from rootfs_hardware import REQUIRED_FILES
+from stage_mainline_kernel import PATCHES
 from verify_kernel_bundle import TOP, file_digest, verify_manifest
 
 
@@ -21,6 +22,21 @@ class MainlineContract(unittest.TestCase):
                          ["cmdline.fragment", "psyche-diag.fragment", "psyche.fragment"])
         makefile = (ROOT / "Makefile").read_text()
         self.assertEqual(makefile.count('$(KBUILD) Image modules'), 1)
+
+    def test_dsi_runtime_commands_preserve_link_clocks(self):
+        name = "0011-drm-msm-dsi-stabilize-link-clocks.patch"
+        self.assertIn(name, PATCHES)
+        patch = (ROOT / "kernel/patches" / name).read_text()
+        self.assertIn("+++ b/drivers/gpu/drm/msm/dsi/dsi_host.c", patch)
+        added = [line[1:].strip() for line in patch.splitlines()
+                 if line.startswith("+") and not line.startswith("+++")]
+        self.assertIn("rounded_byte_clk_rate = clk_round_rate(msm_host->byte_clk,", added)
+        self.assertIn("msm_host->byte_clk_rate = rounded_byte_clk_rate;", added)
+        self.assertIn("byte_intf_clk_rate = msm_host->byte_clk_rate;", added)
+        self.assertIn("byte_intf_clk_rate /= 2;", added)
+        drop_vote = "dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);"
+        self.assertIn("-\t" + drop_vote, patch.splitlines())
+        self.assertNotIn(drop_vote, added)
 
     def test_joint_audio_sensor_camera_and_pcie_config(self):
         config = settings(ROOT / "kernel/configs/psyche.fragment")
