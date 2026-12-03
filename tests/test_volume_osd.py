@@ -60,6 +60,15 @@ class VolumeParserTests(unittest.TestCase):
                                                     safe["SPK Digital PCM Volume"], 5),
                          safe["SPK Digital PCM Volume"])
 
+    def test_board_software_mixer_preserves_ucm_hardware_limits(self):
+        root = Path(__file__).resolve().parents[1]
+        config = (root / "nura_pmaports/audio/51-psyche-soft-mixer.conf").read_text()
+        self.assertIn('device.name = "alsa_card.platform-sound"', config)
+        self.assertIn("api.alsa.soft-mixer = true", config)
+        build = (root / "tools/build_mainline_rootfs.sh").read_text()
+        self.assertIn('"$root/nura_pmaports/audio/51-psyche-soft-mixer.conf"', build)
+        self.assertIn('"$rootfs/etc/wireplumber/wireplumber.conf.d/51-psyche-soft-mixer.conf"', build)
+
 
 class VolumeFeedbackTests(unittest.TestCase):
     def setUp(self):
@@ -97,6 +106,7 @@ class VolumeFeedbackTests(unittest.TestCase):
         self.keyd["subprocess"].run = run
 
     def alsa_audio(self, values=(100, 80), set_ok=True, readable=True, reported=None):
+        self.keyd["find_wayland_session"] = lambda: None
         self.keyd["shutil"] = types.SimpleNamespace(
             which=lambda name: None if name == "wpctl" else f"/usr/bin/{name}")
         controls = [name for name, _ in self.keyd["SAFE_ALSA_CONTROLS"]]
@@ -135,7 +145,18 @@ class VolumeFeedbackTests(unittest.TestCase):
         ])
         self.assertEqual(self.feedback, [(self.session, 55)])
 
-    def test_pipewire_uses_the_root_system_runtime(self):
+    def test_pipewire_uses_desktop_credentials_and_runtime(self):
+        self.pipewire_audio()
+        self.assertTrue(self.volume.adjust(1))
+        for kwargs in self.executions:
+            self.assertEqual(kwargs["env"]["XDG_RUNTIME_DIR"], str(self.session.runtime_dir))
+            self.assertEqual(kwargs["env"]["LC_ALL"], "C")
+            self.assertEqual(kwargs["user"], self.session.uid)
+            self.assertEqual(kwargs["group"], self.session.gid)
+            self.assertEqual(kwargs["extra_groups"], self.session.groups)
+
+    def test_console_pipewire_uses_the_root_system_runtime(self):
+        self.keyd["find_wayland_session"] = lambda: None
         saved = os.environ.pop("XDG_RUNTIME_DIR", None)
         if saved is not None:
             self.addCleanup(os.environ.__setitem__, "XDG_RUNTIME_DIR", saved)
@@ -177,17 +198,20 @@ class VolumeFeedbackTests(unittest.TestCase):
         self.alsa_audio((640, 549))
         self.assertTrue(self.volume.adjust(1))
         self.assertEqual(self.raw_values, [673, 577])
-        self.assertEqual(self.feedback, [(self.session, 100)])
+        self.assertEqual(self.volume.percent, 100)
         self.assertTrue(self.volume.adjust(1))
         self.assertEqual(self.raw_values, [673, 577])
-        self.assertEqual(self.feedback[-1], (self.session, 100))
+        self.assertEqual(self.volume.percent, 100)
+        self.assertEqual(self.feedback, [])
 
-    def test_alsa_zero_is_displayed_and_repeats_update_the_same_osd(self):
+    def test_console_alsa_zero_and_repeat_readback(self):
         self.alsa_audio((10, 10))
         self.assertTrue(self.volume.adjust(-1))
         self.assertEqual(self.raw_values, [0, 0])
+        self.assertEqual(self.volume.percent, 0)
         self.assertTrue(self.volume.adjust(1))
-        self.assertEqual(self.feedback, [(self.session, 0), (self.session, 5)])
+        self.assertEqual(self.volume.percent, 5)
+        self.assertEqual(self.feedback, [])
 
     def test_failed_alsa_write_produces_no_success_feedback(self):
         self.alsa_audio(set_ok=False)
@@ -197,7 +221,8 @@ class VolumeFeedbackTests(unittest.TestCase):
     def test_alsa_uses_reported_gain_instead_of_requested_gain(self):
         self.alsa_audio(reported=0)
         self.assertTrue(self.volume.adjust(1))
-        self.assertEqual(self.feedback, [(self.session, 0)])
+        self.assertEqual(self.volume.percent, 0)
+        self.assertEqual(self.feedback, [])
 
     def test_alsa_missing_readback_does_not_invent_a_percentage(self):
         self.alsa_audio(readable=False)
@@ -216,7 +241,21 @@ class VolumeFeedbackTests(unittest.TestCase):
 
         self.keyd["subprocess"].run = run
         self.assertTrue(self.volume.adjust(-1))
-        self.assertEqual(self.feedback, [(self.session, 0)])
+        self.assertEqual(self.volume.percent, 0)
+        self.assertEqual(self.feedback, [])
+
+    def test_desktop_pipewire_failure_never_adjusts_hardware_or_reports_its_scale(self):
+        self.pipewire_audio(set_ok=False)
+        self.volume._alsa = lambda: self.fail("desktop volume must use the desktop server")
+        self.assertFalse(self.volume.adjust(-1))
+        self.assertFalse(self.volume.adjust(1))
+        self.assertEqual(self.feedback, [])
+
+    def test_missing_wpctl_in_a_desktop_does_not_adjust_hardware(self):
+        self.keyd["shutil"] = types.SimpleNamespace(which=lambda name: None)
+        self.volume._alsa = lambda: self.fail("missing wpctl must not change hardware gain")
+        self.assertFalse(self.volume.adjust(1))
+        self.assertEqual(self.feedback, [])
 
     def test_console_audio_still_works_without_a_desktop(self):
         self.keyd["find_wayland_session"] = lambda: None

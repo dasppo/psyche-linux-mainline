@@ -285,6 +285,8 @@ printf '%s\n' "$build_id" > "$rootfs/etc/psyche-kernel-build-id"
 install -m 0644 "$root/nura_pmaports/audio/ucm2/Xiaomi/psyche/"{psyche,HiFi}.conf \
     "$rootfs/usr/share/alsa/ucm2/Xiaomi/psyche/"
 ln -sfn '../../Xiaomi/psyche/psyche.conf' "$rootfs/usr/share/alsa/ucm2/conf.d/sm8250/Xiaomi-12X-psyche.conf"
+install -D -m 0644 "$root/nura_pmaports/audio/51-psyche-soft-mixer.conf" \
+    "$rootfs/etc/wireplumber/wireplumber.conf.d/51-psyche-soft-mixer.conf"
 
 # Point FastRPC at the board's writable sensor registry.
 install -d -m 0755 "$rootfs/etc/conf.d"

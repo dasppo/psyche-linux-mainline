@@ -7,7 +7,7 @@ daemon adds the missing duration policy without sending synthetic input:
 
 * short power press: blank/unblank the connected DRM output;
 * power held for the configured threshold: run an orderly power action;
-* volume press/hold: adjust the active sink with a safe ALSA fallback and
+* volume press/hold: adjust the desktop sink, or safe ALSA controls in console,
   report the resulting level to the Plasma on-screen display;
 * three Volume Up then three Volume Down presses followed by a short Power
   press: toggle the configured desktop/console mode.
@@ -504,13 +504,9 @@ class VolumeController:
         self.percent: int | None = None
 
     def _pipewire_command(self, arguments: list[str]) -> tuple[bool, str]:
-        """Run wpctl against the root/system runtime only.
-
-        keyd deliberately does not attach to the per-user PipeWire socket:
-        when no system instance runs, the hardware-capped ALSA controls below
-        are the verified sink.  The desktop session is used only for
-        show_volume_osd() so the safety caps stay in force.
-        """
+        """Use the same audio server and credentials as the desktop mixer."""
+        if self.session is not None:
+            return run_desktop_command(self.session, arguments, timeout=2, quiet=True)
         environment = os.environ.copy()
         environment.setdefault("XDG_RUNTIME_DIR", "/run/user/0")
         environment["LC_ALL"] = "C"
@@ -629,9 +625,12 @@ class VolumeController:
         self.session = session
         self.percent = None
         self._delta = delta * self.step_percent
-        if self._pipewire():
+        changed = self._pipewire()
+        if changed:
             logging.info("PipeWire volume %+d%%", self._delta)
-        elif not self._alsa():
+        elif session is None:
+            changed = self._alsa()
+        if not changed:
             logging.warning("no controllable audio sink")
             return False
         if (session is not None and self.percent is not None

@@ -266,6 +266,9 @@ def audit(image, bundle, hardware):
         require(re.search(rb"Mode:\s+" + mode.encode() + rb"\b", read("stat", helper)),
                 f"Package-declared special mode is missing: {helper}")
     require(AUDIO_PACKAGES <= packages, f"Missing audio packages: {AUDIO_PACKAGES - packages}")
+    require(read("cat", "/etc/wireplumber/wireplumber.conf.d/51-psyche-soft-mixer.conf") ==
+            (ROOT / "nura_pmaports/audio/51-psyche-soft-mixer.conf").read_bytes(),
+            "Board software mixer policy differs from its source")
     for plugin in ("libspa-bluez5.so", "libspa-codec-bluez5-sbc.so", "libspa-codec-bluez5-hfp-cvsd.so"):
         payload = read("cat", f"/usr/lib/spa-0.2/bluez5/{plugin}")
         require(payload.startswith(b"\x7fELF\x02\x01") and payload[18:20] == b"\xb7\x00",
