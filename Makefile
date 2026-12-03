@@ -19,12 +19,13 @@ FRAGMENT := $(CURDIR)/kernel/configs/psyche.fragment
 EXTRA_FRAGMENT ?=
 KBUILD = $(MAKE) -C "$(KERNEL_SRC)" O="$(KBUILD_OUT)" ARCH=arm64 CROSS_COMPILE="$(CROSS_COMPILE)" LOCALVERSION=
 
-.PHONY: help preflight stage-kernel kernel-bundle desktop-profile boot-image assembly-preflight assemble release-verify
+.PHONY: help preflight stage-kernel kernel-config kernel-dtb kernel-bundle desktop-profile boot-image assembly-preflight assemble release-verify
 
 help:
 	@printf '%s\n' 'Xiaomi 12X mainline Linux' \
 	  '  make preflight         Static safety checks and unit tests (no compilation)' \
 	  '  make stage-kernel      Verify/extract Linux and stage board sources' \
+	  '  make kernel-dtb        Build and audit the board device tree' \
 	  '  make kernel-bundle     Build and verify the ARM64 kernel bundle' \
 	  '  make desktop-profile   Validate DESKTOP=kde|plasma-mobile|xfce|gnome (default: kde)' \
 	  '  make boot-image BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory>' \
@@ -43,8 +44,7 @@ stage-kernel:
 	@bash tools/prepare_mainline_kernel_source.sh "$(SOURCE_CACHE)"
 	@$(PYTHON) tools/stage_mainline_kernel.py "$(KERNEL_SRC)"
 
-# Offline assembly consumes this bundle verbatim.
-kernel-bundle: preflight stage-kernel
+kernel-config: preflight stage-kernel
 	@mkdir -p "$(KBUILD_OUT)"
 	+$(KBUILD) defconfig
 	@if [[ -n "$(EXTRA_FRAGMENT)" ]]; then \
@@ -61,8 +61,13 @@ kernel-bundle: preflight stage-kernel
 	else \
 	  $(PYTHON) tools/check_kernel_config.py "$(FRAGMENT)" "$(KBUILD_OUT)/.config"; \
 	fi
+
+kernel-dtb: kernel-config
 	+$(KBUILD) qcom/$(BOARD).dtb
 	@$(PYTHON) tools/audit_mainline_dtb.py "$(KBUILD_OUT)/arch/arm64/boot/dts/qcom/$(BOARD).dtb"
+
+# Offline assembly consumes this bundle verbatim.
+kernel-bundle: kernel-dtb
 	+$(KBUILD) Image modules
 	@mkdir -- "$(BUNDLE)"
 	+$(KBUILD) INSTALL_MOD_PATH="$(BUNDLE)/modules" INSTALL_MOD_STRIP=1 modules_install

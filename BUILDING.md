@@ -28,6 +28,15 @@ make -j"$(nproc)" kernel-bundle \
 This enables additional `mhi-diag` messages in the kernel log. The default
 production build keeps `CONFIG_MHI_BUS_DEBUG` disabled.
 
+To build and audit the board device tree, run `make kernel-dtb`. The output is
+`out/mainline-kbuild/arch/arm64/boot/dts/qcom/sm8250-xiaomi-psyche.dtb`.
+`KBUILD_OUT` overrides the build directory. This target prepares the same
+kernel sources and configuration as `kernel-bundle` and builds the DTB.
+
+The `Mainline kernel` workflow accepts `kernel-dtb` as its `target` input. Its
+DTB artifact contains the device tree, resolved `.config`, source commit and
+SHA-256 manifest.
+
 ## Desktop selection
 
 The image assembler supports four desktop profiles. The default is `kde`:

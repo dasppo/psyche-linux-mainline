@@ -5,6 +5,14 @@ run-name: Mainline kernel ${{ github.sha }}
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: Build output
+        required: true
+        default: kernel-bundle
+        type: choice
+        options:
+          - kernel-bundle
+          - kernel-dtb
       diagnostic:
         description: Build with CONFIG_MHI_BUS_DEBUG enabled
         required: false
@@ -51,20 +59,35 @@ jobs:
           sudo apt-get clean
           echo 'Disk space after cleanup:'
           df -h -- "$GITHUB_WORKSPACE"
-      - name: Build and verify the single kernel bundle
+      - name: Build and verify the selected target
+        env:
+          PSYCHE_BUILD_TARGET: ${{ inputs.target || 'kernel-bundle' }}
         run: |
           export KBUILD_BUILD_TIMESTAMP="$(git show -s --format=%cI HEAD)"
           extra_fragment=
           if [[ "${{ inputs.diagnostic }}" == "true" ]]; then
             extra_fragment="$PWD/kernel/configs/psyche-diag.fragment"
           fi
-          make -j"$(nproc)" --output-sync=target kernel-bundle EXTRA_FRAGMENT="$extra_fragment"
-          tar -C out --sort=name -I 'zstd -T0 -3' -cf out/psyche-kernel.tar.zst psyche-kernel
-      - name: Upload the kernel bundle
+          case "$PSYCHE_BUILD_TARGET" in
+            kernel-bundle|kernel-dtb) ;;
+            *) exit 2 ;;
+          esac
+          make -j"$(nproc)" --output-sync=target "$PSYCHE_BUILD_TARGET" EXTRA_FRAGMENT="$extra_fragment"
+          if [[ "$PSYCHE_BUILD_TARGET" == kernel-dtb ]]; then
+            mkdir out/psyche-dtb
+            install -m 0644 out/mainline-kbuild/arch/arm64/boot/dts/qcom/sm8250-xiaomi-psyche.dtb \
+              out/mainline-kbuild/.config out/psyche-dtb/
+            git rev-parse HEAD > out/psyche-dtb/source.commit
+            (cd out/psyche-dtb && sha256sum .config sm8250-xiaomi-psyche.dtb source.commit > SHA256SUMS)
+            tar -C out --sort=name -I 'zstd -T0 -3' -cf out/psyche-dtb.tar.zst psyche-dtb
+          else
+            tar -C out --sort=name -I 'zstd -T0 -3' -cf out/psyche-kernel.tar.zst psyche-kernel
+          fi
+      - name: Upload the selected artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: psyche-kernel-${{ inputs.diagnostic && 'diag' || 'release' }}
-          path: out/psyche-kernel.tar.zst
+          name: psyche-${{ inputs.target == 'kernel-dtb' && 'dtb' || 'kernel' }}-${{ inputs.diagnostic && 'diag' || 'release' }}
+          path: out/psyche-${{ inputs.target == 'kernel-dtb' && 'dtb' || 'kernel' }}.tar.zst
           compression-level: 0
           if-no-files-found: error
           retention-days: 3
