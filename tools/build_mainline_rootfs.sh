@@ -515,15 +515,8 @@ install -D -m 0755 "$overlays/power/usr/local/sbin/psyche-charge-guard" \
     "$ROOTFS/usr/local/sbin/psyche-charge-guard"
 install -D -m 0755 "$root/tools/nfc_genl.py" "$ROOTFS/usr/local/sbin/psyche-nfc"
 
-cat > "$ROOTFS/etc/init.d/psyche-charge-guard" <<'GUARDINIT'
-#!/sbin/openrc-run
-name="psyche-charge-guard"
-description="Xiaomi 12X battery voltage/thermal charge safety guard"
-command="/usr/local/sbin/psyche-charge-guard"
-command_background=true
-pidfile="/run/psyche-charge-guard.pid"
-GUARDINIT
-chmod 0755 "$ROOTFS/etc/init.d/psyche-charge-guard"
+install -D -m 0755 "$overlays/power/etc/init.d/psyche-charge-guard" \
+    "$ROOTFS/etc/init.d/psyche-charge-guard"
 
 cat > "$ROOTFS/etc/local.d/05-psyche-partlabels.start" <<'PARTLBL'
 #!/bin/sh

@@ -55,12 +55,14 @@ def audit(image, bundle, hardware):
             (ROOT / "nura_pmaports/rootfs/input/etc/psyche-keyd.conf").read_bytes(),
             "Hardware key and backlight policy differs from its overlay")
 
-    charge_guard = "/usr/local/sbin/psyche-charge-guard"
-    require(read("cat", charge_guard) ==
-            (ROOT / "nura_pmaports/rootfs/power" / charge_guard.lstrip("/")).read_bytes(),
-            "Charge guard differs from its overlay")
-    require(re.search(rb"Mode:\s+0755\b", read("stat", charge_guard)),
-            "Charge guard is not executable")
+    for charge_guard in ("/usr/local/sbin/psyche-charge-guard", "/etc/init.d/psyche-charge-guard"):
+        require(read("cat", charge_guard) ==
+                (ROOT / "nura_pmaports/rootfs/power" / charge_guard.lstrip("/")).read_bytes(),
+                f"Charge guard differs from its overlay: {charge_guard}")
+        require(re.search(rb"Mode:\s+0755\b", read("stat", charge_guard)),
+                f"Charge guard is not executable: {charge_guard}")
+    require("psyche-charge-guard" in names("/etc/runlevels/default"),
+            "Charge guard is not enabled")
 
     nfc_tool = "/usr/local/sbin/psyche-nfc"
     require(read("cat", nfc_tool) == (ROOT / "tools/nfc_genl.py").read_bytes(),

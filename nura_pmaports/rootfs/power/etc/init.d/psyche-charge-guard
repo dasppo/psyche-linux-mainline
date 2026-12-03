@@ -1,0 +1,10 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-only
+name="psyche-charge-guard"
+description="Xiaomi 12X battery voltage/thermal charge safety guard"
+command="/usr/local/sbin/psyche-charge-guard"
+supervisor="supervise-daemon"
+supervise_daemon_args="--respawn-delay-cap 1"
+pidfile="/run/psyche-charge-guard-supervisor.pid"
+respawn_delay=1
+respawn_max=0

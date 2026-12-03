@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import errno
 import logging
+import subprocess
 import sys
 import tempfile
 import types
@@ -310,7 +311,25 @@ class ChargeGuardTests(unittest.TestCase):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         self.assertIn('install -D -m 0755 "$overlays/power/usr/local/sbin/psyche-charge-guard"',
                       build)
-        self.assertIn('command="/usr/local/sbin/psyche-charge-guard"', build)
+        service = ROOT / "nura_pmaports/rootfs/power/etc/init.d/psyche-charge-guard"
+        self.assertIn('install -D -m 0755 "$overlays/power/etc/init.d/psyche-charge-guard"',
+                      build)
+        start = build.index('install -D -m 0755 "$overlays/power/etc/init.d/psyche-charge-guard"')
+        install = build[start:build.index("\n\n", start)]
+        assembled = self.root / "assembled"
+        subprocess.run(["bash", "-ec", 'overlays=$1; ROOTFS=$2; ' + install, "bash",
+                        str(ROOT / "nura_pmaports/rootfs"), str(assembled)], check=True)
+        installed = assembled / "etc/init.d/psyche-charge-guard"
+        self.assertEqual(installed.read_bytes(), service.read_bytes())
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+        settings = subprocess.check_output(
+            ["sh", "-c", '. "$1"; printf "%s\\n" "$command" "$supervisor" '
+             '"$pidfile" "$respawn_delay" "$respawn_max" "$command_background" '
+             '"$supervise_daemon_args"',
+             "sh", str(service)], text=True).splitlines()
+        self.assertEqual(settings, ["/usr/local/sbin/psyche-charge-guard", "supervise-daemon",
+                                   "/run/psyche-charge-guard-supervisor.pid", "1", "0", "",
+                                   "--respawn-delay-cap 1"])
         self.assertIn('python3 "${packages[@]}"', build)
         audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
         self.assertIn('read("cat", charge_guard)', audit)
