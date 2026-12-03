@@ -7,6 +7,8 @@ import json
 import re
 from pathlib import Path
 
+from verify_kernel_bundle import verify_manifest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = 1
@@ -61,6 +63,7 @@ def load_json(path):
 
 def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id, output):
     require(bundle.is_dir(), f"Missing kernel bundle: {bundle}")
+    bundle_id = verify_manifest(bundle)
     require(boot.is_file(), f"Missing boot image: {boot}")
     require(rootfs.is_file(), f"Missing rootfs image: {rootfs}")
     require(desktop_profile.is_file(), f"Missing desktop profile: {desktop_profile}")
@@ -78,7 +81,7 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
         "boot_protocol": BOOT_PROTOCOL,
         "kernel": {
             "source_commit": source_commit,
-            "bundle_id": file_digest(bundle / "SHA256SUMS"),
+            "bundle_id": bundle_id,
             "release": release,
             "module_abi": release,
             "config_sha256": file_digest(bundle / ".config"),
@@ -138,9 +141,10 @@ def verify(manifest_path, bundle=None):
 
     if bundle is not None:
         require(bundle.is_dir(), f"Missing kernel bundle: {bundle}")
+        bundle_id = verify_manifest(bundle)
         require((bundle / "source.commit").read_text().strip() == kernel["source_commit"],
                 "Kernel source commit mismatch")
-        require(file_digest(bundle / "SHA256SUMS") == kernel["bundle_id"], "Kernel bundle ID mismatch")
+        require(bundle_id == kernel["bundle_id"], "Kernel bundle ID mismatch")
         require((bundle / "kernel.release").read_text().strip() == release, "Kernel release mismatch")
         require(file_digest(bundle / ".config") == kernel["config_sha256"], "Kernel config hash mismatch")
         require(file_digest(bundle / DTB) == kernel["dtb_sha256"], "Kernel DTB hash mismatch")
