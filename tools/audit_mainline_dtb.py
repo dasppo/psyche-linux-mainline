@@ -96,6 +96,14 @@ def audit_reserved(tree):
         require(address + size <= following, f"Overlapping reservation at {address:#x}")
     require(actual[RAMOOPS] == f"{root}/ramoops@b0000000", "Incorrect ramoops location")
     equal(tree, actual[RAMOOPS], "compatible", "ramoops")
+    for prop, size in (("record-size", 0), ("console-size", 0x200000),
+                       ("pmsg-size", 0x200000), ("ftrace-size", 0), ("ecc-size", 0)):
+        equal(tree, actual[RAMOOPS], prop, (size,))
+    if "mem-type" in tree.props(actual[RAMOOPS]):
+        equal(tree, actual[RAMOOPS], "mem-type", (0,))
+    else:
+        require("unbuffered" not in tree.props(actual[RAMOOPS]),
+                "ramoops must use the stock write-combined mapping")
 
 
 def audit_platform(tree):

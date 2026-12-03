@@ -177,11 +177,12 @@
 		ramoops@b0000000 {
 			compatible = "ramoops";
 			reg = <0x0 0xb0000000 0x0 0x00400000>;
-			record-size = <0x00001000>;
+			/* Share the stock console and pmsg layout across kernels. */
+			record-size = <0>;
 			console-size = <0x00200000>;
-			ftrace-size = <0x00020000>;
-			pmsg-size = <0x00020000>;
-			ecc-size = <16>;
+			ftrace-size = <0>;
+			pmsg-size = <0x00200000>;
+			ecc-size = <0>;
 			no-map;
 		};
 
