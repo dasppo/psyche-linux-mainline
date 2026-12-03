@@ -453,7 +453,9 @@ static int smb5_get_iio_chan(struct smb5_chip *chip, struct iio_channel *chan,
 	int rc;
 
 	rc = smb5_get_prop_usb_online(chip, &usb_online);
-	if (rc < 0 || !usb_online) {
+	if (rc < 0)
+		return rc;
+	if (!usb_online) {
 		*val = 0;
 		return 0;
 	}
@@ -568,9 +570,16 @@ static irqreturn_t smb5_handle_batt_overvoltage(int irq, void *data)
 {
 	struct smb5_chip *chip = data;
 	unsigned int status;
+	int rc;
 
-	regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
-		    &status);
+	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
+			 &status);
+	if (rc < 0) {
+		dev_err_ratelimited(chip->dev,
+				    "Couldn't read battery overvoltage status: %d\n", rc);
+		power_supply_changed(chip->chg_psy);
+		return IRQ_HANDLED;
+	}
 
 	if (status & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
 		dev_err(chip->dev, "battery overvoltage detected\n");
