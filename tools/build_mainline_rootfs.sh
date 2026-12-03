@@ -133,7 +133,7 @@ apk_args=(add --no-scripts
     bluez bluez-openrc bluez-btmgmt \
     qrtr tqftpserv tqftpserv-openrc hexagonrpcd hexagonrpcd-openrc hexagonrpcd-udev \
     "$slpi_ssc_apk" sscregistrygen iio-sensor-proxy iio-sensor-proxy-openrc iio-sensor-proxy-udev \
-    alsa-utils alsa-ucm-conf alsa-lib pipewire wireplumber pipewire-alsa pipewire-pulse \
+    alsa-utils alsa-ucm-conf alsa-lib pipewire wireplumber pipewire-alsa pipewire-pulse pipewire-spa-bluez \
     libnfc libnfc-tools linuxconsoletools python3 "${packages[@]}" "${cached_packages[@]}")
 "${apk[@]}" "${apk_args[@]}"
 # Validate that the selected overlay can also be installed into the package tree.

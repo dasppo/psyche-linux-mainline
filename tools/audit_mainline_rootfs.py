@@ -15,7 +15,10 @@ from verify_kernel_bundle import MODULES, file_digest, require
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOTFS_PATH = "/nura/psyche/psyche-rootfs.img"
-AUDIO_PACKAGES = {"alsa-utils", "alsa-ucm-conf", "alsa-lib", "pipewire", "wireplumber", "pipewire-alsa", "pipewire-pulse"}
+AUDIO_PACKAGES = {
+    "alsa-utils", "alsa-ucm-conf", "alsa-lib", "pipewire", "wireplumber",
+    "pipewire-alsa", "pipewire-pulse", "pipewire-spa-bluez",
+}
 
 
 def audit(image, bundle, hardware):
@@ -250,6 +253,10 @@ def audit(image, bundle, hardware):
         require(re.search(rb"Mode:\s+" + mode.encode() + rb"\b", read("stat", helper)),
                 f"Package-declared special mode is missing: {helper}")
     require(AUDIO_PACKAGES <= packages, f"Missing audio packages: {AUDIO_PACKAGES - packages}")
+    for plugin in ("libspa-bluez5.so", "libspa-codec-bluez5-sbc.so", "libspa-codec-bluez5-hfp-cvsd.so"):
+        payload = read("cat", f"/usr/lib/spa-0.2/bluez5/{plugin}")
+        require(payload.startswith(b"\x7fELF\x02\x01") and payload[18:20] == b"\xb7\x00",
+                f"Expected an ARM64 Bluetooth audio plugin: {plugin}")
     modem_packages = {line.split("=", 1)[0] for line in
                       (ROOT / "nura_pmaports/rootfs/modem/packages.txt").read_text().splitlines()
                       if line and not line.startswith("#")}
