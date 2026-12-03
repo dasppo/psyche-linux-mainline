@@ -24,8 +24,8 @@ class RemoteDesktopContract(unittest.TestCase):
         self.assertIn("remote-desktop/psyche-krdp-server", build)
         self.assertIn("remote-desktop/psyche-remote-desktop-info", build)
         self.assertIn("remote-desktop/psyche-krdp.desktop", build)
-        self.assertIn("rdp-h264-level-shim.c", build)
-        self.assertIn("/usr/local/lib/psyche-krdp/h264-level.so", build)
+        self.assertIn("rdp-compat-shim.c", build)
+        self.assertIn("/usr/local/lib/psyche-krdp/rdp-compat.so", build)
 
     def test_krdp_uses_portal_capture_and_all_network_interfaces(self):
         server = SERVER.read_text()
@@ -37,7 +37,11 @@ class RemoteDesktopContract(unittest.TestCase):
         self.assertIn("address=${PSYCHE_KRDP_ADDRESS:-0.0.0.0}", server)
         self.assertIn("--address \"$address\" --port \"$port\"", server)
         self.assertIn("/dev/urandom", server)
-        self.assertIn("LD_PRELOAD=$h264_level_shim", server)
+        self.assertIn("command -v winpr-hash3", server)
+        self.assertIn("winpr-hash3 -u", server)
+        self.assertIn("PSYCHE_KRDP_SAM_FILE=$sam_file", server)
+        self.assertIn("LD_PRELOAD=$rdp_compat_shim", server)
+        self.assertIn('chmod 0600 "$sam_tmp"', server)
         self.assertIn("unset XDG_ACTIVATION_TOKEN", server)
         self.assertIn("KRDP exited with status %d", server)
         self.assertIn("restarting in 3 seconds", server)
@@ -47,18 +51,20 @@ class RemoteDesktopContract(unittest.TestCase):
         self.assertIn("OnlyShowIn=KDE;", autostart)
         self.assertIn("zkde_screencast_unstable_v1", autostart)
 
-    def test_libx264_shim_limits_software_h264_level(self):
-        shim = (REMOTE / "rdp-h264-level-shim.c").read_text()
+    def test_compat_shim_fixes_h264_level_and_enables_nla(self):
+        shim = (REMOTE / "rdp-compat-shim.c").read_text()
         self.assertIn("avcodec_find_encoder_by_name", shim)
         self.assertIn("avcodec_open2", shim)
         self.assertIn("LIBX264_LEVEL_5_1 51", shim)
         self.assertIn('"level", LIBX264_LEVEL_5_1', shim)
         self.assertIn("dlsym(RTLD_NEXT", shim)
+        self.assertIn("freerdp_settings_set_bool", shim)
+        self.assertIn("FREERDP_NLA_SECURITY", shim)
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         self.assertIn("-Os -s -shared", build)
         self.assertIn("-nostdlib", build)
         audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
-        self.assertIn("/usr/local/lib/psyche-krdp/h264-level.so", audit)
+        self.assertIn("/usr/local/lib/psyche-krdp/rdp-compat.so", audit)
 
     def test_setup_generates_private_credentials_and_certificate(self):
         with tempfile.TemporaryDirectory() as temporary:

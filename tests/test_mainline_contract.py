@@ -104,7 +104,7 @@ class MainlineContract(unittest.TestCase):
             self.assertNotRegex(script, r"(?m)^[^#\n]*\b(?:fastboot|adb|modules_install)\b")
         rootfs = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         self.assertIn('cross_cc="${CROSS_COMPILE:-aarch64-linux-gnu-}gcc"', rootfs)
-        self.assertIn("rdp-h264-level-shim.c", rootfs)
+        self.assertIn("rdp-compat-shim.c", rootfs)
         for name in ("build_mainline_initramfs", "pack_mainline_boot"):
             self.assertNotIn("CROSS_COMPILE", (ROOT / f"tools/{name}.sh").read_text())
 

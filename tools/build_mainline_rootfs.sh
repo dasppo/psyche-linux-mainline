@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 # Assemble a Nura/Alpine rootfs with a selectable desktop offline. Only the
-# standalone RDP H.264 compatibility helper is compiled.
+# standalone RDP compatibility helper is compiled.
 set -euo pipefail
 umask 022
 
@@ -51,29 +51,29 @@ work=$(mktemp -d "${output:-${TMPDIR:-/tmp}}/.rootfs.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 rootfs="$work/rootfs"
 
-# KPipeWire 6.6 passes libx264 a 1/1000 time base without a frame rate. The
-# software encoder then labels otherwise valid desktop streams as H.264 Level
-# 6.2, which supported RDP clients can reject. Compile only this dependency-free
-# helper during image assembly; the preflight path checks its source instead.
-rdp_h264_level_shim=
+# The pinned KPipeWire labels otherwise valid software streams as H.264 Level
+# 6.2, and FreeRDP 3.33 defaults to Extended Security while KRDP 6.6 disables
+# NLA. Compile one dependency-free compatibility helper during image assembly;
+# the preflight path checks its source instead.
+rdp_compat_shim=
 if [[ $desktop_display_manager == sddm ]]; then
-    require_file "$overlays/desktops/kde/remote-desktop/rdp-h264-level-shim.c"
+    require_file "$overlays/desktops/kde/remote-desktop/rdp-compat-shim.c"
     if (( ! preflight )); then
         cross_cc="${CROSS_COMPILE:-aarch64-linux-gnu-}gcc"
         command -v "$cross_cc" >/dev/null || {
             printf '[FAIL] Missing cross compiler: %s\n' "$cross_cc" >&2
             exit 1
         }
-        rdp_h264_level_shim="$work/rdp-h264-level.so"
+        rdp_compat_shim="$work/rdp-compat.so"
         "$cross_cc" -Os -s -shared -fPIC -nostdlib -fno-stack-protector \
             -Wl,-z,now -Wl,-z,relro \
-            -o "$rdp_h264_level_shim" "$overlays/desktops/kde/remote-desktop/rdp-h264-level-shim.c"
-        python3 - "$rdp_h264_level_shim" <<'PYELF'
+            -o "$rdp_compat_shim" "$overlays/desktops/kde/remote-desktop/rdp-compat-shim.c"
+        python3 - "$rdp_compat_shim" <<'PYELF'
 from pathlib import Path
 import sys
 data = Path(sys.argv[1]).read_bytes()
 if data[:4] != b"\x7fELF" or data[18:20] != b"\xb7\x00":
-    raise SystemExit("RDP H.264 helper is not an AArch64 ELF shared object")
+    raise SystemExit("RDP compatibility helper is not an AArch64 ELF shared object")
 PYELF
     fi
 fi
@@ -181,8 +181,8 @@ case "$desktop_display_manager" in
         install -D -m 0755 "$overlays/desktops/kde/remote-desktop/psyche-krdp-server" \
             "$rootfs/usr/local/libexec/psyche-krdp-server"
         if (( ! preflight )); then
-            install -D -m 0755 "$rdp_h264_level_shim" \
-                "$rootfs/usr/local/lib/psyche-krdp/h264-level.so"
+            install -D -m 0755 "$rdp_compat_shim" \
+                "$rootfs/usr/local/lib/psyche-krdp/rdp-compat.so"
         fi
         install -D -m 0755 "$overlays/desktops/kde/remote-desktop/psyche-remote-desktop-info" \
             "$rootfs/usr/local/bin/psyche-remote-desktop-info"

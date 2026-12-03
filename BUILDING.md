@@ -147,11 +147,13 @@ The `kde` and `plasma-mobile` profiles install KRDP and start `krdpserver` in
 the logged-in Plasma Wayland session. Windows Remote Desktop connects to port
 3389 to view and control that session through the KDE Remote Desktop portal.
 The launcher grants access to `org.kde.krdp-server` through the session D-Bus
-PermissionStore and retries if permission setup or the server fails. The
-[small AArch64 helper](nura_pmaports/rootfs/desktops/kde/remote-desktop/rdp-h264-level-shim.c)
-sets the libx264 software-encoder level to H.264 Level 5.1;
-without it, the pinned KPipeWire encoder labels the phone's 2400x1080 stream as
-Level 6.2 and some otherwise supported clients discard every frame.
+PermissionStore and retries if permission setup or the server fails. A
+[small AArch64 compatibility helper](nura_pmaports/rootfs/desktops/kde/remote-desktop/rdp-compat-shim.c)
+sets the libx264 software-encoder level to H.264 Level 5.1 and enables standard
+NLA for the configured desktop account. The launcher derives a private FreeRDP
+SAM file from the runtime credential so Windows can authenticate before opening
+the session. Without the helper, the pinned combination can label the stream as
+Level 6.2 and fail Windows NLA negotiation.
 
 Local image assembly uses host OpenSSL to generate a per-image self-signed TLS
 certificate. The first desktop session creates the username `psyche-remote`
@@ -171,12 +173,11 @@ the correct home directory:
 runuser -u psyche -- psyche-remote-desktop-info
 ```
 
-On Windows, open **Show options**, enter the username and password before
-connecting, then use the phone's Wi-Fi or USB-RNDIS IPv4 address and append
-`:3389` when using the full-address field. The pinned KRDP uses TLS rather than
-NLA, so Windows can terminate a default connection that relies on saved or
-empty credentials without showing a prompt. Accept the self-signed certificate
-only after comparing its reported SHA-256 fingerprint. The server listens on
+On Windows, open **Show options**, enter the username and password, then use the
+phone's Wi-Fi or USB-RNDIS IPv4 address and append `:3389` when using the
+full-address field. NLA validates the credential and lets Windows request a new
+password normally. Accept the self-signed certificate only after comparing its
+reported SHA-256 fingerprint. The server listens on
 all interfaces by design; use a trusted local network, and do not forward port
 3389 from the public internet. The phone must have an active Plasma session, a
 running PipeWire server and a reachable network address. The client must

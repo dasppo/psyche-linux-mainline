@@ -152,9 +152,10 @@ def audit(image, bundle, hardware):
                 "The desktop portal needs a readable compiled GSettings cache")
         for path in ("/usr/bin/krdpserver",
                      "/usr/bin/gdbus",
+                     "/usr/bin/winpr-hash3",
                      "/usr/libexec/xdg-permission-store",
                      "/usr/local/libexec/psyche-krdp-server",
-                     "/usr/local/lib/psyche-krdp/h264-level.so",
+                     "/usr/local/lib/psyche-krdp/rdp-compat.so",
                      "/usr/local/bin/psyche-remote-desktop-info",
                      "/etc/xdg/autostart/psyche-krdp.desktop",
                      "/usr/share/applications/org.kde.krdp-server.desktop",
@@ -169,22 +170,25 @@ def audit(image, bundle, hardware):
                 "KRDP runtime configuration mismatch")
         require(krdp_server == (ROOT / "nura_pmaports/rootfs/desktops/kde/remote-desktop" /
                                 "psyche-krdp-server").read_bytes(), "KRDP launcher differs from its overlay")
-        h264_level_shim = read("cat", "/usr/local/lib/psyche-krdp/h264-level.so")
-        require(h264_level_shim.startswith(b"\x7fELF") and
-                h264_level_shim[18:20] == b"\xb7\x00" and
+        rdp_compat_shim = read("cat", "/usr/local/lib/psyche-krdp/rdp-compat.so")
+        require(rdp_compat_shim.startswith(b"\x7fELF") and
+                rdp_compat_shim[18:20] == b"\xb7\x00" and
                 re.search(rb"Mode:\s+0755\b", read(
-                    "stat", "/usr/local/lib/psyche-krdp/h264-level.so")),
+                    "stat", "/usr/local/lib/psyche-krdp/rdp-compat.so")),
                 "The AArch64 KRDP H.264 compatibility helper is missing")
-        require(b"LD_PRELOAD=$h264_level_shim" in krdp_server,
-                "KRDP does not load the H.264 compatibility helper")
+        require(b"winpr-hash3 -u" in krdp_server and
+                b"PSYCHE_KRDP_SAM_FILE=$sam_file" in krdp_server and
+                b"LD_PRELOAD=$rdp_compat_shim" in krdp_server,
+                "KRDP NLA/SAM runtime configuration mismatch")
         require(read("cat", "/etc/xdg/autostart/psyche-krdp.desktop").find(
                     b"Exec=/usr/local/libexec/psyche-krdp-server") >= 0 and
                 b"zkde_screencast_unstable_v1" in read(
                     "cat", "/etc/xdg/autostart/psyche-krdp.desktop"),
                 "KRDP autostart entry mismatch")
-        require(read("stat", f"{desktop_home}/.config/psyche-krdp/password",
-                     allow_missing=True) is None,
-                "A fixed remote-desktop password was baked into the image")
+        for secret in ("password", "sam"):
+            require(read("stat", f"{desktop_home}/.config/psyche-krdp/{secret}",
+                         allow_missing=True) is None,
+                    f"A remote-desktop {secret} file was baked into the image")
         if desktop == "plasma-mobile":
             session_entry = read("cat", "/usr/share/wayland-sessions/plasma-mobile.desktop")
             require(b"DesktopNames=KDE" in session_entry and

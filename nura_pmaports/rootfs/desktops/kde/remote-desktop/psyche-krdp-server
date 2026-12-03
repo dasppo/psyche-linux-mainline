@@ -17,6 +17,7 @@ username_file=$config_dir/username
 password_file=$config_dir/password
 certificate_file=$certificate_dir/krdp.crt
 certificate_key_file=$certificate_dir/krdp.key
+sam_file=$config_dir/sam
 lock_file=$state_dir/server.lock
 log_file=$state_dir/server.log
 
@@ -34,10 +35,20 @@ if [ ! -s "$certificate_file" ] || [ ! -s "$certificate_key_file" ]; then
     exit 1
 fi
 chmod 0600 "$username_file" "$password_file"
-
 if [ "${1:-}" = '--setup' ] && [ "$#" -eq 1 ]; then
     exit 0
 fi
+
+if ! command -v winpr-hash3 >/dev/null 2>&1; then
+    printf 'winpr-hash3 is required for Windows NLA authentication\n' >&2
+    exit 1
+fi
+sam_tmp=$sam_file.tmp.$$
+trap 'rm -f -- "$sam_tmp"' EXIT HUP INT TERM
+winpr-hash3 -u "$(cat "$username_file")" -p "$(cat "$password_file")" \
+    -f sam -v 1 > "$sam_tmp"
+chmod 0600 "$sam_tmp"
+mv -f -- "$sam_tmp" "$sam_file"
 
 if [ -f "$log_file" ] && [ "$(wc -c < "$log_file")" -gt 1048576 ]; then
     : > "$log_file"
@@ -47,11 +58,13 @@ flock -n 9 || exit 0
 exec >>"$log_file" 2>&1
 
 rdp_user=$(cat "$username_file")
-h264_level_shim=/usr/local/lib/psyche-krdp/h264-level.so
-if [ -r "$h264_level_shim" ]; then
-    LD_PRELOAD=$h264_level_shim
+rdp_compat_shim=/usr/local/lib/psyche-krdp/rdp-compat.so
+if [ -r "$rdp_compat_shim" ]; then
+    LD_PRELOAD=$rdp_compat_shim
     export LD_PRELOAD
 fi
+PSYCHE_KRDP_SAM_FILE=$sam_file
+export PSYCHE_KRDP_SAM_FILE
 permission_store=org.freedesktop.impl.portal.PermissionStore
 unset XDG_ACTIVATION_TOKEN XDG_ACTIVATION_TOKEN_FILE
 while :; do
