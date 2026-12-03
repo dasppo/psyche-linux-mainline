@@ -45,6 +45,19 @@ class MainlineContract(unittest.TestCase):
             with self.subTest(symbol=symbol):
                 self.assertEqual(config[f"CONFIG_{symbol}"], "m")
 
+    def test_speaker_pcm_format_policy_is_installed_and_audited(self):
+        name = "52-psyche-speaker-format.conf"
+        config = (ROOT / "nura_pmaports/audio" / name).read_text()
+        self.assertIn('node.name = "alsa_output.platform-sound.HiFi__Speaker__sink"', config)
+        self.assertIn('audio.format = "S16LE"', config)
+        self.assertNotIn("~alsa_output", config)
+        build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
+        self.assertIn(f'"$root/nura_pmaports/audio/{name}"', build)
+        self.assertIn(f'"$rootfs/etc/wireplumber/wireplumber.conf.d/{name}"', build)
+        audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
+        self.assertIn(f'read("cat", "/etc/wireplumber/wireplumber.conf.d/{name}")', audit)
+        self.assertIn(f'(ROOT / "nura_pmaports/audio/{name}").read_bytes()', audit)
+
     def test_initramfs_and_modem_policy_use_same_image(self):
         policy = json.loads((ROOT / "nura_pmaports/rootfs/modem/etc/psyche-modem/policy.json").read_text())
         init = (ROOT / "kernel/initramfs/init").read_text()

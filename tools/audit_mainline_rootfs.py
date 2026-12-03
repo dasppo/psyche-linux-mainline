@@ -269,6 +269,9 @@ def audit(image, bundle, hardware):
     require(read("cat", "/etc/wireplumber/wireplumber.conf.d/51-psyche-soft-mixer.conf") ==
             (ROOT / "nura_pmaports/audio/51-psyche-soft-mixer.conf").read_bytes(),
             "Board software mixer policy differs from its source")
+    require(read("cat", "/etc/wireplumber/wireplumber.conf.d/52-psyche-speaker-format.conf") ==
+            (ROOT / "nura_pmaports/audio/52-psyche-speaker-format.conf").read_bytes(),
+            "Board speaker format policy differs from its source")
     for plugin in ("libspa-bluez5.so", "libspa-codec-bluez5-sbc.so", "libspa-codec-bluez5-hfp-cvsd.so"):
         payload = read("cat", f"/usr/lib/spa-0.2/bluez5/{plugin}")
         require(payload.startswith(b"\x7fELF\x02\x01") and payload[18:20] == b"\xb7\x00",
