@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,6 +106,102 @@ class HardwareKeyContract(unittest.TestCase):
             backlight = keyd["BacklightController"](root)
             self.assertEqual(backlight.wake(), "on")
             self.assertEqual(brightness.read_text(), "1024\n")
+
+    def test_backlight_minimum_applies_only_below_the_nonzero_floor(self):
+        keyd = load_keyd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = root / "panel0"
+            device.mkdir()
+            (device / "max_brightness").write_text("4095\n")
+            brightness = device / "brightness"
+            backlight = keyd["BacklightController"](root, minimum=20)
+            for value, expected in ((0, 0), (1, 20), (19, 20), (20, 20),
+                                    (21, 21), (656, 656), (4095, 4095)):
+                with self.subTest(value=value):
+                    brightness.write_text(f"{value}\n")
+                    backlight.enforce_minimum(device)
+                    self.assertEqual(int(brightness.read_text()), expected)
+            (device / "max_brightness").write_text("10\n")
+            brightness.write_text("1\n")
+            backlight.enforce_minimum(device)
+            self.assertEqual(brightness.read_text(), "10\n")
+
+    def test_backlight_floor_preserves_power_blanking_and_saved_toggle(self):
+        keyd = load_keyd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = root / "panel0"
+            device.mkdir()
+            (device / "max_brightness").write_text("4095\n")
+            (device / "bl_power").write_text("4\n")
+            brightness = device / "brightness"
+            brightness.write_text("1\n")
+            backlight = keyd["BacklightController"](root, minimum=20)
+            backlight.enforce_minimum(device)
+            self.assertEqual(brightness.read_text(), "20\n")
+            self.assertEqual((device / "bl_power").read_text(), "4\n")
+            self.assertEqual(backlight.toggle(), "off")
+            backlight.enforce_minimum(device)
+            self.assertEqual(brightness.read_text(), "0\n")
+            self.assertEqual(backlight.toggle(), "on")
+            self.assertEqual(brightness.read_text(), "20\n")
+
+    def test_backlight_sysfs_monitor_applies_startup_and_change_notifications(self):
+        keyd = load_keyd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = root / "panel0"
+            device.mkdir()
+            (device / "max_brightness").write_text("4095\n")
+            (device / "actual_brightness").write_text("1\n")
+            brightness = device / "brightness"
+            brightness.write_text("1\n")
+            backlight = keyd["BacklightController"](root, minimum=20)
+            try:
+                backlight.watch()
+                self.assertEqual(brightness.read_text(), "20\n")
+                monitors = dict(backlight.monitors)
+                self.assertEqual(len(monitors), 1)
+                backlight.watch()
+                self.assertEqual(backlight.monitors, monitors)
+                fd = next(iter(monitors))
+                brightness.write_text("3\n")
+                backlight.changed(fd)
+                self.assertEqual(brightness.read_text(), "20\n")
+                (device / "actual_brightness").unlink()
+                backlight.watch()
+                self.assertEqual(backlight.monitors, {})
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+            finally:
+                for fd in backlight.monitors:
+                    os.close(fd)
+
+    def test_keyd_dispatches_backlight_notifications_without_key_events(self):
+        keyd = load_keyd()
+        config = keyd["parse_config"]("")
+        daemon = keyd["KeyDaemon"](config)
+        self.assertEqual(daemon.backlight.minimum, 20)
+        monitor = mock.Mock()
+        monitor.monitors = {123: Path("/sys/class/backlight/panel0/actual_brightness")}
+        daemon.backlight = monitor
+        daemon.scan = mock.Mock()
+        poller = mock.Mock()
+        poller.poll.side_effect = [[(123, keyd["select"].POLLPRI | keyd["select"].POLLERR)], KeyboardInterrupt]
+        with mock.patch.object(keyd["select"], "poll", return_value=poller):
+            with self.assertRaises(KeyboardInterrupt):
+                daemon.run()
+        monitor.changed.assert_called_once_with(123)
+        poller.register.assert_any_call(123, keyd["select"].POLLPRI | keyd["select"].POLLERR)
+
+    def test_backlight_minimum_config_supports_old_files_and_explicit_override(self):
+        keyd = load_keyd()
+        self.assertEqual(keyd["parse_config"]("volume_step_percent=4\n")["backlight_min_brightness"], 20)
+        self.assertEqual(keyd["parse_config"]("backlight_min_brightness=30\n")["backlight_min_brightness"], 30)
+        self.assertEqual(keyd["parse_config"]("backlight_min_brightness=-1\n")["backlight_min_brightness"], 0)
+        overlay = ROOT / "nura_pmaports/rootfs/input/etc/psyche-keyd.conf"
+        self.assertEqual(keyd["parse_config"](overlay.read_text())["backlight_min_brightness"], 20)
 
     def test_keyd_uses_kscreen_doctor_to_toggle_and_wake_wayland_dpms(self):
         keyd = load_keyd()

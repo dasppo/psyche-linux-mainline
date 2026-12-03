@@ -51,6 +51,10 @@ def audit(image, bundle, hardware):
 
     install_event_logging.audit(read)
 
+    require(read("cat", "/etc/psyche-keyd.conf") ==
+            (ROOT / "nura_pmaports/rootfs/input/etc/psyche-keyd.conf").read_bytes(),
+            "Hardware key and backlight policy differs from its overlay")
+
     charge_guard = "/usr/local/sbin/psyche-charge-guard"
     require(read("cat", charge_guard) ==
             (ROOT / "nura_pmaports/rootfs/power" / charge_guard.lstrip("/")).read_bytes(),

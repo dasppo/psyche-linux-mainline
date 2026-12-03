@@ -9,6 +9,7 @@ daemon adds the missing duration policy without sending synthetic input:
 * power held for the configured threshold: run an orderly power action;
 * volume press/hold: adjust the desktop sink, or safe ALSA controls in console,
   report the resulting level to the Plasma on-screen display;
+* backlight changes: enforce a minimum visible level while allowing blanking;
 * three Volume Up then three Volume Down presses followed by a short Power
   press: toggle the configured desktop/console mode.
 
@@ -56,6 +57,7 @@ DEFAULT_CONFIG_PATH = Path("/etc/psyche-keyd.conf")
 DEFAULT_CONFIG = {
     "long_press_ms": 2000,
     "volume_step_percent": 5,
+    "backlight_min_brightness": 20,
     "power_long_command": "/sbin/poweroff",
     "session_lock_enabled": False,
     "session_lock_command": "",
@@ -137,7 +139,7 @@ def parse_config(text: str) -> dict[str, object]:
         if "=" not in line:
             raise ValueError(f"line {line_number}: expected key=value")
         key, value = (part.strip() for part in line.split("=", 1))
-        if key in ("long_press_ms", "volume_step_percent"):
+        if key in ("long_press_ms", "volume_step_percent", "backlight_min_brightness"):
             config[key] = int(value)
         elif key == "session_lock_enabled":
             normalized = value.strip().lower()
@@ -154,6 +156,7 @@ def parse_config(text: str) -> dict[str, object]:
 
     config["long_press_ms"] = max(500, min(10000, int(config["long_press_ms"])))
     config["volume_step_percent"] = max(1, min(20, int(config["volume_step_percent"])))
+    config["backlight_min_brightness"] = max(0, int(config["backlight_min_brightness"]))
     if str(config["power_long_command"]).strip().lower() == "none":
         config["power_long_command"] = ""
     if str(config["session_lock_command"]).strip().lower() == "none":
@@ -208,11 +211,52 @@ def run_command(line: str, *, timeout: float = 5.0) -> bool:
 
 
 class BacklightController:
-    """Toggle panel backlight and restore the saved brightness on wake."""
+    """Keep visible brightness above its floor and restore it after blanking."""
 
-    def __init__(self, root: Path = Path("/sys/class/backlight")):
+    def __init__(self, root: Path = Path("/sys/class/backlight"), minimum: int = 20):
         self.root = root
+        self.minimum = max(0, minimum)
         self.saved: dict[Path, int] = {}
+        self.monitors: dict[int, Path] = {}
+
+    def enforce_minimum(self, device: Path) -> None:
+        path = device / "brightness"
+        try:
+            current = int(path.read_text().strip())
+            maximum = int((device / "max_brightness").read_text().strip())
+            target = min(self.minimum, maximum)
+            if 0 < current < target and path not in self.saved:
+                path.write_text(f"{target}\n", encoding="ascii")
+        except (OSError, ValueError) as error:
+            logging.debug("failed to enforce backlight minimum for %s: %s", device, error)
+
+    def watch(self) -> None:
+        """Subscribe to sysfs notifications and apply the floor on discovery."""
+        present = set(self.root.glob("*/actual_brightness"))
+        for fd, path in list(self.monitors.items()):
+            if path not in present:
+                os.close(fd)
+                self.monitors.pop(fd)
+        for path in sorted(present - set(self.monitors.values())):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            except OSError as error:
+                logging.warning("cannot watch backlight %s: %s", path, error)
+                continue
+            self.monitors[fd] = path
+            self.changed(fd)
+
+    def changed(self, fd: int) -> None:
+        path = self.monitors[fd]
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.read(fd, 64)
+        except OSError as error:
+            logging.warning("backlight monitor failed for %s: %s", path, error)
+            os.close(fd)
+            self.monitors.pop(fd)
+            return
+        self.enforce_minimum(path.parent)
 
     def toggle(self) -> str | None:
         if not self.root.is_dir():
@@ -724,11 +768,12 @@ class KeyDaemon:
         self.power_long_sent = False
         self.mode_switch_on_release = False
         self.mode_gesture = ModeSwitchGesture()
-        self.backlight = BacklightController()
+        self.backlight = BacklightController(minimum=int(config["backlight_min_brightness"]))
         self.resume_ignore_until = 0.0
         self.volume_repeat_at: dict[int, float] = {}
 
     def scan(self) -> None:
+        self.backlight.watch()
         present = {Path(f"/dev/input/{entry.name}") for entry in Path("/sys/class/input").glob("event*")}
         for path, device in list(self.devices.items()):
             if path not in present:
@@ -914,24 +959,26 @@ class KeyDaemon:
             deadlines.extend(self.volume_repeat_at.values())
             timeout = max(0.0, min(0.2, min(deadlines) - now))
 
-            if self.devices:
-                poller = select.poll()
-                by_fd = {}
-                for device in self.devices.values():
-                    poller.register(device.fd, select.POLLIN | select.POLLERR | select.POLLHUP)
-                    by_fd[device.fd] = device
-                for fd, mask in poller.poll(int(timeout * 1000)):
-                    device = by_fd.get(fd)
-                    if device is None:
-                        continue
-                    if mask & (select.POLLERR | select.POLLHUP):
-                        self._drop(device)
-                        continue
-                    event_time = boottime()
-                    for event in self._read(device):
-                        self._handle(device, event, event_time)
-            else:
-                time.sleep(timeout)
+            poller = select.poll()
+            by_fd = {}
+            for device in self.devices.values():
+                poller.register(device.fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+                by_fd[device.fd] = device
+            for fd in self.backlight.monitors:
+                poller.register(fd, select.POLLPRI | select.POLLERR)
+            for fd, mask in poller.poll(int(timeout * 1000)):
+                if fd in self.backlight.monitors:
+                    self.backlight.changed(fd)
+                    continue
+                device = by_fd.get(fd)
+                if device is None:
+                    continue
+                if mask & (select.POLLERR | select.POLLHUP):
+                    self._drop(device)
+                    continue
+                event_time = boottime()
+                for event in self._read(device):
+                    self._handle(device, event, event_time)
 
             self._run_timers(boottime())
 
