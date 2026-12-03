@@ -125,6 +125,8 @@ and readback. Timeouts, kernel errors and incomplete replies return a nonzero
 exit status. Use `--timeout <seconds>` before the command to change the default
 three-second request timeout.
 
+Assembled images install the same tool as `psyche-nfc` in `/usr/local/sbin`.
+
 ## Hardware keys
 
 The assembled rootfs runs `psyche-keyd`, which owns the built-in power and

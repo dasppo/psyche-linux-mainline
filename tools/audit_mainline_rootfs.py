@@ -58,6 +58,12 @@ def audit(image, bundle, hardware):
     require(re.search(rb"Mode:\s+0755\b", read("stat", charge_guard)),
             "Charge guard is not executable")
 
+    nfc_tool = "/usr/local/sbin/psyche-nfc"
+    require(read("cat", nfc_tool) == (ROOT / "tools/nfc_genl.py").read_bytes(),
+            "NFC tool differs from its source")
+    require(re.search(rb"Mode:\s+0755\b", read("stat", nfc_tool)),
+            "NFC tool is not executable")
+
     require(read("cat", "/etc/NetworkManager/conf.d/20-wifi-mac.conf") ==
             (ROOT / "nura_pmaports/rootfs/network/20-wifi-mac.conf").read_bytes(),
             "Wi-Fi activation address policy differs from its overlay")
