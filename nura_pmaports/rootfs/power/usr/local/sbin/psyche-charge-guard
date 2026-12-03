@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Monitor battery telemetry and verify charge inhibition through power_supply."""
+import logging
+import logging.handlers
+import math
+import os
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+LOG = logging.getLogger("psyche-charge-guard")
+
+
+@dataclass(frozen=True)
+class Limits:
+    max_uv: int = 4450000
+    recharge_uv: int = 4350000
+    max_temp_dc: int = 450
+    min_temp_dc: int = 0
+    poll_sec: float = 2.0
+
+    @classmethod
+    def from_environment(cls, environment):
+        limits = cls(
+            max_uv=int(environment.get("PSYCHE_GUARD_MAX_UV", cls.max_uv)),
+            recharge_uv=int(environment.get("PSYCHE_GUARD_RECHARGE_UV", cls.recharge_uv)),
+            max_temp_dc=int(environment.get("PSYCHE_GUARD_MAX_TEMP_DC", cls.max_temp_dc)),
+            min_temp_dc=int(environment.get("PSYCHE_GUARD_MIN_TEMP_DC", cls.min_temp_dc)),
+            poll_sec=float(environment.get("PSYCHE_GUARD_POLL_SEC", cls.poll_sec)),
+        )
+        if not 0 < limits.recharge_uv < limits.max_uv:
+            raise ValueError("recharge voltage must be positive and below the stop voltage")
+        if limits.min_temp_dc + 30 >= limits.max_temp_dc - 30:
+            raise ValueError("temperature limits must leave room for recovery hysteresis")
+        if not math.isfinite(limits.poll_sec) or limits.poll_sec <= 0:
+            raise ValueError("poll interval must be finite and positive")
+        return limits
+
+
+def read_sample(supplies):
+    for supply in supplies:
+        try:
+            battery = (supply / "type").read_text(encoding="ascii").strip() == "Battery"
+        except (OSError, UnicodeError):
+            continue
+        if battery:
+            voltage = int((supply / "voltage_now").read_text(encoding="ascii"))
+            temperature = int((supply / "temp").read_text(encoding="ascii"))
+            if voltage <= 0:
+                raise ValueError("battery voltage must be positive")
+            return voltage, temperature
+    raise ValueError("battery telemetry is unavailable")
+
+
+def read_behaviour(control):
+    text = control.read_text(encoding="ascii")
+    selected = re.findall(r"\[([a-z-]+)\]", text)
+    if len(selected) != 1:
+        raise ValueError("charge_behaviour has no unique selected mode")
+    return selected[0]
+
+
+def set_behaviour(control, mode):
+    try:
+        control.write_text(mode + "\n", encoding="ascii")
+        if read_behaviour(control) != mode:
+            raise ValueError("charge_behaviour readback differs from the requested mode")
+    except (OSError, ValueError) as error:
+        LOG.error("Could not set %s to %s (%s), retrying next poll", control, mode, error)
+        return False
+    LOG.info("Verified %s on %s", mode, control)
+    return True
+
+
+class ChargeGuard:
+    def __init__(self, supplies=Path("/sys/class/power_supply"), limits=Limits()):
+        self.supplies = supplies
+        self.limits = limits
+        # Only resume inhibition requested by this process.
+        # Actual mode is read on every poll, including after a failed write.
+        self.requested_inhibition = set()
+
+    def poll(self):
+        try:
+            supplies = sorted(self.supplies.iterdir())
+        except OSError as error:
+            LOG.error("Cannot enumerate power supplies (%s), retrying next poll", error)
+            return
+        controls = []
+        for supply in supplies:
+            control = supply / "charge_behaviour"
+            if not control.exists():
+                continue
+            try:
+                text = control.read_text(encoding="ascii")
+                modes = text.replace("[", "").replace("]", "").split()
+                if "inhibit-charge" not in modes:
+                    continue
+            except (OSError, UnicodeError):
+                pass
+            controls.append(control)
+        self.requested_inhibition.intersection_update(controls)
+        if not controls:
+            LOG.error("No charge inhibition control available, retrying next poll")
+            return
+
+        limits = self.limits
+        resume = False
+        try:
+            voltage, temperature = read_sample(supplies)
+            unsafe = (voltage >= limits.max_uv or temperature >= limits.max_temp_dc
+                      or temperature <= limits.min_temp_dc)
+            resume = (voltage <= limits.recharge_uv
+                      and limits.min_temp_dc + 30 < temperature < limits.max_temp_dc - 30)
+        except (OSError, ValueError) as error:
+            LOG.error("Invalid battery telemetry (%s), requesting charge inhibition", error)
+            unsafe = True
+
+        for control in controls:
+            try:
+                current = read_behaviour(control)
+            except (OSError, ValueError) as error:
+                LOG.error("Cannot read %s (%s), requesting charge inhibition", control, error)
+                current = None
+            if unsafe or current is None:
+                if current != "inhibit-charge":
+                    self.requested_inhibition.add(control)
+                    set_behaviour(control, "inhibit-charge")
+            elif current != "inhibit-charge":
+                self.requested_inhibition.discard(control)
+            elif control in self.requested_inhibition and resume:
+                if set_behaviour(control, "auto"):
+                    self.requested_inhibition.discard(control)
+
+
+def main():
+    handler = logging.StreamHandler()
+    if Path("/dev/log").exists():
+        handler = logging.handlers.SysLogHandler(address="/dev/log")
+    handler.setFormatter(logging.Formatter("psyche-charge-guard: %(levelname)s %(message)s"))
+    LOG.addHandler(handler)
+    LOG.setLevel(logging.INFO)
+    try:
+        limits = Limits.from_environment(os.environ)
+    except ValueError as error:
+        LOG.error("Invalid guard configuration (%s), using default limits", error)
+        limits = Limits()
+    guard = ChargeGuard(limits=limits)
+    while True:
+        guard.poll()
+        time.sleep(limits.poll_sec)
+
+
+if __name__ == "__main__":
+    main()

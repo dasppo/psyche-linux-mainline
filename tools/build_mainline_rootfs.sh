@@ -507,60 +507,8 @@ qrtr_smd
 qcom_pd_mapper
 MODS
 
-# Hard battery overcharge / thermal guard daemon for PM8150B SMB5 + bq27z561
-cat > "$ROOTFS/usr/local/sbin/psyche-charge-guard" <<'GUARD'
-#!/bin/sh
-set -u
-
-MAX_UV="${PSYCHE_GUARD_MAX_UV:-4450000}"
-RECHARGE_UV="${PSYCHE_GUARD_RECHARGE_UV:-4350000}"
-MAX_TEMP_DC="${PSYCHE_GUARD_MAX_TEMP_DC:-450}"
-MIN_TEMP_DC="${PSYCHE_GUARD_MIN_TEMP_DC:-0}"
-POLL_SEC="${PSYCHE_GUARD_POLL_SEC:-2}"
-
-find_psy() {
-    local kind="$1" p
-    for p in /sys/class/power_supply/*; do
-        [ -r "$p/type" ] || continue
-        case "$kind" in
-            fg)
-                if grep -qx 'Battery' "$p/type" && [ -r "$p/voltage_now" ]; then
-                    echo "$p"; return 0
-                fi
-                ;;
-            chg)
-                if [ -w "$p/charge_behaviour" ] && grep -q 'inhibit-charge' "$p/charge_behaviour" 2>/dev/null; then
-                    echo "$p"; return 0
-                fi
-                ;;
-        esac
-    done
-    return 1
-}
-
-inhibited=0
-while :; do
-    fg=$(find_psy fg || true)
-    chg=$(find_psy chg || true)
-    if [ -n "$fg" ] && [ -n "$chg" ]; then
-        vnow=$(cat "$fg/voltage_now" 2>/dev/null || echo 0)
-        tnow=$(cat "$fg/temp" 2>/dev/null || echo 250)
-        if [ "$vnow" -ge "$MAX_UV" ] || [ "$tnow" -ge "$MAX_TEMP_DC" ] || [ "$tnow" -le "$MIN_TEMP_DC" ]; then
-            if [ "$inhibited" -eq 0 ]; then
-                echo "inhibit-charge" > "$chg/charge_behaviour" 2>/dev/null || true
-                logger -t psyche-charge-guard "INHIBIT charging: vnow=${vnow}uV temp=${tnow}dC (max=${MAX_UV}uV)"
-                inhibited=1
-            fi
-        elif [ "$inhibited" -eq 1 ] && [ "$vnow" -le "$RECHARGE_UV" ] && [ "$tnow" -lt $((MAX_TEMP_DC - 30)) ] && [ "$tnow" -gt $((MIN_TEMP_DC + 30)) ]; then
-            echo "auto" > "$chg/charge_behaviour" 2>/dev/null || true
-            logger -t psyche-charge-guard "RESUME auto charging: vnow=${vnow}uV temp=${tnow}dC"
-            inhibited=0
-        fi
-    fi
-    sleep "$POLL_SEC"
-done
-GUARD
-chmod 0755 "$ROOTFS/usr/local/sbin/psyche-charge-guard"
+install -D -m 0755 "$overlays/power/usr/local/sbin/psyche-charge-guard" \
+    "$ROOTFS/usr/local/sbin/psyche-charge-guard"
 
 cat > "$ROOTFS/etc/init.d/psyche-charge-guard" <<'GUARDINIT'
 #!/sbin/openrc-run

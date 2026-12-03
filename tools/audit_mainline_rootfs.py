@@ -51,6 +51,13 @@ def audit(image, bundle, hardware):
 
     install_event_logging.audit(read)
 
+    charge_guard = "/usr/local/sbin/psyche-charge-guard"
+    require(read("cat", charge_guard) ==
+            (ROOT / "nura_pmaports/rootfs/power" / charge_guard.lstrip("/")).read_bytes(),
+            "Charge guard differs from its overlay")
+    require(re.search(rb"Mode:\s+0755\b", read("stat", charge_guard)),
+            "Charge guard is not executable")
+
     require(read("cat", "/etc/NetworkManager/conf.d/20-wifi-mac.conf") ==
             (ROOT / "nura_pmaports/rootfs/network/20-wifi-mac.conf").read_bytes(),
             "Wi-Fi activation address policy differs from its overlay")
