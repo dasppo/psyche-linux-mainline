@@ -267,6 +267,12 @@ install -D -m 0644 "$overlays/input/etc/psyche-keyd.conf" \
 
 python3 "$root/tools/install_event_logging.py" "$rootfs"
 
+# The installed service's mtime supplies the first offline clock reference.
+install -D -m 0755 "$root/nura_pmaports/device/testing/device-xiaomi-psyche/90-psyche-rtc-sanity.sh" \
+    "$rootfs/etc/init.d/psyche-rtc-sanity"
+ln -sfn /etc/init.d/psyche-rtc-sanity "$rootfs/etc/runlevels/boot/psyche-rtc-sanity"
+rm -f -- "$rootfs/etc/local.d/90-psyche-rtc-sanity.start"
+
 if (( preflight )); then
     printf '[PASS] Hardware payload and signed APK installation (offline)\n'
     exit 0
@@ -616,8 +622,6 @@ fi
 BTMAC
 chmod 0755 "$ROOTFS/etc/local.d/20-psyche-bt-mac.start"
 
-install -m 0755 "$ROOT_DIR/nura_pmaports/device/testing/device-xiaomi-psyche/90-psyche-rtc-sanity.sh" \
-    "$ROOTFS/etc/local.d/90-psyche-rtc-sanity.start"
 printf 'Xiaomi 12X (psyche / SM8250-AC) - Nura/Alpine Mainline Linux 7.2\n' > "$ROOTFS/etc/motd"
 
 enable_svc() {
