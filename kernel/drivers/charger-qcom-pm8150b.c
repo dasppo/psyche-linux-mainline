@@ -17,6 +17,7 @@
 #include <linux/kernel.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
@@ -163,12 +164,17 @@ struct smb5_chip {
 	struct iio_channel *usb_in_v_chan;
 
 	struct power_supply *chg_psy;
+	/* Serializes user requests, source detection and USB attach handling. */
+	struct mutex current_limit_lock;
+	unsigned int user_current_limit_ua;
+	unsigned int charger_current_limit_ua;
 };
 
 static enum power_supply_property smb5_properties[] = {
 	POWER_SUPPLY_PROP_MANUFACTURER,
 	POWER_SUPPLY_PROP_MODEL_NAME,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_STATUS,
@@ -309,29 +315,73 @@ static int smb5_get_prop_status(struct smb5_chip *chip, int *val)
 }
 
 static inline int smb5_get_current_limit(struct smb5_chip *chip,
-					 unsigned int *val)
+					 int *val)
 {
-	int rc = regmap_read(chip->regmap, chip->base + AICL_STATUS, val);
+	unsigned int raw;
+	int rc;
+
+	rc = regmap_read(chip->regmap, chip->base + AICL_STATUS, &raw);
 
 	if (rc >= 0)
-		*val = (*val & AICL_INPUT_CURRENT_LIMIT_MASK) * CURRENT_SCALE_FACTOR;
+		*val = (raw & AICL_INPUT_CURRENT_LIMIT_MASK) * CURRENT_SCALE_FACTOR;
 	return rc;
 }
 
-static int smb5_set_current_limit(struct smb5_chip *chip, unsigned int val)
+static int smb5_get_input_current_limit(struct smb5_chip *chip, int *val)
 {
-	unsigned char val_raw;
+	unsigned int raw;
+	int rc;
 
-	if (val > PSYCHE_MAX_USBIN_UA) {
-		dev_err(chip->dev,
-			"Refusing USBIN limit > %u uA (requested %u uA)\n",
-			PSYCHE_MAX_USBIN_UA, val);
+	/* Read the programmed ceiling, independently of the AICL result. */
+	rc = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG, &raw);
+	if (rc >= 0)
+		*val = (raw & USBIN_CURRENT_LIMIT_MASK) * CURRENT_SCALE_FACTOR;
+	return rc;
+}
+
+/* Caller holds current_limit_lock across programming and readback. */
+static int smb5_write_current_limit(struct smb5_chip *chip)
+{
+	unsigned int limit_ua;
+	int applied_ua, rc;
+	u8 raw;
+
+	limit_ua = min(chip->user_current_limit_ua, chip->charger_current_limit_ua);
+	raw = limit_ua / CURRENT_SCALE_FACTOR;
+	rc = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG, raw);
+	if (rc < 0)
+		return rc;
+
+	rc = smb5_get_input_current_limit(chip, &applied_ua);
+	if (rc < 0)
+		return rc;
+	if (applied_ua != raw * CURRENT_SCALE_FACTOR)
+		return -EIO;
+	return 0;
+}
+
+static int smb5_set_current_limit(struct smb5_chip *chip, int val)
+{
+	unsigned int previous_ua;
+	int rc, restore_rc;
+
+	if (val < 0 || val > PSYCHE_MAX_USBIN_UA)
 		return -EINVAL;
-	}
-	val_raw = val / CURRENT_SCALE_FACTOR;
 
-	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
-			    val_raw);
+	mutex_lock(&chip->current_limit_lock);
+	previous_ua = chip->user_current_limit_ua;
+	chip->user_current_limit_ua = val;
+	rc = smb5_write_current_limit(chip);
+	/* A partial failure must not discard a requested lower ceiling. */
+	if (rc < 0) {
+		chip->user_current_limit_ua = min_t(unsigned int, previous_ua, val);
+		restore_rc = smb5_write_current_limit(chip);
+		if (restore_rc < 0)
+			dev_err(chip->dev, "Couldn't restore USBIN ceiling: %d\n",
+				restore_rc);
+	}
+	mutex_unlock(&chip->current_limit_lock);
+	return rc;
 }
 
 static void smb5_status_change_work(struct work_struct *work)
@@ -344,9 +394,10 @@ static void smb5_status_change_work(struct work_struct *work)
 
 	chip = container_of(work, struct smb5_chip, status_change_work.work);
 
-	smb5_get_prop_usb_online(chip, &usb_online);
-	if (!usb_online)
-		return;
+	mutex_lock(&chip->current_limit_lock);
+	rc = smb5_get_prop_usb_online(chip, &usb_online);
+	if (rc < 0 || !usb_online)
+		goto out;
 
 	for (count = 0; count < 3; count++) {
 		rc = smb5_apsd_get_charger_type(chip, &charger_type);
@@ -357,7 +408,7 @@ static void smb5_status_change_work(struct work_struct *work)
 
 	if (rc < 0 && rc != -EAGAIN) {
 		dev_err(chip->dev, "get charger type failed: %d\n", rc);
-		return;
+		goto out;
 	}
 
 	if (rc < 0) {
@@ -365,7 +416,7 @@ static void smb5_status_change_work(struct work_struct *work)
 				   APSD_RERUN_BIT, APSD_RERUN_BIT);
 		schedule_delayed_work(&chip->status_change_work,
 				      msecs_to_jiffies(1000));
-		return;
+		goto out;
 	}
 
 	switch (charger_type) {
@@ -381,8 +432,18 @@ static void smb5_status_change_work(struct work_struct *work)
 		break;
 	}
 
-	smb5_set_current_limit(chip, current_ua);
+	chip->charger_current_limit_ua = current_ua;
+	rc = smb5_write_current_limit(chip);
+	if (rc < 0) {
+		dev_err(chip->dev, "Couldn't apply USBIN current limit: %d\n", rc);
+		goto out;
+	}
+	mutex_unlock(&chip->current_limit_lock);
 	power_supply_changed(chip->chg_psy);
+	return;
+
+out:
+	mutex_unlock(&chip->current_limit_lock);
 }
 
 static int smb5_get_iio_chan(struct smb5_chip *chip, struct iio_channel *chan,
@@ -452,6 +513,8 @@ static int smb5_get_property(struct power_supply *psy,
 		return 0;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 		return smb5_get_current_limit(chip, &val->intval);
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		return smb5_get_input_current_limit(chip, &val->intval);
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		return smb5_get_iio_chan(chip, chip->usb_in_i_chan, &val->intval);
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
@@ -479,6 +542,7 @@ static int smb5_set_property(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		return smb5_set_current_limit(chip, val->intval);
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return smb5_set_charge_behaviour(chip, val->intval);
@@ -492,6 +556,7 @@ static int smb5_property_is_writable(struct power_supply *psy,
 {
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return 1;
 	default:
@@ -518,7 +583,15 @@ static irqreturn_t smb5_handle_batt_overvoltage(int irq, void *data)
 static irqreturn_t smb5_handle_usb_plugin(int irq, void *data)
 {
 	struct smb5_chip *chip = data;
+	int rc;
 
+	/* Use the SDP ceiling until the newly attached source is identified. */
+	mutex_lock(&chip->current_limit_lock);
+	chip->charger_current_limit_ua = SDP_CURRENT_UA;
+	rc = smb5_write_current_limit(chip);
+	mutex_unlock(&chip->current_limit_lock);
+	if (rc < 0)
+		dev_err(chip->dev, "Couldn't reset USBIN current limit: %d\n", rc);
 	power_supply_changed(chip->chg_psy);
 	schedule_delayed_work(&chip->status_change_work,
 			      msecs_to_jiffies(1500));
@@ -661,6 +734,9 @@ static int smb5_probe(struct platform_device *pdev)
 
 	chip->dev = &pdev->dev;
 	chip->name = pdev->name;
+	mutex_init(&chip->current_limit_lock);
+	chip->user_current_limit_ua = PSYCHE_MAX_USBIN_UA;
+	chip->charger_current_limit_ua = SDP_CURRENT_UA;
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap)
@@ -721,7 +797,11 @@ static int smb5_probe(struct platform_device *pdev)
 		 SMB5_FLOAT_VOLTAGE_MIN_UV + fv_sel * SMB5_FLOAT_VOLTAGE_STEP_UV,
 		 fv_sel);
 
-	rc = smb5_init_hw(chip);
+	mutex_lock(&chip->current_limit_lock);
+	rc = smb5_write_current_limit(chip);
+	if (!rc)
+		rc = smb5_init_hw(chip);
+	mutex_unlock(&chip->current_limit_lock);
 	if (rc < 0)
 		return rc;
 
