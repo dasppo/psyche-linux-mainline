@@ -26,6 +26,10 @@
 #define SENSOR_REG_EXP		0x3501
 #define SENSOR_EXP_MIN		4
 #define SENSOR_EXP_DEFAULT	0x0300
+#define SENSOR_EXP_MARGIN	16
+
+#define SENSOR_REG_VTS		0x380e
+#define SENSOR_VTS_MAX		0x7fff
 
 #define SENSOR_REG_AGAIN	0x3508
 #define SENSOR_AGAIN_MIN	16
@@ -2805,10 +2809,21 @@ static int ov32b40_write_regs(struct ov32b40 *s, const struct ov32b40_reg *regs,
 static int ov32b40_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct ov32b40 *s = container_of(ctrl->handler, struct ov32b40, ctrl_handler);
-	int ret = 0;
+	s64 exposure_max;
+	int ret;
 
-	if (!pm_runtime_get_if_in_use(s->dev))
-		return 0;
+	if (ctrl->id == V4L2_CID_VBLANK) {
+		exposure_max = s->cur_mode->height + ctrl->val - SENSOR_EXP_MARGIN;
+		ret = __v4l2_ctrl_modify_range(s->exp_ctrl, s->exp_ctrl->minimum,
+					       exposure_max, s->exp_ctrl->step,
+					       s->exp_ctrl->default_value);
+		if (ret)
+			return ret;
+	}
+
+	ret = pm_runtime_get_if_in_use(s->dev);
+	if (ret <= 0)
+		return ret;
 
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE:
@@ -2818,6 +2833,8 @@ static int ov32b40_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = ov32b40_write_reg(s, SENSOR_REG_AGAIN, 2, ctrl->val);
 		break;
 	case V4L2_CID_VBLANK:
+		ret = ov32b40_write_reg(s, SENSOR_REG_VTS, 2,
+					s->cur_mode->height + ctrl->val);
 		break;
 	default:
 		ret = -EINVAL;
@@ -3055,14 +3072,15 @@ static int ov32b40_probe(struct i2c_client *client)
 	s->ctrl_handler.lock = &s->mutex;
 	s->exp_ctrl = v4l2_ctrl_new_std(&s->ctrl_handler, &ov32b40_ctrl_ops,
 					V4L2_CID_EXPOSURE, SENSOR_EXP_MIN,
-					supported_mode.height + supported_mode.vblank - 16,
+					supported_mode.height + supported_mode.vblank -
+					SENSOR_EXP_MARGIN,
 					1, SENSOR_EXP_DEFAULT);
 	s->again_ctrl = v4l2_ctrl_new_std(&s->ctrl_handler, &ov32b40_ctrl_ops,
 					  V4L2_CID_ANALOGUE_GAIN, SENSOR_AGAIN_MIN,
 					  SENSOR_AGAIN_MAX, 1, SENSOR_AGAIN_DEFAULT);
 	s->vblank_ctrl = v4l2_ctrl_new_std(&s->ctrl_handler, &ov32b40_ctrl_ops,
 					   V4L2_CID_VBLANK, supported_mode.vblank,
-					   0xffff - supported_mode.height, 1,
+					   SENSOR_VTS_MAX - supported_mode.height, 1,
 					   supported_mode.vblank);
 	s->pclk_ctrl = v4l2_ctrl_new_std(&s->ctrl_handler, &ov32b40_ctrl_ops,
 					 V4L2_CID_PIXEL_RATE, supported_mode.pclk,
