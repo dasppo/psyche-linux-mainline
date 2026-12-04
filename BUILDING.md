@@ -116,6 +116,24 @@ make release-verify MANIFEST=/path/to/psyche/compatibility.json \
   BUNDLE=/path/to/verified/psyche-kernel
 ```
 
+## Charge guard
+
+The assembled rootfs starts `psyche-charge-guard` under OpenRC supervision.
+The guard checks battery voltage and temperature every two seconds. On charge
+controllers that expose `input_current_limit` and support `inhibit-charge`, it
+also applies a default input-current ceiling of 500000 microamps. It preserves
+lower limits and verifies each write by reading the attribute again. A failed
+write or invalid readback requests charge inhibition and is retried on the
+next poll. Controllers without that optional attribute retain the voltage and
+temperature checks.
+
+To configure the input-current ceiling, export `PSYCHE_GUARD_MAX_INPUT_UA` in
+`/etc/conf.d/psyche-charge-guard` and restart the service with
+`rc-service psyche-charge-guard restart`. The accepted range is zero through
+3000000 microamps. Invalid configuration falls back to the default limits.
+The ceiling is enforced when the guard polls, beginning after the service
+starts.
+
 ## NFC controller diagnostics
 
 Run [nfc_genl.py](tools/nfc_genl.py) on the Linux system containing the NFC

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Monitor battery telemetry and verify charge inhibition through power_supply."""
+"""Verify input current ceilings and battery charge inhibition through power_supply."""
 import logging
 import logging.handlers
 import math
@@ -21,6 +21,7 @@ class Limits:
     max_temp_dc: int = 450
     min_temp_dc: int = 0
     poll_sec: float = 2.0
+    max_input_ua: int = 500000
 
     @classmethod
     def from_environment(cls, environment):
@@ -30,6 +31,7 @@ class Limits:
             max_temp_dc=int(environment.get("PSYCHE_GUARD_MAX_TEMP_DC", cls.max_temp_dc)),
             min_temp_dc=int(environment.get("PSYCHE_GUARD_MIN_TEMP_DC", cls.min_temp_dc)),
             poll_sec=float(environment.get("PSYCHE_GUARD_POLL_SEC", cls.poll_sec)),
+            max_input_ua=int(environment.get("PSYCHE_GUARD_MAX_INPUT_UA", cls.max_input_ua)),
         )
         if not 0 < limits.recharge_uv < limits.max_uv:
             raise ValueError("recharge voltage must be positive and below the stop voltage")
@@ -37,6 +39,8 @@ class Limits:
             raise ValueError("temperature limits must leave room for recovery hysteresis")
         if not math.isfinite(limits.poll_sec) or limits.poll_sec <= 0:
             raise ValueError("poll interval must be finite and positive")
+        if not 0 <= limits.max_input_ua <= 3000000:
+            raise ValueError("input current ceiling must be between zero and 3000000 microamps")
         return limits
 
 
@@ -72,6 +76,29 @@ def set_behaviour(control, mode):
         LOG.error("Could not set %s to %s (%s), retrying next poll", control, mode, error)
         return False
     LOG.info("Verified %s on %s", mode, control)
+    return True
+
+
+def cap_input_current(control, maximum):
+    try:
+        try:
+            text = control.read_text(encoding="ascii")
+        except FileNotFoundError:
+            # Some charge controllers do not expose this optional attribute.
+            return True
+        current = int(text)
+        if current < 0:
+            raise ValueError("input current limit must be nonnegative")
+        if current <= maximum:
+            return True
+        control.write_text(str(maximum) + "\n", encoding="ascii")
+        applied = int(control.read_text(encoding="ascii"))
+        if not 0 <= applied <= maximum:
+            raise ValueError("input current readback exceeds the requested ceiling")
+    except (OSError, ValueError) as error:
+        LOG.error("Could not cap %s (%s), requesting charge inhibition", control, error)
+        return False
+    LOG.info("Verified input current limit %s on %s", applied, control)
     return True
 
 
@@ -125,7 +152,9 @@ class ChargeGuard:
             except (OSError, ValueError) as error:
                 LOG.error("Cannot read %s (%s), requesting charge inhibition", control, error)
                 current = None
-            if unsafe or current is None:
+            input_ready = cap_input_current(control.with_name("input_current_limit"),
+                                            limits.max_input_ua)
+            if unsafe or current is None or not input_ready:
                 if current != "inhibit-charge":
                     self.requested_inhibition.add(control)
                     set_behaviour(control, "inhibit-charge")

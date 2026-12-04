@@ -35,15 +35,31 @@ class ChargeGuardTests(unittest.TestCase):
         charger.mkdir()
         self.control = charger / "charge_behaviour"
         self.control.write_text("[auto] inhibit-charge force-discharge\n")
+        self.input_limit = charger / "input_current_limit"
+        self.input_limit.write_text("500000\n")
         self.module = load_guard()
         self.guard = self.module.ChargeGuard(self.root)
         self.writes = []
         self.write_errors = []
         self.ignored_writes = 0
+        self.input_writes = []
+        self.input_write_errors = []
+        self.ignored_input_writes = 0
+        self.input_readback_override = None
         self.raw_write = Path.write_text
         self.raw_read = Path.read_text
 
         def write_control(path, data, *args, **kwargs):
+            if path.name == "input_current_limit":
+                self.input_writes.append((path, int(data)))
+                if path == self.input_limit and self.input_write_errors:
+                    raise self.input_write_errors.pop(0)
+                if path == self.input_limit and self.ignored_input_writes:
+                    self.ignored_input_writes -= 1
+                    return len(data)
+                if path == self.input_limit and self.input_readback_override is not None:
+                    data = str(self.input_readback_override) + "\n"
+                return self.raw_write(path, data, *args, **kwargs)
             if path.name != "charge_behaviour":
                 return self.raw_write(path, data, *args, **kwargs)
             mode = data.strip()
@@ -90,6 +106,160 @@ class ChargeGuardTests(unittest.TestCase):
         self.guard.poll()
         self.assertEqual(self.writes, [])
         self.assertEqual(self.module.read_behaviour(self.control), "auto")
+
+    def test_input_ceiling_is_reapplied_after_boot_and_process_restart(self):
+        for restart in (False, True, False):
+            self.raw_write(self.input_limit, "1500000\n")
+            if restart:
+                self.guard = self.module.ChargeGuard(self.root)
+            self.guard.poll()
+            self.assertEqual(self.input_limit.read_text(), "500000\n")
+        self.assertEqual(self.input_writes, [(self.input_limit, 500000)] * 3)
+        self.assertEqual(self.writes, [])
+
+    def test_input_ceiling_preserves_lower_requests(self):
+        for current in (0, 250000, 500000):
+            with self.subTest(current=current):
+                self.raw_write(self.input_limit, str(current) + "\n")
+                self.guard.poll()
+                self.assertEqual(int(self.input_limit.read_text()), current)
+        self.assertEqual(self.input_writes, [])
+        self.assertEqual(self.writes, [])
+
+    def test_failed_input_write_inhibits_and_retries(self):
+        self.raw_write(self.input_limit, "1500000\n")
+        self.input_write_errors = [OSError(errno.EIO, "simulated input write error")]
+        self.log.disabled = False
+        with self.assertLogs(self.log, level="ERROR") as messages:
+            self.guard.poll()
+        self.assertFalse(any("Verified" in message for message in messages.output))
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+        self.assertEqual(int(self.input_limit.read_text()), 1500000)
+        self.guard.poll()
+        self.assertEqual(int(self.input_limit.read_text()), 500000)
+        self.assertEqual(self.modes_written(), ["inhibit-charge", "auto"])
+
+    def test_ignored_input_write_is_detected_and_retried(self):
+        self.raw_write(self.input_limit, "1500000\n")
+        self.ignored_input_writes = 1
+        self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+        self.assertEqual(int(self.input_limit.read_text()), 1500000)
+        self.guard.poll()
+        self.assertEqual(int(self.input_limit.read_text()), 500000)
+        self.assertEqual(self.modes_written(), ["inhibit-charge", "auto"])
+
+    def test_input_read_error_inhibits(self):
+        def read_error(path, *args, **kwargs):
+            if path == self.input_limit:
+                raise OSError(errno.EIO, "simulated input read error")
+            return self.raw_read(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", read_error):
+            self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+        self.guard.poll()
+        self.assertEqual(self.modes_written(), ["inhibit-charge", "auto"])
+
+    def test_invalid_input_reading_inhibits(self):
+        for content in ("", "broken", "-1", "4.2", "\ufffd"):
+            with self.subTest(content=content):
+                self.set_mode("auto")
+                self.raw_write(self.input_limit, content)
+                self.guard.poll()
+                self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+
+    def test_input_readback_error_inhibits_and_is_rechecked(self):
+        self.raw_write(self.input_limit, "1500000\n")
+
+        def read_error(path, *args, **kwargs):
+            if path == self.input_limit and self.input_writes:
+                raise OSError(errno.EIO, "simulated input readback error")
+            return self.raw_read(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", read_error):
+            self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+        self.assertEqual(int(self.input_limit.read_text()), 500000)
+        self.guard.poll()
+        self.assertEqual(self.modes_written(), ["inhibit-charge", "auto"])
+
+    def test_input_cap_accepts_hardware_rounding_down(self):
+        self.guard = self.module.ChargeGuard(self.root, self.module.Limits(max_input_ua=525000))
+        self.raw_write(self.input_limit, "1500000\n")
+        self.input_readback_override = 500000
+        self.guard.poll()
+        self.assertEqual(int(self.input_limit.read_text()), 500000)
+        self.assertEqual(self.writes, [])
+
+    def test_missing_input_readback_inhibits_after_a_write(self):
+        self.raw_write(self.input_limit, "1500000\n")
+
+        def missing_readback(path, *args, **kwargs):
+            if path == self.input_limit and self.input_writes:
+                raise FileNotFoundError("simulated controller removal during readback")
+            return self.raw_read(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", missing_readback):
+            self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+
+    def test_input_cap_rejects_readback_above_ceiling(self):
+        self.guard = self.module.ChargeGuard(self.root, self.module.Limits(max_input_ua=525000))
+        self.raw_write(self.input_limit, "1500000\n")
+        self.input_readback_override = 550000
+        self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+        self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+        self.input_readback_override = None
+        self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "auto")
+
+    def test_input_control_is_capped_when_it_appears(self):
+        self.input_limit.unlink()
+        self.guard.poll()
+        self.assertEqual(self.writes, [])
+        self.raw_write(self.input_limit, "1500000\n")
+        self.guard.poll()
+        self.assertEqual(int(self.input_limit.read_text()), 500000)
+
+    def test_input_failure_does_not_skip_other_chargers(self):
+        extra = self.root / "second-charger/charge_behaviour"
+        extra.parent.mkdir()
+        self.set_mode("auto", extra)
+        extra_limit = extra.with_name("input_current_limit")
+        self.raw_write(extra_limit, "1500000\n")
+        self.raw_write(self.input_limit, "1500000\n")
+        self.input_write_errors = [OSError(errno.EIO, "simulated first charger error")]
+        self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+        self.assertEqual(self.module.read_behaviour(extra), "auto")
+        self.assertEqual(int(extra_limit.read_text()), 500000)
+
+    def test_capping_input_preserves_existing_inhibition(self):
+        self.raw_write(self.input_limit, "1500000\n")
+        self.set_mode("inhibit-charge")
+        self.guard.poll()
+        self.assertEqual(int(self.input_limit.read_text()), 500000)
+        self.assertEqual(self.writes, [])
+
+    def test_uncontrolled_supply_input_is_not_written(self):
+        unrelated = self.battery / "input_current_limit"
+        self.raw_write(unrelated, "1500000\n")
+        self.guard.poll()
+        self.assertEqual(int(unrelated.read_text()), 1500000)
+        self.assertEqual(self.input_writes, [])
+
+    def test_input_current_environment_and_validation(self):
+        self.assertEqual(self.module.Limits().max_input_ua, 500000)
+        for current in (0, 250000, 3000000):
+            limits = self.module.Limits.from_environment({"PSYCHE_GUARD_MAX_INPUT_UA": str(current)})
+            self.assertEqual(limits.max_input_ua, current)
+        for value in ("-1", "3000001", "broken", "nan"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self.module.Limits.from_environment({"PSYCHE_GUARD_MAX_INPUT_UA": value})
 
     def test_missing_or_malformed_telemetry_inhibits(self):
         for name in ("voltage_now", "temp"):
