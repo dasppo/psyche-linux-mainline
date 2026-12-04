@@ -3,8 +3,10 @@
 """Apply the Xiaomi 12X board support to a pinned Linux source tree."""
 import argparse
 import filecmp
+import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -56,13 +58,96 @@ def stage_driver(directory, local, target, symbol, title, dependencies, end_mark
     ensure_line(directory / "Makefile", f"obj-$(CONFIG_{symbol}) += {target}.o")
 
 
-def apply_patch(src, name):
-    args = ["patch", "-d", str(src), "-p1", "--fuzz=0", "--no-backup-if-mismatch",
+def patch_paths(path):
+    """Read the paths of unified text patches using the same -p1 stripping."""
+    paths = set()
+    headers = re.findall(r"^--- (.+)\n\+\+\+ (.+)\n(?=@@ )", path.read_text(), re.MULTILINE)
+    for pair in headers:
+        for header in pair:
+            name = header.split("\t", 1)[0]
+            if name == "/dev/null":
+                continue
+            relative = Path(name.partition("/")[2])
+            if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+                raise ValueError(f"Invalid patch path in {path.name}: {name}")
+            paths.add(relative)
+    if not paths:
+        raise ValueError(f"No unified text patch paths in {path.name}")
+    return paths
+
+
+def apply_patch(src, name, reverse=False):
+    args = ["patch", "-d", str(src), "-p1", "--fuzz=0", "--force",
+            "--reverse" if reverse else "--forward",
+            "--no-backup-if-mismatch", "--reject-file=-",
             "-i", str(KERNEL / "patches" / name)]
-    if subprocess.run(args + ["--reverse", "--force", "--dry-run", "--silent"],
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
-        subprocess.run(args + ["--forward", "--batch", "--dry-run"], check=True)
-        subprocess.run(args + ["--forward", "--batch"], check=True)
+    subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def apply_patch_stack(src):
+    """Validate a pristine tree or applied prefix and roll back failed syncs."""
+    src = src.resolve()
+    paths = sorted(set().union(*(patch_paths(KERNEL / "patches" / name) for name in PATCHES)))
+    with tempfile.TemporaryDirectory(prefix="kernel-patch-stack-") as temporary:
+        original = Path(temporary) / "original"
+        original.mkdir()
+        for relative in paths:
+            source = src / relative
+            if source.resolve() != source or (source.exists() and not source.is_file()):
+                raise ValueError(f"Expected a regular patch target: {relative}")
+            dest = original / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_file():
+                shutil.copy2(source, dest)
+
+        scratch = Path(temporary) / "replay"
+        # Later patches can replace earlier context. Undo each candidate prefix
+        # in reverse order, then require the entire stack to replay without fuzz.
+        for prefix in range(len(PATCHES), -1, -1):
+            shutil.copytree(original, scratch)
+            try:
+                for name in reversed(PATCHES[:prefix]):
+                    apply_patch(scratch, name, reverse=True)
+                for name in PATCHES:
+                    apply_patch(scratch, name)
+            except subprocess.CalledProcessError as error:
+                failure = error
+                shutil.rmtree(scratch)
+                continue
+
+            attempted = []
+            try:
+                for relative in paths:
+                    source = scratch / relative
+                    dest = src / relative
+                    if source.is_file():
+                        if dest.is_file() and filecmp.cmp(source, dest, shallow=False):
+                            continue
+                        attempted.append(relative)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        sync_file(source, dest)
+                    elif dest.is_file():
+                        attempted.append(relative)
+                        dest.unlink()
+            except OSError as error:
+                rollback_errors = []
+                for relative in reversed(attempted):
+                    source = original / relative
+                    dest = src / relative
+                    try:
+                        if source.is_file():
+                            shutil.copy2(source, dest)
+                        elif dest.is_file():
+                            dest.unlink()
+                    except OSError as rollback_error:
+                        rollback_errors.append(f"{relative}: {rollback_error}")
+                if rollback_errors:
+                    raise OSError("Patch sync failed and rollback was incomplete\n"
+                                  + "\n".join(rollback_errors)) from error
+                raise
+            return
+    raise ValueError("Source does not match a pristine tree or an applied patch prefix\n"
+                     + failure.stdout.strip()) from failure
 
 
 def stage(src):
@@ -70,6 +155,7 @@ def stage(src):
     if any(path.stem != BOARD for path in qcom.glob(f"{BOARD}-*.dts")):
         raise ValueError("Use a pinned Linux source tree without other board variants")
 
+    apply_patch_stack(src)
     binding = src / "Documentation/devicetree/bindings/arm/qcom.yaml"
     replace_once(binding, "              - xiaomi,pipa\n          - const: qcom,sm8250\n",
                  "              - xiaomi,pipa\n              - xiaomi,psyche\n          - const: qcom,sm8250\n")
@@ -105,8 +191,6 @@ def stage(src):
                      f"{title} sensor support", ("depends on I2C && VIDEO_DEV", "select V4L2_FWNODE"),
                      '\nendif\n\nmenu "Flash devices"')
 
-    for name in PATCHES:
-        apply_patch(src, name)
     sync_file(KERNEL / "dts" / f"{BOARD}.dts", qcom / f"{BOARD}.dts")
     ensure_line(qcom / "Makefile", f"dtb-$(CONFIG_ARCH_QCOM) += {BOARD}.dtb")
     print("[PASS] Xiaomi 12X board support staged")
