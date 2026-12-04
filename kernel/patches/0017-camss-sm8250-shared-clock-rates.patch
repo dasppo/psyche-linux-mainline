@@ -1,0 +1,724 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+media: qcom: camss: coordinate SM8250 VFE and camera NoC clock rates
+
+Share VFE clock sources by their consumers' highest minimum rate. Keep
+CSID from overriding the VFE core and AREG rates, and attach the camera
+NoC rate table to the clock selected by the VFE rate-control path.
+Release each VFE's minimum rates on the last power reference and when
+power-on fails after rate selection.
+
+Based on the six-patch series by Atanas Filipov.
+Link: https://lists.openwall.net/linux-kernel/2026/10/28/1350
+
+Match the SM8250 provider's 680 MHz core limit so level selection and
+running-clock checks use the same supported maximum.
+
+---
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -2033,231 +2033,227 @@
+ 			{ .supply = "vdda-phy", .init_load_uA = 17500 },
+ 			{ .supply = "vdda-pll", .init_load_uA = 10000 }
+ 		},
+ 		.clock = { "csiphy4", "csiphy4_timer" },
+ 		.clock_rate = { { 400000000 },
+ 				{ 300000000 } },
+ 		.reg = { "csiphy4" },
+ 		.interrupt = { "csiphy4" },
+ 		.csiphy = {
+ 			.id = 4,
+ 			.hw_ops = &csiphy_ops_3ph_1_0,
+ 			.formats = &csiphy_formats_sdm845
+ 		}
+ 	},
+ 	/* CSIPHY5 */
+ 	{
+ 		.regulators = {
+ 			{ .supply = "vdda-phy", .init_load_uA = 17500 },
+ 			{ .supply = "vdda-pll", .init_load_uA = 10000 }
+ 		},
+ 		.clock = { "csiphy5", "csiphy5_timer" },
+ 		.clock_rate = { { 400000000 },
+ 				{ 300000000 } },
+ 		.reg = { "csiphy5" },
+ 		.interrupt = { "csiphy5" },
+ 		.csiphy = {
+ 			.id = 5,
+ 			.hw_ops = &csiphy_ops_3ph_1_0,
+ 			.formats = &csiphy_formats_sdm845
+ 		}
+ 	}
+ };
+ 
+ static const struct camss_subdev_resources csid_res_8250[] = {
+ 	/* CSID0 */
+ 	{
+ 		.regulators = {},
+ 		.clock = { "vfe0_csid", "vfe0_cphy_rx", "vfe0", "vfe0_areg", "vfe0_ahb" },
+ 		.clock_rate = { { 400000000 },
+ 				{ 400000000 },
+-				{ 350000000, 475000000, 576000000, 720000000 },
+-				{ 100000000, 200000000, 300000000, 400000000 },
++				{ 0 },
++				{ 0 },
+ 				{ 0 } },
+ 		.reg = { "csid0" },
+ 		.interrupt = { "csid0" },
+ 		.csid = {
+ 			.hw_ops = &csid_ops_gen2,
+ 			.parent_dev_ops = &vfe_parent_dev_ops,
+ 			.formats = &csid_formats_gen2
+ 		}
+ 	},
+ 	/* CSID1 */
+ 	{
+ 		.regulators = {},
+ 		.clock = { "vfe1_csid", "vfe1_cphy_rx", "vfe1", "vfe1_areg", "vfe1_ahb" },
+ 		.clock_rate = { { 400000000 },
+ 				{ 400000000 },
+-				{ 350000000, 475000000, 576000000, 720000000 },
+-				{ 100000000, 200000000, 300000000, 400000000 },
++				{ 0 },
++				{ 0 },
+ 				{ 0 } },
+ 		.reg = { "csid1" },
+ 		.interrupt = { "csid1" },
+ 		.csid = {
+ 			.hw_ops = &csid_ops_gen2,
+ 			.parent_dev_ops = &vfe_parent_dev_ops,
+ 			.formats = &csid_formats_gen2
+ 		}
+ 	},
+ 	/* CSID2 */
+ 	{
+ 		.regulators = {},
+ 		.clock = { "vfe_lite_csid", "vfe_lite_cphy_rx", "vfe_lite",  "vfe_lite_ahb" },
+ 		.clock_rate = { { 400000000 },
+ 				{ 400000000 },
+-				{ 400000000, 480000000 },
++				{ 0 },
+ 				{ 0 } },
+ 		.reg = { "csid2" },
+ 		.interrupt = { "csid2" },
+ 		.csid = {
+ 			.is_lite = true,
+ 			.hw_ops = &csid_ops_gen2,
+ 			.parent_dev_ops = &vfe_parent_dev_ops,
+ 			.formats = &csid_formats_gen2
+ 		}
+ 	},
+ 	/* CSID3 */
+ 	{
+ 		.regulators = {},
+ 		.clock = { "vfe_lite_csid", "vfe_lite_cphy_rx", "vfe_lite",  "vfe_lite_ahb" },
+ 		.clock_rate = { { 400000000 },
+ 				{ 400000000 },
+-				{ 400000000, 480000000 },
++				{ 0 },
+ 				{ 0 } },
+ 		.reg = { "csid3" },
+ 		.interrupt = { "csid3" },
+ 		.csid = {
+ 			.is_lite = true,
+ 			.hw_ops = &csid_ops_gen2,
+ 			.parent_dev_ops = &vfe_parent_dev_ops,
+ 			.formats = &csid_formats_gen2
+ 		}
+ 	}
+ };
+ 
+ static const struct camss_subdev_resources vfe_res_8250[] = {
+ 	/* VFE0 */
+ 	{
+ 		.regulators = {},
+-		.clock = { "camnoc_axi_src", "slow_ahb_src", "cpas_ahb",
++		.clock = { "slow_ahb_src", "cpas_ahb",
+ 			   "camnoc_axi", "vfe0_ahb", "vfe0_areg", "vfe0",
+ 			   "vfe0_axi", "cam_hf_axi" },
+-		.clock_rate = { { 19200000, 300000000, 400000000, 480000000 },
+-				{ 19200000, 80000000 },
++		.clock_rate = { { 19200000, 80000000 },
+ 				{ 19200000 },
+-				{ 0 },
+-				{ 0 },
+-				{ 100000000, 200000000, 300000000, 400000000 },
+-				{ 350000000, 475000000, 576000000, 720000000 },
++				{ 300000000, 400000000 },
++				{ 0 },
++				{ 400000000 },
++				{ 350000000, 475000000, 576000000, 680000000 },
+ 				{ 0 },
+ 				{ 0 } },
+ 		.reg = { "vfe0" },
+ 		.interrupt = { "vfe0" },
+ 		.vfe = {
+ 			.line_num = 3,
+ 			.has_pd = true,
+ 			.pd_name = "ife0",
+ 			.hw_ops = &vfe_ops_480,
+ 			.formats_rdi = &vfe_formats_rdi_845,
+ 			.formats_pix = &vfe_formats_pix_845
+ 		}
+ 	},
+ 	/* VFE1 */
+ 	{
+ 		.regulators = {},
+-		.clock = { "camnoc_axi_src", "slow_ahb_src", "cpas_ahb",
++		.clock = { "slow_ahb_src", "cpas_ahb",
+ 			   "camnoc_axi", "vfe1_ahb", "vfe1_areg", "vfe1",
+ 			   "vfe1_axi", "cam_hf_axi" },
+-		.clock_rate = { { 19200000, 300000000, 400000000, 480000000 },
+-				{ 19200000, 80000000 },
++		.clock_rate = { { 19200000, 80000000 },
+ 				{ 19200000 },
+-				{ 0 },
+-				{ 0 },
+-				{ 100000000, 200000000, 300000000, 400000000 },
+-				{ 350000000, 475000000, 576000000, 720000000 },
++				{ 300000000, 400000000 },
++				{ 0 },
++				{ 400000000 },
++				{ 350000000, 475000000, 576000000, 680000000 },
+ 				{ 0 },
+ 				{ 0 } },
+ 		.reg = { "vfe1" },
+ 		.interrupt = { "vfe1" },
+ 		.vfe = {
+ 			.line_num = 3,
+ 			.has_pd = true,
+ 			.pd_name = "ife1",
+ 			.hw_ops = &vfe_ops_480,
+ 			.formats_rdi = &vfe_formats_rdi_845,
+ 			.formats_pix = &vfe_formats_pix_845
+ 		}
+ 	},
+ 	/* VFE2 (lite) */
+ 	{
+ 		.regulators = {},
+-		.clock = { "camnoc_axi_src", "slow_ahb_src", "cpas_ahb",
++		.clock = { "slow_ahb_src", "cpas_ahb",
+ 			   "camnoc_axi", "vfe_lite_ahb", "vfe_lite_axi",
+ 			   "vfe_lite", "cam_hf_axi" },
+-		.clock_rate = { { 19200000, 300000000, 400000000, 480000000 },
+-				{ 19200000, 80000000 },
++		.clock_rate = { { 19200000, 80000000 },
+ 				{ 19200000 },
+-				{ 0 },
++				{ 300000000, 400000000 },
+ 				{ 0 },
+ 				{ 0 },
+ 				{ 400000000, 480000000 },
+ 				{ 0 } },
+ 		.reg = { "vfe_lite0" },
+ 		.interrupt = { "vfe_lite0" },
+ 		.vfe = {
+ 			.is_lite = true,
+ 			.line_num = 4,
+ 			.hw_ops = &vfe_ops_480,
+ 			.formats_rdi = &vfe_formats_rdi_845,
+ 			.formats_pix = &vfe_formats_pix_845
+ 		}
+ 	},
+ 	/* VFE3 (lite) */
+ 	{
+ 		.regulators = {},
+-		.clock = { "camnoc_axi_src", "slow_ahb_src", "cpas_ahb",
++		.clock = { "slow_ahb_src", "cpas_ahb",
+ 			   "camnoc_axi", "vfe_lite_ahb", "vfe_lite_axi",
+ 			   "vfe_lite", "cam_hf_axi" },
+-		.clock_rate = { { 19200000, 300000000, 400000000, 480000000 },
+-				{ 19200000, 80000000 },
++		.clock_rate = { { 19200000, 80000000 },
+ 				{ 19200000 },
+-				{ 0 },
++				{ 300000000, 400000000 },
+ 				{ 0 },
+ 				{ 0 },
+ 				{ 400000000, 480000000 },
+ 				{ 0 } },
+ 		.reg = { "vfe_lite1" },
+ 		.interrupt = { "vfe_lite1" },
+ 		.vfe = {
+ 			.is_lite = true,
+ 			.line_num = 4,
+ 			.hw_ops = &vfe_ops_480,
+ 			.formats_rdi = &vfe_formats_rdi_845,
+ 			.formats_pix = &vfe_formats_pix_845
+ 		}
+ 	},
+ };
+ 
+ static const struct resources_icc icc_res_sm8250[] = {
+ 	{
+ 		.name = "cam_ahb",
+ 		.icc_bw_tbl.avg = 38400,
+ 		.icc_bw_tbl.peak = 76800,
+ 	},
+ 	{
+ 		.name = "cam_hf_0_mnoc",
+ 		.icc_bw_tbl.avg = 2097152,
+ 		.icc_bw_tbl.peak = 2097152,
+ 	},
+ 	{
+ 		.name = "cam_sf_0_mnoc",
+ 		.icc_bw_tbl.avg = 0,
+ 		.icc_bw_tbl.peak = 2097152,
+ 	},
+ 	{
+ 		.name = "cam_sf_icp_mnoc",
+ 		.icc_bw_tbl.avg = 2097152,
+ 		.icc_bw_tbl.peak = 2097152,
+ 	},
+ };
+ 
+ static const struct camss_subdev_resources csiphy_res_7280[] = {
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -874,326 +874,376 @@
+ 
+ /*
+  * vfe_pm_domain_off - Disable power domains specific to this VFE.
+  * @vfe: VFE Device
+  */
+ void vfe_pm_domain_off(struct vfe_device *vfe)
+ {
+ 	if (!vfe->genpd)
+ 		return;
+ 
+ 	device_link_del(vfe->genpd_link);
+ 	vfe->genpd_link = NULL;
+ }
+ 
+ /*
+  * vfe_pm_domain_on - Enable power domains specific to this VFE.
+  * @vfe: VFE Device
+  */
+ int vfe_pm_domain_on(struct vfe_device *vfe)
+ {
+ 	struct camss *camss = vfe->camss;
+ 
+ 	if (!vfe->genpd)
+ 		return 0;
+ 
+ 	vfe->genpd_link = device_link_add(camss->dev, vfe->genpd,
+ 					  DL_FLAG_STATELESS |
+ 					  DL_FLAG_PM_RUNTIME |
+ 					  DL_FLAG_RPM_ACTIVE);
+ 	if (!vfe->genpd_link)
+ 		return -EINVAL;
+ 
+ 	return 0;
+ }
+ 
+ static int vfe_match_clock_names(struct vfe_device *vfe,
+ 				 struct camss_clock *clock)
+ {
+ 	char vfe_name[7]; /* vfeXXX\0 */
+ 	char vfe_lite_name[12]; /* vfe_liteXXX\0 */
++	char vfe_areg_name[12]; /* vfeXXX_areg\0 */
+ 
+ 	snprintf(vfe_name, sizeof(vfe_name), "vfe%d", vfe->id);
+ 	snprintf(vfe_lite_name, sizeof(vfe_lite_name), "vfe_lite%d", vfe->id);
++	snprintf(vfe_areg_name, sizeof(vfe_areg_name), "vfe%d_areg", vfe->id);
+ 
+ 	return (!strcmp(clock->name, vfe_name) ||
+ 		!strcmp(clock->name, vfe_lite_name) ||
++		!strcmp(clock->name, vfe_areg_name) ||
+ 		!strcmp(clock->name, "vfe_lite") ||
+ 		!strcmp(clock->name, "camnoc_axi") ||
+ 		!strcmp(clock->name, "camnoc_rt_axi"));
++}
++
++static bool vfe_match_core_clock_name(struct vfe_device *vfe,
++				      struct camss_clock *clock)
++{
++	char vfe_name[7]; /* vfeXXX\0 */
++	char vfe_lite_name[12]; /* vfe_liteXXX\0 */
++
++	snprintf(vfe_name, sizeof(vfe_name), "vfe%d", vfe->id);
++	snprintf(vfe_lite_name, sizeof(vfe_lite_name), "vfe_lite%d", vfe->id);
++
++	return (!strcmp(clock->name, vfe_name) ||
++		!strcmp(clock->name, vfe_lite_name) ||
++		!strcmp(clock->name, "vfe_lite"));
+ }
+ 
+ /*
+  * vfe_check_clock_levels - Calculate and set clock rates on VFE module
+  * @clock: clocks data
+  *
+  * Return false if there is no non-zero clock level and true otherwise.
+  */
+ static bool vfe_check_clock_levels(struct camss_clock *clock)
+ {
+ 	int i;
+ 
+ 	for (i = 0; i < clock->nfreqs; i++)
+ 		if (clock->freq[i])
+ 			return true;
+ 	return false;
+ }
+ 
+ /*
++ * vfe_get_min_clock_rate - Get the minimum VFE clock rate for its lines
++ * @vfe: VFE device
++ *
++ * Return the highest rate needed by the VFE lines for their pixel rates,
++ * including the clock margin, or 0 if no pixel rate is available
++ */
++static u64 vfe_get_min_clock_rate(struct vfe_device *vfe)
++{
++	u64 pixel_clock[VFE_LINE_NUM_MAX];
++	u64 min_rate = 0;
++	int i;
++
++	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
++		if (camss_get_pixel_clock(&vfe->line[i].subdev.entity,
++					  &pixel_clock[i]))
++			pixel_clock[i] = 0;
++	}
++
++	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
++		u32 tmp;
++		u8 bpp;
++
++		if (i == VFE_LINE_PIX) {
++			tmp = pixel_clock[i];
++		} else {
++			struct vfe_line *l = &vfe->line[i];
++
++			bpp = camss_format_get_bpp(l->formats,
++						   l->nformats,
++						   l->fmt[MSM_VFE_PAD_SINK].code);
++			tmp = pixel_clock[i] * bpp / 64;
++		}
++
++		if (min_rate < tmp)
++			min_rate = tmp;
++	}
++
++	camss_add_clock_margin(&min_rate);
++
++	return min_rate;
++}
++
++/*
+  * vfe_set_clock_rates - Calculate and set clock rates on VFE module
+  * @vfe: VFE device
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+ static int vfe_set_clock_rates(struct vfe_device *vfe)
+ {
+ 	struct device *dev = vfe->camss->dev;
+-	u64 pixel_clock[VFE_LINE_NUM_MAX];
++	u64 min_rate = vfe_get_min_clock_rate(vfe);
+ 	int i, j;
+ 	int ret;
+ 
+-	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
+-		ret = camss_get_pixel_clock(&vfe->line[i].subdev.entity,
+-					    &pixel_clock[i]);
+-		if (ret)
+-			pixel_clock[i] = 0;
+-	}
+-
+ 	for (i = 0; i < vfe->nclocks; i++) {
+ 		struct camss_clock *clock = &vfe->clock[i];
+ 
+ 		if (vfe_match_clock_names(vfe, clock) && vfe_check_clock_levels(clock)) {
+-			u64 min_rate = 0;
+ 			long rate;
+-
+-			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
+-				u32 tmp;
+-				u8 bpp;
+-
+-				if (j == VFE_LINE_PIX) {
+-					tmp = pixel_clock[j];
+-				} else {
+-					struct vfe_line *l = &vfe->line[j];
+-
+-					bpp = camss_format_get_bpp(l->formats,
+-								   l->nformats,
+-								   l->fmt[MSM_VFE_PAD_SINK].code);
+-					tmp = pixel_clock[j] * bpp / 64;
+-				}
+-
+-				if (min_rate < tmp)
+-					min_rate = tmp;
+-			}
+-
+-			camss_add_clock_margin(&min_rate);
+ 
+ 			for (j = 0; j < clock->nfreqs; j++)
+ 				if (min_rate < clock->freq[j])
+ 					break;
+ 
+ 			if (j == clock->nfreqs) {
+-				dev_err(dev,
+-					"Pixel clock is too high for VFE");
+-				return -EINVAL;
++				if (vfe_match_core_clock_name(vfe, clock)) {
++					dev_err(dev,
++						"Pixel clock is too high for VFE");
++					return -EINVAL;
++				}
++
++				/* Other clocks are clamped to their highest rate */
++				j = clock->nfreqs - 1;
+ 			}
+ 
+ 			/* if sensor pixel clock is not available */
+ 			/* set highest possible VFE clock rate */
+ 			if (min_rate == 0)
+ 				j = clock->nfreqs - 1;
+ 
+ 			rate = clk_round_rate(clock->clk, clock->freq[j]);
+ 			if (rate < 0) {
+ 				dev_err(dev, "clk round rate failed: %ld\n",
+ 					rate);
+ 				return -EINVAL;
+ 			}
+ 
+-			ret = clk_set_rate(clock->clk, rate);
++			ret = clk_set_rate_range(clock->clk, clock->freq[j], ULONG_MAX);
+ 			if (ret < 0) {
+ 				dev_err(dev, "clk set rate failed: %d\n", ret);
+ 				return ret;
+ 			}
+ 		}
+ 	}
+ 
+ 	return 0;
+ }
+ 
+ /*
+  * vfe_check_clock_rates - Check current clock rates on VFE module
+  * @vfe: VFE device
+  *
+  * Return 0 if current clock rates are suitable for a new pipeline
+  * or a negative error code otherwise
+  */
+ static int vfe_check_clock_rates(struct vfe_device *vfe)
+ {
+-	u64 pixel_clock[VFE_LINE_NUM_MAX];
+-	int i, j;
+-	int ret;
+-
+-	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++) {
+-		ret = camss_get_pixel_clock(&vfe->line[i].subdev.entity,
+-					    &pixel_clock[i]);
+-		if (ret)
+-			pixel_clock[i] = 0;
+-	}
++	u64 min_rate = vfe_get_min_clock_rate(vfe);
++	int i;
+ 
+ 	for (i = 0; i < vfe->nclocks; i++) {
+ 		struct camss_clock *clock = &vfe->clock[i];
+ 
+ 		if (vfe_match_clock_names(vfe, clock) && vfe_check_clock_levels(clock)) {
+-			u64 min_rate = 0;
++			u64 req_rate = min_rate;
+ 			unsigned long rate;
+ 
+-			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
+-				u32 tmp;
+-				u8 bpp;
+-
+-				if (j == VFE_LINE_PIX) {
+-					tmp = pixel_clock[j];
+-				} else {
+-					struct vfe_line *l = &vfe->line[j];
+-
+-					bpp = camss_format_get_bpp(l->formats,
+-								   l->nformats,
+-								   l->fmt[MSM_VFE_PAD_SINK].code);
+-					tmp = pixel_clock[j] * bpp / 64;
+-				}
+-
+-				if (min_rate < tmp)
+-					min_rate = tmp;
++			if (!vfe_match_core_clock_name(vfe, clock)) {
++				long max_rate;
++
++				/* A clock already at its highest rate cannot go higher */
++				max_rate = clk_round_rate(clock->clk,
++							  clock->freq[clock->nfreqs - 1]);
++				if (max_rate < 0)
++					return max_rate;
++
++				req_rate = min_t(u64, min_rate, max_rate);
+ 			}
+ 
+-			camss_add_clock_margin(&min_rate);
+-
+ 			rate = clk_get_rate(clock->clk);
+-			if (rate < min_rate)
++			if (rate < req_rate)
+ 				return -EBUSY;
+ 		}
+ 	}
+ 
+ 	return 0;
++}
++
++/*
++ * vfe_release_clock_rates - Release the minimum clock rates of VFE module
++ * @vfe: VFE device
++ *
++ * Drop the minimum rate requested by the VFE from each of its clocks and set
++ * the clock to its lowest level, or to the highest minimum rate still
++ * requested by the other users of the clock.
++ */
++static void vfe_release_clock_rates(struct vfe_device *vfe)
++{
++	int i;
++
++	for (i = 0; i < vfe->nclocks; i++) {
++		struct camss_clock *clock = &vfe->clock[i];
++		long rate;
++
++		if (!vfe_match_clock_names(vfe, clock) || !vfe_check_clock_levels(clock))
++			continue;
++
++		clk_drop_range(clock->clk);
++
++		/* Round first, so that the rate respects the other users' ranges */
++		rate = clk_round_rate(clock->clk, clock->freq[0]);
++		if (rate > 0)
++			clk_set_rate(clock->clk, rate);
++	}
+ }
+ 
+ /*
+  * vfe_get - Power up and reset VFE module
+  * @vfe: VFE Device
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+ int vfe_get(struct vfe_device *vfe)
+ {
+ 	int ret;
+ 
+ 	mutex_lock(&vfe->power_lock);
+ 
+ 	if (vfe->power_count == 0) {
+ 		ret = vfe->res->hw_ops->pm_domain_on(vfe);
+ 		if (ret < 0)
+ 			goto error_pm_domain;
+ 
+ 		ret = pm_runtime_resume_and_get(vfe->camss->dev);
+ 		if (ret < 0)
+ 			goto error_domain_off;
+ 
+ 		ret = vfe_set_clock_rates(vfe);
+ 		if (ret < 0)
+-			goto error_pm_runtime_get;
++			goto error_release_rates;
+ 
+ 		ret = camss_enable_clocks(vfe->nclocks, vfe->clock,
+ 					  vfe->camss->dev);
+ 		if (ret < 0)
+-			goto error_pm_runtime_get;
++			goto error_release_rates;
+ 
+ 		ret = vfe_reset(vfe);
+ 		if (ret < 0)
+ 			goto error_reset;
+ 
+ 		vfe_reset_output_maps(vfe);
+ 
+ 		vfe_init_outputs(vfe);
+ 
+ 		vfe->res->hw_ops->hw_version(vfe);
+ 	} else {
+ 		ret = vfe_check_clock_rates(vfe);
+ 		if (ret < 0)
+ 			goto error_pm_domain;
+ 	}
+ 	vfe->power_count++;
+ 
+ 	mutex_unlock(&vfe->power_lock);
+ 
+ 	return 0;
+ 
+ error_reset:
+ 	camss_disable_clocks(vfe->nclocks, vfe->clock);
+ 
+-error_pm_runtime_get:
++error_release_rates:
++	vfe_release_clock_rates(vfe);
++
+ 	pm_runtime_put_sync(vfe->camss->dev);
+ error_domain_off:
+ 	vfe->res->hw_ops->pm_domain_off(vfe);
+ 
+ error_pm_domain:
+ 	mutex_unlock(&vfe->power_lock);
+ 
+ 	return ret;
+ }
+ 
+ /*
+  * vfe_put - Power down VFE module
+  * @vfe: VFE Device
+  */
+ void vfe_put(struct vfe_device *vfe)
+ {
+ 	mutex_lock(&vfe->power_lock);
+ 
+ 	if (vfe->power_count == 0) {
+ 		dev_err(vfe->camss->dev, "vfe power off on power_count == 0\n");
+ 		goto exit;
+ 	} else if (vfe->power_count == 1) {
+ 		if (vfe->was_streaming) {
+ 			vfe->was_streaming = 0;
+ 			vfe->res->hw_ops->vfe_halt(vfe);
+ 		}
+ 		camss_disable_clocks(vfe->nclocks, vfe->clock);
++		vfe_release_clock_rates(vfe);
+ 		pm_runtime_put_sync(vfe->camss->dev);
+ 		vfe->res->hw_ops->pm_domain_off(vfe);
+ 	}
+ 
+ 	vfe->power_count--;
+ 
+ exit:
+ 	mutex_unlock(&vfe->power_lock);
+ }
+ 
+ /*
+  * vfe_flush_buffers - Return all vb2 buffers
+  * @vid: Video device structure
+  * @state: vb2 buffer state of the returned buffers
+  *
+  * Return all buffers to vb2. This includes queued pending buffers (still
+  * unused) and any buffers given to the hardware but again still not used.
+  *
+  * Return 0 on success or a negative error code otherwise
+  */
+ int vfe_flush_buffers(struct camss_video *vid,
+ 		      enum vb2_buffer_state state)
+ {
+ 	struct vfe_line *line = container_of(vid, struct vfe_line, video_out);
+ 	struct vfe_device *vfe = to_vfe(line);
+ 	struct vfe_output *output;
+ 	unsigned long flags;
+ 
+ 	output = &line->output;
+ 
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+ 
+ 	vfe_buf_flush_pending(output, state);
+ 
+ 	if (output->buf[0])
+ 		vb2_buffer_done(&output->buf[0]->vb.vb2_buf, state);
+ 
+ 	if (output->buf[1])
+ 		vb2_buffer_done(&output->buf[1]->vb.vb2_buf, state);
+ 
