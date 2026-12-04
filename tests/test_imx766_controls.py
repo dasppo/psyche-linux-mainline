@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Exercise IMX766 timing and fault paths without a sensor or a compiler."""
+"""Exercise IMX766 controls and streaming faults without a sensor or compiler."""
 
 from pathlib import Path
 import re
@@ -104,6 +104,102 @@ def update_registers(blanking, exposure, gain, errors=None):
             return number(expression, **values), writes
         raise AssertionError(f"Unsupported update statement {statement}")
     raise AssertionError("Update helper did not return")
+
+
+def stream_sequence(enable, errors=None, put_result=0):
+    """Interpret the stream callbacks, stubbing only external operations.
+
+    Assignments, guards, cleanup jumps and returns come from the C source.
+    Unsupported statements fail instead of silently skipping an operation.
+    """
+    errors = errors or {}
+    events = []
+    references = 0 if enable else 1
+    calls = {
+        "mutex_lock(&imx766->mutex)": "lock",
+        "mutex_unlock(&imx766->mutex)": "unlock",
+        "pm_runtime_resume_and_get(imx766->dev)": "resume",
+        "pm_runtime_put(imx766->dev)": "put",
+        "imx766_write_regs(imx766, imx766_init_regs, "
+        "ARRAY_SIZE(imx766_init_regs))": "init",
+        "imx766_write_regs(imx766, reg_list->regs, reg_list->num_of_regs)": "mode",
+        "__v4l2_ctrl_handler_setup(imx766->sd.ctrl_handler)": "controls",
+        "usleep_range(5000, 6000)": "delay",
+        "imx766_write_reg(imx766, IMX766_REG_MODE_SELECT, "
+        "1, IMX766_MODE_STREAMING)": "stream_on",
+        "imx766_write_reg(imx766, IMX766_REG_MODE_SELECT, "
+        "1, IMX766_MODE_STANDBY)": "standby",
+    }
+    helpers = {
+        "imx766_start_streaming(imx766)": "imx766_start_streaming",
+        "imx766_stop_streaming(imx766)": "imx766_stop_streaming",
+    }
+
+    def execute(name):
+        nonlocal references
+        code = body(name)
+        if name == "imx766_set_stream":
+            branches = re.fullmatch(r"(.*?)if \(enable\) \{ (.*?) \} "
+                                    r"else \{ (.*?) \} (.*)", code)
+            if branches is None:
+                raise AssertionError("Missing stream enable/disable branches")
+            code = branches[1] + (branches[2] if enable else branches[3]) + branches[4]
+        # These blocks only log a failure before returning the same error.
+        code = re.sub(r"if \(ret\) \{ dev_err\([^;]*\); return ret; \}",
+                      "if (ret) return ret;", code)
+        statements = [item.strip() for item in code.split(";") if item.strip()]
+        labels = {}
+        for index, statement in enumerate(statements):
+            label = re.match(r"(\w+):\s*(.*)", statement)
+            if label:
+                labels[label[1]] = index
+                statements[index] = label[2]
+        values = {}
+        index = 0
+        while index < len(statements):
+            statement = statements[index]
+            index += 1
+            if statement in ("struct imx766 *imx766 = to_imx766(sd)", "int ret",
+                             "const struct imx766_reg_list *reg_list = "
+                             "&imx766->cur_mode->reg_list"):
+                continue
+            guard = re.fullmatch(r"if \(ret\) (.*)", statement)
+            if guard:
+                if not values["ret"]:
+                    continue
+                statement = guard[1]
+            jump = re.fullmatch(r"goto (\w+)", statement)
+            if jump:
+                index = labels[jump[1]]
+                continue
+            assignment = re.fullmatch(r"(?:int )?ret = (.*)", statement)
+            result = re.fullmatch(r"return (.*)", statement)
+            operation = assignment or result
+            expression = operation[1] if operation else statement
+            if expression == "ret":
+                value = values["ret"]
+            elif re.fullmatch(r"-?\d+", expression):
+                value = int(expression)
+            elif expression in helpers:
+                value = execute(helpers[expression])
+            elif expression in calls:
+                event = calls[expression]
+                events.append(event)
+                value = put_result if event == "put" else errors.get(event, 0)
+                if event == "resume" and value == 0:
+                    references += 1
+                elif event == "put":
+                    references -= 1
+            else:
+                raise AssertionError(f"Unsupported stream statement {statement}")
+            if assignment:
+                values["ret"] = value
+            elif result:
+                return value
+        raise AssertionError(f"Stream helper {name} did not return")
+
+    ret = execute("imx766_set_stream")
+    return ret, events, references
 
 
 class ControlSequence:
@@ -392,6 +488,38 @@ class IMX766ControlsTests(unittest.TestCase):
             self.assertEqual(ret, 0)
             self.assertEqual(writes[1:4], [(0x0340, 2, 3072 + blanking),
                                           (0x0202, 2, exposure), (0x0204, 2, gain)])
+
+
+class IMX766StreamTests(unittest.TestCase):
+    def test_stop_returns_standby_result_and_always_puts_once(self):
+        for standby_result in (0, -5, -121):
+            for put_result in (0, 1, -22):
+                with self.subTest(standby=standby_result, put=put_result):
+                    ret, events, references = stream_sequence(
+                        False, {"standby": standby_result}, put_result)
+                    self.assertEqual(events, ["lock", "standby", "put", "unlock"])
+                    self.assertEqual(references, 0)
+                    self.assertEqual(ret, standby_result)
+
+    def test_start_success_keeps_its_pm_reference(self):
+        ret, events, references = stream_sequence(True)
+        self.assertEqual(ret, 0)
+        self.assertEqual(events, ["lock", "resume", "init", "mode", "controls",
+                                  "delay", "stream_on", "unlock"])
+        self.assertEqual(references, 1)
+
+    def test_start_failures_return_the_error_and_release_only_held_references(self):
+        success = ["lock", "resume", "init", "mode", "controls", "delay", "stream_on"]
+        for stage, error in (("resume", -22), ("init", -5), ("mode", -121),
+                             ("controls", -32), ("stream_on", -110)):
+            with self.subTest(stage=stage):
+                ret, events, references = stream_sequence(True, {stage: error}, -16)
+                expected = success[:success.index(stage) + 1]
+                if stage != "resume":
+                    expected.append("put")
+                self.assertEqual(events, expected + ["unlock"])
+                self.assertEqual(references, 0)
+                self.assertEqual(ret, error)
 
 
 if __name__ == "__main__":

@@ -767,11 +767,11 @@ static int imx766_set_stream(struct v4l2_subdev *sd, int enable)
 		if (ret)
 			goto err_power_off;
 	} else {
-		imx766_stop_streaming(imx766);
+		ret = imx766_stop_streaming(imx766);
 		pm_runtime_put(imx766->dev);
 	}
 	mutex_unlock(&imx766->mutex);
-	return 0;
+	return ret;
 
 err_power_off:
 	pm_runtime_put(imx766->dev);

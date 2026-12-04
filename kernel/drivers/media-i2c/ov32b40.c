@@ -2953,11 +2953,12 @@ static int ov32b40_set_stream(struct v4l2_subdev *sd, int enable)
 		if (ret)
 			goto err_pm;
 	} else {
-		ov32b40_write_reg(s, SENSOR_REG_MODE_SELECT, 1, SENSOR_MODE_STANDBY);
+		ret = ov32b40_write_reg(s, SENSOR_REG_MODE_SELECT, 1,
+					SENSOR_MODE_STANDBY);
 		pm_runtime_put(s->dev);
 	}
 	mutex_unlock(&s->mutex);
-	return 0;
+	return ret;
 
 err_pm:
 	pm_runtime_put(s->dev);

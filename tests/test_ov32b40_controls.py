@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Check OV32B40 timing controls without a sensor or a compiler."""
+"""Check OV32B40 controls and streaming faults without a sensor or compiler."""
 
 from pathlib import Path
 import re
@@ -61,6 +61,82 @@ def evaluate(expression, **values):
     if not re.fullmatch(r"[\d\s+()\-]+", expression):
         raise AssertionError(f"Unexpected timing expression {expression}")
     return eval(expression, {"__builtins__": {}}, {})
+
+
+def stream_sequence(enable, errors=None, put_result=0):
+    """Interpret the stream callback, stubbing only external operations.
+
+    Assignments, guards, cleanup jumps and returns come from the C source.
+    Unsupported statements fail instead of silently skipping an operation.
+    """
+    errors = errors or {}
+    events = []
+    references = 0 if enable else 1
+    calls = {
+        "mutex_lock(&s->mutex)": "lock",
+        "mutex_unlock(&s->mutex)": "unlock",
+        "pm_runtime_resume_and_get(s->dev)": "resume",
+        "pm_runtime_put(s->dev)": "put",
+        "ov32b40_write_regs(s, ov32b40_init_regs, "
+        "ARRAY_SIZE(ov32b40_init_regs))": "init",
+        "usleep_range(2000, 3000)": "delay",
+        "ov32b40_write_regs(s, s->cur_mode->regs, s->cur_mode->num_regs)": "mode",
+        "__v4l2_ctrl_handler_setup(s->sd.ctrl_handler)": "controls",
+        "ov32b40_write_reg(s, SENSOR_REG_MODE_SELECT, 1, SENSOR_MODE_STREAMING)": "stream_on",
+        "ov32b40_write_reg(s, SENSOR_REG_MODE_SELECT, 1, SENSOR_MODE_STANDBY)": "standby",
+    }
+    code = body("ov32b40_set_stream")
+    branches = re.fullmatch(r"(.*?)if \(enable\) \{ (.*?) \} "
+                            r"else \{ (.*?) \} (.*)", code)
+    if branches is None:
+        raise AssertionError("Missing stream enable/disable branches")
+    code = branches[1] + (branches[2] if enable else branches[3]) + branches[4]
+    statements = [item.strip() for item in code.split(";") if item.strip()]
+    labels = {}
+    for index, statement in enumerate(statements):
+        label = re.match(r"(\w+):\s*(.*)", statement)
+        if label:
+            labels[label[1]] = index
+            statements[index] = label[2]
+    values = {}
+    index = 0
+    while index < len(statements):
+        statement = statements[index]
+        index += 1
+        if statement == "struct ov32b40 *s = to_ov32b40(sd)":
+            continue
+        guard = re.fullmatch(r"if \(ret\) (.*)", statement)
+        if guard:
+            if not values["ret"]:
+                continue
+            statement = guard[1]
+        jump = re.fullmatch(r"goto (\w+)", statement)
+        if jump:
+            index = labels[jump[1]]
+            continue
+        assignment = re.fullmatch(r"(?:int )?ret = (.*)", statement)
+        result = re.fullmatch(r"return (.*)", statement)
+        operation = assignment or result
+        expression = operation[1] if operation else statement
+        if expression == "ret":
+            value = values["ret"]
+        elif re.fullmatch(r"-?\d+", expression):
+            value = int(expression)
+        elif expression in calls:
+            event = calls[expression]
+            events.append(event)
+            value = put_result if event == "put" else errors.get(event, 0)
+            if event == "resume" and value == 0:
+                references += 1
+            elif event == "put":
+                references -= 1
+        else:
+            raise AssertionError(f"Unsupported stream statement {statement}")
+        if assignment:
+            values["ret"] = value
+        elif result:
+            return value, events, references
+    raise AssertionError("Stream callback did not return")
 
 
 class ControlSequence:
@@ -323,6 +399,38 @@ class OV32B40ControlsTests(unittest.TestCase):
         self.assertIn("s->ctrl_handler.lock = &s->mutex;", body("ov32b40_probe"))
         self.assertRegex(C_SOURCE, r"ov32b40_ctrl_ops\s*=\s*\{\s*"
                                    r"\.s_ctrl\s*=\s*ov32b40_set_ctrl,")
+
+
+class OV32B40StreamTests(unittest.TestCase):
+    def test_stop_returns_standby_result_and_always_puts_once(self):
+        for standby_result in (0, -5, -121):
+            for put_result in (0, 1, -22):
+                with self.subTest(standby=standby_result, put=put_result):
+                    ret, events, references = stream_sequence(
+                        False, {"standby": standby_result}, put_result)
+                    self.assertEqual(events, ["lock", "standby", "put", "unlock"])
+                    self.assertEqual(references, 0)
+                    self.assertEqual(ret, standby_result)
+
+    def test_start_success_keeps_its_pm_reference(self):
+        ret, events, references = stream_sequence(True)
+        self.assertEqual(ret, 0)
+        self.assertEqual(events, ["lock", "resume", "init", "delay", "mode",
+                                  "controls", "stream_on", "unlock"])
+        self.assertEqual(references, 1)
+
+    def test_start_failures_return_the_error_and_release_only_held_references(self):
+        success = ["lock", "resume", "init", "delay", "mode", "controls", "stream_on"]
+        for stage, error in (("resume", -22), ("init", -5), ("mode", -121),
+                             ("controls", -32), ("stream_on", -110)):
+            with self.subTest(stage=stage):
+                ret, events, references = stream_sequence(True, {stage: error}, -16)
+                expected = success[:success.index(stage) + 1]
+                if stage != "resume":
+                    expected.append("put")
+                self.assertEqual(events, expected + ["unlock"])
+                self.assertEqual(references, 0)
+                self.assertEqual(ret, error)
 
 
 if __name__ == "__main__":
