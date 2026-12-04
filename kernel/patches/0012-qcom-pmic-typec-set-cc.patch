@@ -1,0 +1,115 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+usb: typec: qcom-pmic: apply the requested CC termination
+
+Program the power-role and Try-mode fields when setting CC so that
+Open disables the port, Rd selects sink-only mode, and Rp selects
+source-only mode after its current has been configured. Report register
+errors before publishing the requested CC state or using diagnostic
+values that were not initialized.
+
+---
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -457,87 +457,98 @@
+ 
+ static int qcom_pmic_typec_port_set_cc(struct tcpc_dev *tcpc,
+ 				       enum typec_cc_status cc)
+ {
+ 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+ 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+ 	struct device *dev = pmic_typec_port->dev;
+ 	unsigned int mode, currsrc;
+ 	unsigned int misc;
+ 	unsigned long flags;
+ 	int ret;
+ 
+ 	spin_lock_irqsave(&pmic_typec_port->lock, flags);
+ 
+ 	ret = regmap_read(pmic_typec_port->regmap,
+ 			  pmic_typec_port->base + TYPEC_MISC_STATUS_REG,
+ 			  &misc);
+ 	if (ret)
+ 		goto done;
+ 
+ 	mode = EN_SRC_ONLY;
+ 
+ 	switch (cc) {
+ 	case TYPEC_CC_OPEN:
++		mode = TYPEC_DISABLE_CMD;
+ 		currsrc = TYPEC_SRC_RP_SEL_80UA;
+ 		break;
+ 	case TYPEC_CC_RP_DEF:
+ 		currsrc = TYPEC_SRC_RP_SEL_80UA;
+ 		break;
+ 	case TYPEC_CC_RP_1_5:
+ 		currsrc = TYPEC_SRC_RP_SEL_180UA;
+ 		break;
+ 	case TYPEC_CC_RP_3_0:
+ 		currsrc = TYPEC_SRC_RP_SEL_330UA;
+ 		break;
+ 	case TYPEC_CC_RD:
+ 		currsrc = TYPEC_SRC_RP_SEL_80UA;
+ 		mode = EN_SNK_ONLY;
+ 		break;
+ 	default:
+ 		dev_warn(dev, "unexpected set_cc %d\n", cc);
+ 		ret = -EINVAL;
+ 		goto done;
+ 	}
+ 
+ 	if (mode == EN_SRC_ONLY) {
+ 		ret = regmap_write(pmic_typec_port->regmap,
+ 				   pmic_typec_port->base + TYPEC_CURRSRC_CFG_REG,
+ 				   currsrc);
+ 		if (ret)
+ 			goto done;
+ 	}
+ 
++	ret = regmap_update_bits(pmic_typec_port->regmap,
++				 pmic_typec_port->base + TYPEC_MODE_CFG_REG,
++				 TYPEC_POWER_ROLE_CMD_MASK | TYPEC_TRY_MODE_MASK,
++				 mode);
++	if (ret)
++		goto done;
++
+ 	pmic_typec_port->cc = cc;
+ 	qcom_pmic_set_cc_debounce(pmic_typec_port);
+ 	ret = 0;
+ 
+ done:
+ 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
+ 
+-	dev_dbg(dev, "set_cc: currsrc=%x %s mode %s debounce %d attached %d cc=%s\n",
++	if (ret)
++		return ret;
++
++	dev_dbg(dev, "set_cc: currsrc=%x %s mode 0x%x debounce %d attached %d cc=%s\n",
+ 		currsrc, rp_sel_to_name(currsrc),
+-		mode == EN_SRC_ONLY ? "EN_SRC_ONLY" : "EN_SNK_ONLY",
++		mode,
+ 		pmic_typec_port->debouncing_cc, !!(misc & CC_ATTACHED),
+ 		misc_to_cc(misc));
+ 
+ 	return ret;
+ }
+ 
+ static int qcom_pmic_typec_port_set_polarity(struct tcpc_dev *tcpc,
+ 					     enum typec_cc_polarity pol)
+ {
+ 	/* Polarity is set separately by phy-qcom-qmp.c */
+ 	return 0;
+ }
+ 
+ static int qcom_pmic_typec_port_set_vconn(struct tcpc_dev *tcpc, bool on)
+ {
+ 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+ 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+ 	struct device *dev = pmic_typec_port->dev;
+ 	unsigned int orientation, misc, mask, value;
+ 	unsigned long flags;
+ 	int ret;
+ 
+ 	spin_lock_irqsave(&pmic_typec_port->lock, flags);
+ 

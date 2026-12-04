@@ -22,6 +22,7 @@ class MainlineContract(unittest.TestCase):
                          ["cmdline.fragment", "psyche-diag.fragment", "psyche.fragment"])
         makefile = (ROOT / "Makefile").read_text()
         self.assertEqual(makefile.count('$(KBUILD) Image modules'), 1)
+        self.assertEqual(set(PATCHES), {path.name for path in (ROOT / "kernel/patches").glob("*.patch")})
 
     def test_dsi_runtime_commands_preserve_link_clocks(self):
         name = "0011-drm-msm-dsi-stabilize-link-clocks.patch"

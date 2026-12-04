@@ -23,6 +23,10 @@ PATCHES = (
     "0009-mhi-diagnostic-tracing.patch",
     "0010-mhi-refined-startup-diagnostics.patch",
     "0011-drm-msm-dsi-stabilize-link-clocks.patch",
+    "0012-qcom-pmic-typec-set-cc.patch",
+    "0013-qcom-pmic-typec-drain-work.patch",
+    "0014-usb-dwc3-qcom-legacy-add-shutdown.patch",
+    "0015-usb-typec-qcom-pmic-typec-add-shutdown.patch",
 )
 
 

@@ -1,0 +1,48 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+usb: typec: qcom-pmic: drain work during stop and probe failure
+
+Stop PD PHY IRQs before draining reset_work and shutting down the PHY.
+Disable CC debounce work during port stop so TCPM callbacks cannot queue
+it again while the worker is being destroyed. Also drain debounce work
+when port_start fails before its IRQs have been enabled.
+
+Based on upstream Linux fixes by Fan Wu.
+
+---
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+@@ -541,8 +541,10 @@ static void qcom_pmic_typec_pdphy_stop(struct pmic_typec *tcpm)
+ 	int i;
+ 
+ 	for (i = 0; i < pmic_typec_pdphy->nr_irqs; i++)
+ 		disable_irq(pmic_typec_pdphy->irq_data[i].irq);
++
++	cancel_work_sync(&pmic_typec_pdphy->reset_work);
+ 
+ 	qcom_pmic_typec_pdphy_reset_on(pmic_typec_pdphy);
+ 
+ 	regulator_disable(pmic_typec_pdphy->vdd_pdphy);
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -694,6 +694,9 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
+ 		enable_irq(pmic_typec_port->irq_data[i].irq);
+ 
+ done:
++	if (ret)
++		disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
++
+ 	return ret;
+ }
+ 
+@@ -704,6 +707,8 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
+ 
+ 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
+ 		disable_irq(pmic_typec_port->irq_data[i].irq);
++
++	disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
+ }
+ 
+ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
