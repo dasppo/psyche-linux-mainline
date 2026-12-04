@@ -2809,6 +2809,7 @@ static int ov32b40_write_regs(struct ov32b40 *s, const struct ov32b40_reg *regs,
 static int ov32b40_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct ov32b40 *s = container_of(ctrl->handler, struct ov32b40, ctrl_handler);
+	s64 old_exposure_max = s->exp_ctrl->maximum;
 	s64 exposure_max;
 	int ret;
 
@@ -2818,12 +2819,12 @@ static int ov32b40_set_ctrl(struct v4l2_ctrl *ctrl)
 					       exposure_max, s->exp_ctrl->step,
 					       s->exp_ctrl->default_value);
 		if (ret)
-			return ret;
+			goto out;
 	}
 
 	ret = pm_runtime_get_if_in_use(s->dev);
 	if (ret <= 0)
-		return ret;
+		goto out;
 
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE:
@@ -2841,6 +2842,11 @@ static int ov32b40_set_ctrl(struct v4l2_ctrl *ctrl)
 	}
 
 	pm_runtime_put(s->dev);
+out:
+	if (ret && ctrl->id == V4L2_CID_VBLANK)
+		__v4l2_ctrl_modify_range(s->exp_ctrl, s->exp_ctrl->minimum,
+					 old_exposure_max, s->exp_ctrl->step,
+					 s->exp_ctrl->default_value);
 	return ret;
 }
 

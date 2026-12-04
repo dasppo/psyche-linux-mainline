@@ -63,6 +63,88 @@ def evaluate(expression, **values):
     return eval(expression, {"__builtins__": {}}, {})
 
 
+class ControlSequence:
+    """Model scalar V4L2 commits, using the callback's timing expressions.
+
+    Range changes take effect before a dependent exposure callback. Failed
+    callbacks leave the accepted value intact. The source checks below bind
+    every early exit and the shared cleanup to this failure-order model.
+    """
+
+    def __init__(self, blanking=192, exposure=768):
+        self.control = body("ov32b40_set_ctrl")
+        self.current = {"vblank": blanking, "exposure": exposure, "gain": 16}
+        self.pending = self.current.copy()
+        self.maximum = mode_value("height") + blanking - constant("SENSOR_EXP_MARGIN")
+        saved = re.search(r"s64 old_exposure_max = ([^;]+);", self.control)
+        forward = re.search(r"exposure_max = ([^;]+); ret = __v4l2_ctrl_modify_range",
+                            self.control)
+        restore = re.search(r"out: if \(ret && ctrl->id == V4L2_CID_VBLANK\) "
+                            r"__v4l2_ctrl_modify_range\(s->exp_ctrl, s->exp_ctrl->minimum, "
+                            r"([^,]+), s->exp_ctrl->step, s->exp_ctrl->default_value\); "
+                            r"return ret;$", self.control)
+        if saved is None or forward is None or restore is None:
+            raise AssertionError("Missing exposure range save or shared rollback")
+        self.saved_maximum = saved[1]
+        self.forward_maximum = forward[1]
+        self.restore_maximum = restore[1]
+        self.events = []
+        self.references = 0
+        self.pm_results = iter(())
+        self.write_errors = iter(())
+
+    def set(self, name, value, pm_results=(), write_errors=()):
+        self.pm_results = iter(pm_results)
+        self.write_errors = iter(write_errors)
+        return self._set(name, value)
+
+    def _set(self, name, value):
+        if name == "exposure":
+            value = max(constant("SENSOR_EXP_MIN"), min(value, self.maximum))
+        self.pending[name] = value
+        if value == self.current[name]:
+            return 0
+        ret = self._callback(name)
+        if not ret:
+            self.current[name] = value
+        return ret
+
+    def _modify_range(self, maximum):
+        self.events.append(("range", maximum))
+        self.maximum = maximum
+        return self._set("exposure", self.current["exposure"])
+
+    def _callback(self, name):
+        values = {"s->exp_ctrl->maximum": self.maximum,
+                  "s->cur_mode->height": mode_value("height"),
+                  "ctrl->val": self.pending[name]}
+        old_maximum = evaluate(self.saved_maximum, **values)
+        ret = 0
+        if name == "vblank":
+            ret = self._modify_range(evaluate(self.forward_maximum, **values))
+        if not ret:
+            ret = next(self.pm_results, 1)
+            self.events.append(("pm", name, ret))
+            if ret > 0:
+                self.references += 1
+                label = {"vblank": "VBLANK", "exposure": "EXPOSURE",
+                         "gain": "ANALOGUE_GAIN"}[name]
+                write = re.search(r"case V4L2_CID_" + label +
+                                  r": ret = ov32b40_write_reg\(s, ([^;]+)\); break;",
+                                  self.control)
+                if write is None:
+                    raise AssertionError(f"Missing register update for {name}")
+                arguments = [evaluate(value.strip(), **values)
+                             for value in write[1].split(",")]
+                ret = next(self.write_errors, 0)
+                self.events.append(("write", name, *arguments, ret))
+                self.references -= 1
+                self.events.append(("put", name))
+        if ret and name == "vblank":
+            self._modify_range(evaluate(self.restore_maximum, old_exposure_max=old_maximum))
+        return ret
+
+
 class OV32B40ControlsTests(unittest.TestCase):
     def test_default_timing_matches_the_existing_mode_registers(self):
         self.assertEqual((mode_value("width"), mode_value("height")), (3264, 2448))
@@ -112,7 +194,7 @@ class OV32B40ControlsTests(unittest.TestCase):
                                r"ret = __v4l2_ctrl_modify_range\(s->exp_ctrl, "
                                r"s->exp_ctrl->minimum, exposure_max, s->exp_ctrl->step, "
                                r"s->exp_ctrl->default_value\); "
-                               r"if \(ret\) return ret; \}", control)
+                               r"if \(ret\) goto out; \}", control)
         self.assertIsNotNone(dependency)
         pm = control.index("ret = pm_runtime_get_if_in_use(s->dev);")
         self.assertLess(dependency.end(), pm)
@@ -136,11 +218,97 @@ class OV32B40ControlsTests(unittest.TestCase):
     def test_pm_errors_do_not_access_registers_or_drop_an_unheld_reference(self):
         control = body("ov32b40_set_ctrl")
         self.assertRegex(control, r"ret = pm_runtime_get_if_in_use\(s->dev\); "
-                                  r"if \(ret <= 0\) return ret; switch \(ctrl->id\)")
+                                  r"if \(ret <= 0\) goto out; switch \(ctrl->id\)")
         self.assertEqual(control.count("pm_runtime_get_if_in_use("), 1)
         self.assertEqual(control.count("pm_runtime_put("), 1)
-        self.assertTrue(control.endswith("pm_runtime_put(s->dev); return ret;"))
+        self.assertIn("pm_runtime_put(s->dev); out:", control)
+        self.assertEqual(control.count("return ret;"), 1)
         self.assertIn("default: ret = -EINVAL;", control)
+
+    def test_every_failure_restores_the_saved_limit_without_replacing_the_error(self):
+        control = body("ov32b40_set_ctrl")
+        self.assertIn("s64 old_exposure_max = s->exp_ctrl->maximum;", control)
+        saved = control.index("s64 old_exposure_max = s->exp_ctrl->maximum;")
+        changed = control.index("ret = __v4l2_ctrl_modify_range(")
+        self.assertLess(saved, changed)
+        self.assertRegex(control, r"out: if \(ret && ctrl->id == V4L2_CID_VBLANK\) "
+                                  r"__v4l2_ctrl_modify_range\(s->exp_ctrl, "
+                                  r"s->exp_ctrl->minimum, old_exposure_max, "
+                                  r"s->exp_ctrl->step, s->exp_ctrl->default_value\); "
+                                  r"return ret;$")
+
+    def test_failed_extension_cannot_enable_exposure_above_the_accepted_frame(self):
+        for pm_results, write_errors, error in (((-22,), (), -22),
+                                                ((1,), (-5,), -5)):
+            with self.subTest(pm_results=pm_results, write_errors=write_errors):
+                controls = ControlSequence()
+                self.assertEqual(controls.set("vblank", 1000, pm_results, write_errors), error)
+                self.assertEqual(controls.current["vblank"], 192)
+                self.assertEqual(controls.maximum, 2624)
+                self.assertEqual(controls.events[0], ("range", 3432))
+                self.assertEqual(controls.events[-1], ("range", 2624))
+                self.assertEqual(controls.references, 0)
+                self.assertEqual(sum(event[0] == "put" for event in controls.events),
+                                 int(pm_results[0] > 0))
+                self.assertEqual(controls.set("exposure", 3000), 0)
+                self.assertEqual(controls.current["exposure"], 2624)
+                self.assertIn(("write", "exposure", 0x3501, 2, 2624, 0), controls.events)
+
+    def test_failed_dependent_exposure_restores_the_range_before_vts_is_attempted(self):
+        for pm_results, write_errors, error in (((-22,), (), -22),
+                                                ((1,), (-5,), -5)):
+            with self.subTest(pm_results=pm_results, write_errors=write_errors):
+                controls = ControlSequence(blanking=1000, exposure=3300)
+                self.assertEqual(controls.set("vblank", 192, pm_results, write_errors), error)
+                self.assertEqual(controls.current["vblank"], 1000)
+                self.assertEqual(controls.current["exposure"], 3300)
+                self.assertEqual(controls.maximum, 3432)
+                expected = [("range", 2624), ("pm", "exposure", pm_results[0])]
+                if pm_results[0] > 0:
+                    expected += [("write", "exposure", 0x3501, 2, 2624, error),
+                                 ("put", "exposure")]
+                self.assertEqual(controls.events, expected + [("range", 3432)])
+                self.assertEqual(controls.references, 0)
+
+    def test_later_vblank_failure_preserves_the_successful_exposure_clamp(self):
+        for pm_results, write_errors, error in (((1, -22), (0,), -22),
+                                                ((1, 1), (0, -5), -5)):
+            with self.subTest(pm_results=pm_results, write_errors=write_errors):
+                controls = ControlSequence(blanking=1000, exposure=3300)
+                self.assertEqual(controls.set("vblank", 192, pm_results, write_errors), error)
+                self.assertEqual(controls.current["vblank"], 1000)
+                self.assertEqual(controls.current["exposure"], 2624)
+                self.assertEqual(controls.maximum, 3432)
+                self.assertEqual(controls.events[1:4], [("pm", "exposure", 1),
+                                                      ("write", "exposure", 0x3501, 2, 2624, 0),
+                                                      ("put", "exposure")])
+                self.assertEqual(controls.events[-1], ("range", 3432))
+                self.assertEqual(controls.references, 0)
+
+    def test_suspended_success_keeps_the_new_range_and_cached_controls(self):
+        for previous, requested, exposure in ((192, 1000, 768), (1000, 192, 3300)):
+            with self.subTest(previous=previous, requested=requested):
+                controls = ControlSequence(previous, exposure)
+                self.assertEqual(controls.set("vblank", requested, (0, 0)), 0)
+                maximum = 2448 + requested - 16
+                self.assertEqual(controls.maximum, maximum)
+                self.assertEqual(controls.current["vblank"], requested)
+                self.assertEqual(controls.current["exposure"], min(exposure, maximum))
+                self.assertFalse(any(event[0] in ("write", "put") for event in controls.events))
+                controls.pm_results = iter((1,))
+                self.assertEqual(controls._callback("vblank"), 0)
+                self.assertIn(("write", "vblank", 0x380e, 2, 2448 + requested, 0),
+                              controls.events)
+                self.assertEqual(controls.references, 0)
+
+    def test_unrelated_control_errors_do_not_restore_the_exposure_range(self):
+        for name, value in (("exposure", 1600), ("gain", 32)):
+            with self.subTest(name=name):
+                controls = ControlSequence()
+                self.assertEqual(controls.set(name, value, (1,), (-5,)), -5)
+                self.assertEqual(controls.maximum, 2624)
+                self.assertFalse(any(event[0] == "range" for event in controls.events))
+                self.assertEqual(controls.references, 0)
 
     def test_cached_controls_are_replayed_before_enabling_the_stream(self):
         stream = body("ov32b40_set_stream")
