@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Request an orderly reboot, optionally returning to the bootloader."""
 import argparse
+import errno
 import fcntl
 import os
 from pathlib import Path
@@ -66,6 +67,7 @@ def finish(directory):
     expected = (BOOT_ID.read_text().strip() + "\nbootloader\n").encode()
     if reason != expected:
         raise ValueError("Discarded an invalid or stale bootloader request")
+    # Failure returns to init's ordinary reboot after consuming the request.
     unbind_usb_controllers()
     os.execv(RAW_REBOOT, [RAW_REBOOT, "bootloader"])
 
@@ -82,24 +84,41 @@ def unbind_usb_controllers():
     import time
 
     unbound = False
+    errors = []
     for driver_dir in DWC3_QCOM_DRIVERS:
         unbind_path = driver_dir / "unbind"
-        if not unbind_path.exists():
-            continue
         try:
             entries = sorted(driver_dir.iterdir())
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            errors.append(f"Cannot enumerate USB driver {driver_dir}: {error}")
             continue
         for entry in entries:
-            if entry.name == "module" or not entry.is_symlink():
+            if entry.name == "module":
                 continue
             try:
-                unbind_path.write_text(entry.name)
+                metadata = entry.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                errors.append(f"Cannot inspect USB binding {entry}: {error}")
+                continue
+            if not stat.S_ISLNK(metadata.st_mode):
+                continue
+            try:
+                unbind_path.stat()
+                if unbind_path.write_text(entry.name) != len(entry.name):
+                    raise OSError(errno.EIO, "Incomplete USB controller unbind write",
+                                  str(unbind_path))
                 unbound = True
-            except OSError:
-                pass
+            except OSError as error:
+                errors.append(f"Cannot unbind USB controller {entry}: {error}")
     if unbound and USB_UNBIND_SETTLE_SECONDS > 0:
         time.sleep(USB_UNBIND_SETTLE_SECONDS)
+    if errors:
+        raise ValueError("USB controller teardown failed, leaving ordinary reboot to init\n"
+                         + "\n".join(errors))
 
 
 def request_reboot(directory, bootloader):
