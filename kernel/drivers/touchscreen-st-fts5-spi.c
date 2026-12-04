@@ -109,10 +109,16 @@ static void st_fts5_set_irq(struct st_fts5_ts *ts, bool enable)
 	if (enable == ts->irq_enabled)
 		return;
 
+	/*
+	 * Callers hold ts->lock, which the IRQ thread also needs. A pending
+	 * thread checks powered after acquiring it, so mask without waiting.
+	 * Managed IRQ teardown drains the thread before input, buffers and ts
+	 * are released.
+	 */
 	if (enable)
 		enable_irq(ts->irq);
 	else
-		disable_irq(ts->irq);
+		disable_irq_nosync(ts->irq);
 
 	ts->irq_enabled = enable;
 }
