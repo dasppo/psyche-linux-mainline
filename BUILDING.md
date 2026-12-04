@@ -243,6 +243,20 @@ Server diagnostics are in `~/.local/state/psyche-krdp/server.log`. The portal
 requires `/usr/share/glib-2.0/schemas/gschemas.compiled`, generated during image
 assembly because cross-architecture APK installation skips package triggers.
 
+## Orderly reboot
+
+Run `/usr/local/sbin/reboot-bootloader bootloader` as root to request a
+bootloader reboot. The wrapper records a private request for the current
+boot and signals BusyBox init through `/sbin/reboot`. The installed reboot
+actions run OpenRC shutdown before consuming the request, unbinding bound
+Qualcomm DWC3 USB controllers so Type-C/PHY state tears down cleanly, and
+calling the bundle's raw reboot helper. This requires Alpine BusyBox's
+separate reboot action support.
+
+Calling the wrapper without an argument requests a normal reboot. Poweroff
+uses the configured shutdown action. The RAM rescue uses the bundle's raw
+helper directly because its init has no service manager.
+
 ## Boot success confirmation
 
 The rootfs includes a B-slot confirmation service. Deployments supply a private

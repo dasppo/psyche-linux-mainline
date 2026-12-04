@@ -271,6 +271,8 @@ install -D -m 0755 "$overlays/boot/usr/local/sbin/psyche-boot-success" \
     "$rootfs/usr/local/sbin/psyche-boot-success"
 install -D -m 0755 "$overlays/boot/etc/init.d/psyche-boot-success" \
     "$rootfs/etc/init.d/psyche-boot-success"
+install -D -m 0755 "$overlays/boot/usr/local/sbin/reboot-bootloader" \
+    "$rootfs/usr/local/sbin/reboot-bootloader"
 if [[ -n ${PSYCHE_BOOT_SUCCESS_CONFIG:-} ]]; then
     require_file "$PSYCHE_BOOT_SUCCESS_CONFIG"
     install -D -m 0600 "$PSYCHE_BOOT_SUCCESS_CONFIG" "$rootfs/etc/psyche-boot-success.json"
@@ -291,7 +293,7 @@ if (( preflight )); then
 fi
 test ! -e "$rootfs/lib/modules"
 cp -a -- "$bundle/modules/lib/modules" "$rootfs/lib/"
-install -m 0755 "$bundle/reboot-bootloader" "$rootfs/usr/local/sbin/reboot-bootloader"
+install -D -m 0755 "$bundle/reboot-bootloader" "$rootfs/usr/local/libexec/psyche-reboot-raw"
 printf '%s\n' "$build_id" > "$rootfs/etc/psyche-kernel-build-id"
 
 install -m 0644 "$root/nura_pmaports/audio/ucm2/Xiaomi/psyche/"{psyche,HiFi}.conf \
@@ -457,6 +459,8 @@ tty1::respawn:/sbin/getty 38400 tty1
 ttyMSM0::respawn:/sbin/getty -L 115200 ttyMSM0 vt100
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/sbin/openrc shutdown
+::reboot:/sbin/openrc shutdown
+::reboot:/usr/local/sbin/reboot-bootloader --finish
 INITTAB
 
 mkdir -p "$ROOTFS/etc/network"

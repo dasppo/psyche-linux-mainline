@@ -70,6 +70,9 @@ def audit(image, bundle, hardware):
             (ROOT / "nura_pmaports/rootfs/boot/usr/local/sbin/psyche-boot-success", b"0755"),
         "/etc/init.d/psyche-boot-success":
             (ROOT / "nura_pmaports/rootfs/boot/etc/init.d/psyche-boot-success", b"0755"),
+        "/usr/local/sbin/reboot-bootloader":
+            (ROOT / "nura_pmaports/rootfs/boot/usr/local/sbin/reboot-bootloader", b"0755"),
+        "/usr/local/libexec/psyche-reboot-raw": (bundle / "reboot-bootloader", b"0755"),
     }
     for installed, (source, mode) in boot_files.items():
         require(read("cat", installed) == source.read_bytes(), "Boot confirmation differs from its source")
@@ -77,6 +80,13 @@ def audit(image, bundle, hardware):
                 "Boot confirmation file has incorrect permissions")
     require("psyche-boot-success" in names("/etc/runlevels/default"),
             "Boot confirmation service is not enabled")
+    inittab = read("cat", "/etc/inittab").splitlines()
+    require(b"::shutdown:/sbin/openrc shutdown" in inittab, "Poweroff shutdown action is missing")
+    reboot_actions = [line.split(b":", 3)[3] for line in inittab
+                      if line.startswith(b"::reboot:")]
+    require(reboot_actions == [b"/sbin/openrc shutdown",
+                               b"/usr/local/sbin/reboot-bootloader --finish"],
+            "Orderly reboot actions are missing or out of order")
 
     nfc_tool = "/usr/local/sbin/psyche-nfc"
     require(read("cat", nfc_tool) == (ROOT / "tools/nfc_genl.py").read_bytes(),

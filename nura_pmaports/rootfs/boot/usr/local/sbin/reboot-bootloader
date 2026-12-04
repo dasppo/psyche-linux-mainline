@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Request an orderly reboot, optionally returning to the bootloader."""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+
+STATE_DIRECTORY = Path("/run/psyche-reboot")
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+INIT = Path("/proc/1/exe")
+INITTAB = Path("/etc/inittab")
+REBOOT = "/sbin/reboot"
+RAW_REBOOT = "/usr/local/libexec/psyche-reboot-raw"
+SHUTDOWN_ACTION = "/sbin/openrc shutdown"
+FINISH_ACTION = "/usr/local/sbin/reboot-bootloader --finish"
+REBOOT_ACTIONS = (b"sysinit\0wait\0once\0respawn\0askfirst\0"
+                  b"ctrlaltdel\0shutdown\0reboot\0restart\0")
+
+
+def check_init():
+    if REBOOT_ACTIONS not in INIT.read_bytes():
+        raise ValueError("BusyBox init must support the separate reboot action")
+    actions = []
+    for line in INITTAB.read_text().splitlines():
+        fields = line.strip().split(":", 3)
+        if not line.lstrip().startswith("#") and len(fields) == 4 and fields[2] == "reboot":
+            actions.append(fields[3])
+    if (SHUTDOWN_ACTION not in actions or not actions or actions[-1] != FINISH_ACTION
+            or actions.index(SHUTDOWN_ACTION) >= actions.index(FINISH_ACTION)):
+        raise ValueError("inittab must run OpenRC shutdown before the reboot finish action")
+    if not os.access(RAW_REBOOT, os.X_OK):
+        raise ValueError("Raw reboot helper is not executable")
+
+
+def check_private(metadata, directory=False):
+    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+    if (not expected_type(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o077 or (not directory and metadata.st_nlink != 1)):
+        raise ValueError("Reboot state must be private and owned by root")
+
+
+def remove_request(directory):
+    try:
+        os.unlink("request", dir_fd=directory)
+    except FileNotFoundError:
+        pass
+
+
+def finish(directory):
+    try:
+        descriptor = os.open("request", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=directory)
+    except FileNotFoundError:
+        return
+    try:
+        with os.fdopen(descriptor, "rb") as request:
+            check_private(os.fstat(request.fileno()))
+            reason = request.read(256)
+    finally:
+        remove_request(directory)
+    expected = (BOOT_ID.read_text().strip() + "\nbootloader\n").encode()
+    if reason != expected:
+        raise ValueError("Discarded an invalid or stale bootloader request")
+    unbind_usb_controllers()
+    os.execv(RAW_REBOOT, [RAW_REBOOT, "bootloader"])
+
+
+DWC3_QCOM_DRIVERS = (
+    Path("/sys/bus/platform/drivers/dwc3-qcom-legacy"),
+    Path("/sys/bus/platform/drivers/dwc3-qcom"),
+)
+USB_UNBIND_SETTLE_SECONDS = 0.5
+
+
+def unbind_usb_controllers():
+    """Tear down DWC3 glue and Type-C consumer state before bootloader warm reset."""
+    import time
+
+    unbound = False
+    for driver_dir in DWC3_QCOM_DRIVERS:
+        unbind_path = driver_dir / "unbind"
+        if not unbind_path.exists():
+            continue
+        try:
+            entries = sorted(driver_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name == "module" or not entry.is_symlink():
+                continue
+            try:
+                unbind_path.write_text(entry.name)
+                unbound = True
+            except OSError:
+                pass
+    if unbound and USB_UNBIND_SETTLE_SECONDS > 0:
+        time.sleep(USB_UNBIND_SETTLE_SECONDS)
+
+
+def request_reboot(directory, bootloader):
+    remove_request(directory)
+    try:
+        if bootloader:
+            descriptor = os.open("request", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=directory)
+            with os.fdopen(descriptor, "w") as request:
+                request.write(BOOT_ID.read_text().strip() + "\nbootloader\n")
+                request.flush()
+                os.fsync(request.fileno())
+        subprocess.run([REBOOT], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        remove_request(directory)
+        raise
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("reason", nargs="?", choices=("bootloader",))
+    parser.add_argument("--finish", action="store_true", help=argparse.SUPPRESS)
+    arguments = parser.parse_args(argv)
+    if arguments.finish and arguments.reason:
+        parser.error("--finish does not take a reboot reason")
+    try:
+        if os.geteuid() != 0:
+            raise ValueError("Reboot requires root")
+        if arguments.reason:
+            check_init()
+        STATE_DIRECTORY.mkdir(mode=0o700, exist_ok=True)
+        directory = os.open(STATE_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            check_private(os.fstat(directory), directory=True)
+            lock = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                           0o600, dir_fd=directory)
+            with os.fdopen(lock, "r+b") as handle:
+                check_private(os.fstat(handle.fileno()))
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                if arguments.finish:
+                    finish(directory)
+                else:
+                    request_reboot(directory, arguments.reason == "bootloader")
+        finally:
+            os.close(directory)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"reboot-bootloader: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
