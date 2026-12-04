@@ -93,7 +93,6 @@ struct imx766 {
 		struct v4l2_ctrl *exp_ctrl;
 		struct v4l2_ctrl *again_ctrl;
 	};
-	u32 vblank;
 	const struct imx766_mode *cur_mode;
 	struct mutex mutex;
 };
@@ -559,12 +558,14 @@ static int imx766_write_regs(struct imx766 *imx766,
 	return 0;
 }
 
-static int imx766_update_exp_gain(struct imx766 *imx766, u32 exposure, u32 gain)
+static int imx766_update_exp_gain(struct imx766 *imx766, u32 exposure, u32 gain,
+				  u32 vblank)
 {
 	u32 lpfr;
+	int ret_hold;
 	int ret;
 
-	lpfr = imx766->vblank + imx766->cur_mode->height;
+	lpfr = vblank + imx766->cur_mode->height;
 
 	ret = imx766_write_reg(imx766, IMX766_REG_HOLD, 1, 1);
 	if (ret)
@@ -581,37 +582,56 @@ static int imx766_update_exp_gain(struct imx766 *imx766, u32 exposure, u32 gain)
 	ret = imx766_write_reg(imx766, IMX766_REG_AGAIN, 2, gain);
 
 err_release:
-	imx766_write_reg(imx766, IMX766_REG_HOLD, 1, 0);
-	return ret;
+	ret_hold = imx766_write_reg(imx766, IMX766_REG_HOLD, 1, 0);
+	return ret ? ret : ret_hold;
 }
 
 static int imx766_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct imx766 *imx766 =
 		container_of(ctrl->handler, struct imx766, ctrl_handler);
-	int ret = 0;
+	s64 old_exposure_max = imx766->exp_ctrl->maximum;
+	u32 vblank = imx766->vblank_ctrl->cur.val;
+	int ret;
+
+	if (ctrl->id == V4L2_CID_VBLANK) {
+		vblank = ctrl->val;
+		ret = __v4l2_ctrl_modify_range(imx766->exp_ctrl,
+					       IMX766_EXPOSURE_MIN,
+					       ctrl->val +
+					       imx766->cur_mode->height -
+					       IMX766_EXPOSURE_OFFSET,
+					       IMX766_EXPOSURE_STEP,
+					       IMX766_EXPOSURE_DEFAULT);
+		if (ret)
+			goto out;
+	}
+
+	ret = pm_runtime_get_if_in_use(imx766->dev);
+	if (ret <= 0)
+		goto out;
 
 	switch (ctrl->id) {
 	case V4L2_CID_VBLANK:
-		imx766->vblank = imx766->vblank_ctrl->val;
-		ret = __v4l2_ctrl_modify_range(imx766->exp_ctrl,
-					       IMX766_EXPOSURE_MIN,
-					       imx766->vblank +
-					       imx766->cur_mode->height -
-					       IMX766_EXPOSURE_OFFSET,
-					       1, IMX766_EXPOSURE_DEFAULT);
+		/* VBLANK is outside the exposure/gain cluster. */
+		ret = imx766_update_exp_gain(imx766, imx766->exp_ctrl->cur.val,
+					     imx766->again_ctrl->cur.val, vblank);
 		break;
 	case V4L2_CID_EXPOSURE:
-		if (!pm_runtime_get_if_in_use(imx766->dev))
-			return 0;
-		ret = imx766_update_exp_gain(imx766, ctrl->val,
-					     imx766->again_ctrl->val);
-		pm_runtime_put(imx766->dev);
+		ret = imx766_update_exp_gain(imx766, imx766->exp_ctrl->val,
+					     imx766->again_ctrl->val, vblank);
 		break;
 	default:
 		ret = -EINVAL;
 	}
 
+	pm_runtime_put(imx766->dev);
+out:
+	/* A rejected VBLANK must keep the previous exposure limit. */
+	if (ret && ctrl->id == V4L2_CID_VBLANK)
+		__v4l2_ctrl_modify_range(imx766->exp_ctrl, IMX766_EXPOSURE_MIN,
+					 old_exposure_max, IMX766_EXPOSURE_STEP,
+					 IMX766_EXPOSURE_DEFAULT);
 	return ret;
 }
 
@@ -926,8 +946,6 @@ static int imx766_init_controls(struct imx766 *imx766)
 					       IMX766_AGAIN_MAX,
 					       IMX766_AGAIN_STEP,
 					       IMX766_AGAIN_DEFAULT);
-	v4l2_ctrl_cluster(2, &imx766->exp_ctrl);
-
 	imx766->vblank_ctrl = v4l2_ctrl_new_std(ctrl_hdlr, &imx766_ctrl_ops,
 						V4L2_CID_VBLANK,
 						mode->vblank_min,
@@ -958,6 +976,7 @@ static int imx766_init_controls(struct imx766 *imx766)
 		return ctrl_hdlr->error;
 	}
 
+	v4l2_ctrl_cluster(2, &imx766->exp_ctrl);
 	imx766->sd.ctrl_handler = ctrl_hdlr;
 	return 0;
 }
@@ -990,7 +1009,6 @@ static int imx766_probe(struct i2c_client *client)
 		goto err_power_off;
 
 	imx766->cur_mode = &supported_mode;
-	imx766->vblank = imx766->cur_mode->vblank;
 
 	ret = imx766_init_controls(imx766);
 	if (ret)
