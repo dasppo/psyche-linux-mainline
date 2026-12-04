@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Confirm a configured desktop boot before marking its Qualcomm B slot good."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib/psyche"))
+
+
+def validate_config(config):
+    if not isinstance(config, dict):
+        raise ValueError("Boot configuration must be a JSON object")
+    for name in ("bundle_id", "boot_sha256"):
+        value = config.get(name)
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("A configured image checksum is invalid")
+    for name in ("kernel_release", "rootfs_backing", "desktop_user", "desktop_process"):
+        if not isinstance(config.get(name), str) or not config[name].strip():
+            raise ValueError("A required boot configuration value is missing")
+    if not config["rootfs_backing"].startswith("/"):
+        raise ValueError("The configured rootfs backing file must be absolute")
+
+
+def read_config(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(descriptor) as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("Boot configuration must be a root-owned protected regular file")
+        config = json.load(source)
+    validate_config(config)
+    return config
+
+
+def healthy_boot(config, root=Path("/")):
+    def read(name):
+        return (root / name).read_text().strip()
+
+    compatible = (root / "proc/device-tree/compatible").read_bytes().split(b"\0")
+    if b"xiaomi,psyche" not in compatible:
+        raise ValueError("The running board is unsupported")
+    command_line = read("proc/cmdline").split()
+    slots = [item for item in command_line if item.startswith("androidboot.slot_suffix=")]
+    if slots != ["androidboot.slot_suffix=_b"] or "psyche.rescue=1" in command_line:
+        raise ValueError("A normal B-slot boot is required")
+    if os.uname().release != config["kernel_release"]:
+        raise ValueError("The running kernel differs from the configured boot")
+    if read("etc/psyche-kernel-build-id") != config["bundle_id"]:
+        raise ValueError("The rootfs kernel bundle differs from the configured boot")
+    device_number = root.stat().st_dev
+    root_device = f"{os.major(device_number)}:{os.minor(device_number)}"
+    mounts = [line.split() for line in read("proc/self/mountinfo").splitlines()]
+    matches = [fields for fields in mounts if fields[4] == "/" and fields[2] == root_device]
+    if len(matches) != 1:
+        raise ValueError("The root filesystem mount is ambiguous")
+    mount = matches[0]
+    if "rw" not in mount[5].split(",") or mount[mount.index("-") + 1] != "ext4":
+        raise ValueError("A writable ext4 root filesystem is required")
+    backing = read(f"sys/dev/block/{root_device}/loop/backing_file")
+    if backing != config["rootfs_backing"]:
+        raise ValueError("The running rootfs differs from the configured backing file")
+
+    desktop = json.loads(read("etc/psyche-desktop-profile.json"))
+    for service in ("sshd", "psyche-keyd", "psyche-charge-guard", desktop["service"]):
+        result = subprocess.run(["rc-service", service, "status"], capture_output=True, timeout=5)
+        if result.returncode:
+            raise RuntimeError("A required desktop boot service is unavailable")
+    user_id = pwd.getpwnam(config["desktop_user"]).pw_uid
+    for process in (root / "proc").glob("[0-9]*"):
+        try:
+            if process.stat().st_uid == user_id and (process / "comm").read_text().strip() == config["desktop_process"]:
+                break
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    else:
+        raise RuntimeError("The configured desktop session is unavailable")
+
+    partitions = []
+    for entry in (root / "sys/class/block").iterdir():
+        properties = dict(line.split("=", 1) for line in (entry / "uevent").read_text().splitlines()
+                          if "=" in line)
+        if properties.get("PARTNAME") == "boot_b":
+            partitions.append(entry.resolve(strict=True))
+    if len(partitions) != 1:
+        raise ValueError("Exactly one B-slot boot partition is required")
+    partition = partitions[0]
+    boot_device = root / "dev" / partition.name
+    if not stat.S_ISBLK(boot_device.stat().st_mode):
+        raise ValueError("The boot partition is not a block device")
+    with boot_device.open("rb") as source:
+        checksum = hashlib.file_digest(source, "sha256").hexdigest()
+    if checksum != config["boot_sha256"]:
+        raise ValueError("The installed B-slot boot image differs from the configured image")
+
+    disk = root / "dev" / partition.parent.name
+    return disk, read("proc/sys/kernel/random/boot_id")
+
+
+def confirm_boot(disk, boot_id, state_directory):
+    from qcom_boot_success import mark_successful
+
+    descriptor = os.open(state_directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("Boot confirmation state must be private and owned by the current user")
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pending = state_directory / "pending"
+        result = mark_successful(disk, "boot_b", pending, apply=True)
+        if pending.exists():
+            archive = state_directory / boot_id
+            if archive.exists():
+                raise ValueError("A completed confirmation backup already exists for this boot")
+            pending.rename(archive)
+            os.fsync(descriptor)
+        return result
+    finally:
+        os.close(descriptor)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--state-directory", type=Path, required=True)
+    parser.add_argument("--wait-seconds", type=int, default=120)
+    parser.add_argument("--check-only", action="store_true")
+    args = parser.parse_args()
+    if args.wait_seconds < 0:
+        parser.error("--wait-seconds must be nonnegative")
+    config = read_config(args.config)
+    deadline = time.monotonic() + args.wait_seconds
+    while True:
+        try:
+            disk, boot_id = healthy_boot(config)
+            break
+        except (OSError, ValueError, RuntimeError, KeyError, subprocess.TimeoutExpired):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Configured B-slot desktop health checks did not pass") from None
+            time.sleep(1)
+    if args.check_only:
+        print("Configured B-slot desktop health checks passed")
+        return
+    if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != boot_id:
+        raise RuntimeError("The boot identity changed during health checks")
+    result = confirm_boot(disk, boot_id, args.state_directory)
+    print(result["status"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(1)

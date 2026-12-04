@@ -64,6 +64,20 @@ def audit(image, bundle, hardware):
     require("psyche-charge-guard" in names("/etc/runlevels/default"),
             "Charge guard is not enabled")
 
+    boot_files = {
+        "/usr/local/lib/psyche/qcom_boot_success.py": (ROOT / "tools/qcom_boot_success.py", b"0644"),
+        "/usr/local/sbin/psyche-boot-success":
+            (ROOT / "nura_pmaports/rootfs/boot/usr/local/sbin/psyche-boot-success", b"0755"),
+        "/etc/init.d/psyche-boot-success":
+            (ROOT / "nura_pmaports/rootfs/boot/etc/init.d/psyche-boot-success", b"0755"),
+    }
+    for installed, (source, mode) in boot_files.items():
+        require(read("cat", installed) == source.read_bytes(), "Boot confirmation differs from its source")
+        require(re.search(rb"Mode:\s+" + mode + rb"\b", read("stat", installed)),
+                "Boot confirmation file has incorrect permissions")
+    require("psyche-boot-success" in names("/etc/runlevels/default"),
+            "Boot confirmation service is not enabled")
+
     nfc_tool = "/usr/local/sbin/psyche-nfc"
     require(read("cat", nfc_tool) == (ROOT / "tools/nfc_genl.py").read_bytes(),
             "NFC tool differs from its source")

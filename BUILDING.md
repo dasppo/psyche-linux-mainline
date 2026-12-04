@@ -243,6 +243,31 @@ Server diagnostics are in `~/.local/state/psyche-krdp/server.log`. The portal
 requires `/usr/share/glib-2.0/schemas/gschemas.compiled`, generated during image
 assembly because cross-architecture APK installation skips package triggers.
 
+## Boot success confirmation
+
+The rootfs includes a B-slot confirmation service. Deployments supply a private
+JSON configuration using PSYCHE_BOOT_SUCCESS_CONFIG during assembly or install it
+as a root-owned file at /etc/psyche-boot-success.json with mode 0600. The required
+fields are kernel_release, bundle_id, boot_sha256, rootfs_backing,
+desktop_user and desktop_process. The boot checksum covers the complete
+installed boot partition, and the backing file identifies the deployed rootfs.
+
+The service waits for the configured kernel, rootfs, image, required OpenRC
+services and desktop process. Once these checks pass, it marks the B-slot GPT
+entry successful and keeps a persistent metadata backup. Its GPT writer
+validates both copies before changing the success bit and verifies each copy
+after writing. Matching deployments retain their boot retry count across
+normal restarts.
+
+Without deployment configuration, the service reports that configuration is
+required and performs no marking. The generic tools/qcom_boot_success.py command
+requires explicit disk, partition label and backup-directory arguments. Add
+--apply to write, or omit it to inspect the proposed operation.
+Create the backup parent directory first. After an interruption, reuse the
+same backup directory so the writer can validate and finish its journaled
+transition. The service retains unfinished metadata until confirmation succeeds
+and then archives it under the current boot identifier.
+
 ## Hardware event log
 
 The rootfs starts `psyche-eventd` to collect a small set of hardware events:

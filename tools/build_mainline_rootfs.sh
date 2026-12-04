@@ -265,6 +265,18 @@ install -D -m 0755 "$overlays/input/etc/init.d/psyche-keyd" \
 install -D -m 0644 "$overlays/input/etc/psyche-keyd.conf" \
     "$rootfs/etc/psyche-keyd.conf"
 
+install -D -m 0644 "$root/tools/qcom_boot_success.py" \
+    "$rootfs/usr/local/lib/psyche/qcom_boot_success.py"
+install -D -m 0755 "$overlays/boot/usr/local/sbin/psyche-boot-success" \
+    "$rootfs/usr/local/sbin/psyche-boot-success"
+install -D -m 0755 "$overlays/boot/etc/init.d/psyche-boot-success" \
+    "$rootfs/etc/init.d/psyche-boot-success"
+if [[ -n ${PSYCHE_BOOT_SUCCESS_CONFIG:-} ]]; then
+    require_file "$PSYCHE_BOOT_SUCCESS_CONFIG"
+    install -D -m 0600 "$PSYCHE_BOOT_SUCCESS_CONFIG" "$rootfs/etc/psyche-boot-success.json"
+fi
+ln -sfn /etc/init.d/psyche-boot-success "$rootfs/etc/runlevels/default/psyche-boot-success"
+
 python3 "$root/tools/install_event_logging.py" "$rootfs"
 
 # The installed service's mtime supplies the first offline clock reference.

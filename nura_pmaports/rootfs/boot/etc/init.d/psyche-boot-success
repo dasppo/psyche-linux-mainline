@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-only
+description="Confirm the configured B-slot desktop boot"
+
+depend() {
+    need localmount sshd psyche-keyd psyche-charge-guard
+    after sddm lightdm gdm
+}
+
+start() {
+    if [ ! -f /etc/psyche-boot-success.json ]; then
+        einfo "Boot success confirmation requires deployment configuration"
+        return 0
+    fi
+    checkpath --directory --mode 0700 --owner root:root /var/lib/psyche-boot-success || return 1
+    ebegin "Confirming the configured B-slot desktop boot"
+    /usr/local/sbin/psyche-boot-success \
+        --config /etc/psyche-boot-success.json \
+        --state-directory /var/lib/psyche-boot-success
+    eend $?
+}
