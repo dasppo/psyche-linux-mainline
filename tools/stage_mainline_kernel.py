@@ -27,6 +27,7 @@ PATCHES = (
     "0013-qcom-pmic-typec-drain-work.patch",
     "0014-usb-dwc3-qcom-legacy-add-shutdown.patch",
     "0015-usb-typec-qcom-pmic-typec-add-shutdown.patch",
+    "0016-qcom-pmic-typec-stop-notifications.patch",
 )
 
 

@@ -1,0 +1,231 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+usb: typec: qcom-pmic: stop VBUS notifications before TCPM unregister
+
+TCPM destroys its worker before resetting the port. When the source
+regulator is enabled, the reset calls set_vbus(false, false), whose
+notification would queue work on the destroyed worker.
+
+Use the port's existing TCPM reference only while the port is started.
+Publish and clear it under vbus_lock, which also covers set_vbus() and
+its notification, so stop waits for any in-flight notification. Drain
+the IRQs before clearing the reference used by their handlers. Keep
+the regulator transition and vbus_enabled update active during reset.
+
+---
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -307,91 +307,92 @@
+ 		if (ret)
+ 			return ret;
+ 
+ 		val = TYPEC_SM_VBUS_VSAFE0V;
+ 	}
+ 
+ 	/* Poll waiting for transition to required vSafe5V or vSafe0V */
+ 	ret = regmap_read_poll_timeout(pmic_typec_port->regmap,
+ 				       pmic_typec_port->base + TYPEC_SM_STATUS_REG,
+ 				       sm_stat, sm_stat & val,
+ 				       100, 250000);
+ 	if (ret)
+ 		dev_warn(pmic_typec_port->dev, "vbus vsafe%dv fail\n", on ? 5 : 0);
+ 
+ 	return 0;
+ }
+ 
+ static int qcom_pmic_typec_port_get_vbus(struct tcpc_dev *tcpc)
+ {
+ 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+ 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+ 	int ret;
+ 
+ 	mutex_lock(&pmic_typec_port->vbus_lock);
+ 	ret = pmic_typec_port->vbus_enabled || qcom_pmic_typec_port_vbus_detect(pmic_typec_port);
+ 	mutex_unlock(&pmic_typec_port->vbus_lock);
+ 
+ 	return ret;
+ }
+ 
+ static int qcom_pmic_typec_port_set_vbus(struct tcpc_dev *tcpc, bool on, bool sink)
+ {
+ 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+ 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+ 	int ret = 0;
+ 
+ 	mutex_lock(&pmic_typec_port->vbus_lock);
+ 	if (pmic_typec_port->vbus_enabled == on)
+ 		goto done;
+ 
+ 	ret = qcom_pmic_typec_port_vbus_toggle(pmic_typec_port, on);
+ 	if (ret)
+ 		goto done;
+ 
+ 	pmic_typec_port->vbus_enabled = on;
+-	tcpm_vbus_change(tcpm->tcpm_port);
++	if (pmic_typec_port->tcpm_port)
++		tcpm_vbus_change(pmic_typec_port->tcpm_port);
+ 
+ done:
+ 	dev_dbg(tcpm->dev, "set_vbus set: %d result %d\n", on, ret);
+ 	mutex_unlock(&pmic_typec_port->vbus_lock);
+ 
+ 	return ret;
+ }
+ 
+ static int qcom_pmic_typec_port_get_cc(struct tcpc_dev *tcpc,
+ 				       enum typec_cc_status *cc1,
+ 				       enum typec_cc_status *cc2)
+ {
+ 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+ 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+ 	struct device *dev = pmic_typec_port->dev;
+ 	unsigned int misc, val;
+ 	bool attached;
+ 	int ret = 0;
+ 
+ 	ret = regmap_read(pmic_typec_port->regmap,
+ 			  pmic_typec_port->base + TYPEC_MISC_STATUS_REG, &misc);
+ 	if (ret)
+ 		goto done;
+ 
+ 	attached = !!(misc & CC_ATTACHED);
+ 
+ 	if (pmic_typec_port->debouncing_cc) {
+ 		ret = -EBUSY;
+ 		goto done;
+ 	}
+ 
+ 	*cc1 = TYPEC_CC_OPEN;
+ 	*cc2 = TYPEC_CC_OPEN;
+ 
+ 	if (!attached)
+ 		goto done;
+ 
+ 	if (misc & SNK_SRC_MODE) {
+ 		ret = regmap_read(pmic_typec_port->regmap,
+ 				  pmic_typec_port->base + TYPEC_SRC_STATUS_REG,
+ 				  &val);
+ 		if (ret)
+ 			goto done;
+ 		switch (val & DETECTED_SRC_TYPE_MASK) {
+ 		case AUDIO_ACCESS_RA_RA:
+@@ -646,111 +647,118 @@
+ 	(TYPEC_STATE_MACHINE_CHANGE_INT_EN | TYPEC_VBUS_ERROR_INT_EN | \
+ 	 TYPEC_DEBOUNCE_DONE_INT_EN)
+ 
+ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
+ 				      struct tcpm_port *tcpm_port)
+ {
+ 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+ 	int i;
+ 	int mask;
+ 	int ret;
+ 
+ 	/* Configure interrupt sources */
+ 	ret = regmap_write(pmic_typec_port->regmap,
+ 			   pmic_typec_port->base + TYPEC_INTERRUPT_EN_CFG_1_REG,
+ 			   TYPEC_INTR_EN_CFG_1_MASK);
+ 	if (ret)
+ 		goto done;
+ 
+ 	ret = regmap_write(pmic_typec_port->regmap,
+ 			   pmic_typec_port->base + TYPEC_INTERRUPT_EN_CFG_2_REG,
+ 			   TYPEC_INTR_EN_CFG_2_MASK);
+ 	if (ret)
+ 		goto done;
+ 
+ 	/* start in TRY_SNK mode */
+ 	ret = regmap_write(pmic_typec_port->regmap,
+ 			   pmic_typec_port->base + TYPEC_MODE_CFG_REG, EN_TRY_SNK);
+ 	if (ret)
+ 		goto done;
+ 
+ 	/* Configure VCONN for software control */
+ 	ret = regmap_update_bits(pmic_typec_port->regmap,
+ 				 pmic_typec_port->base + TYPEC_VCONN_CONTROL_REG,
+ 				 VCONN_EN_SRC | VCONN_EN_VALUE, VCONN_EN_SRC);
+ 	if (ret)
+ 		goto done;
+ 
+ 	/* Set CC threshold to 1.6 Volts | tPDdebounce = 10-20ms */
+ 	mask = SEL_SRC_UPPER_REF | USE_TPD_FOR_EXITING_ATTACHSRC;
+ 	ret = regmap_update_bits(pmic_typec_port->regmap,
+ 				 pmic_typec_port->base + TYPEC_EXIT_STATE_CFG_REG,
+ 				 mask, mask);
+ 	if (ret)
+ 		goto done;
+ 
++	mutex_lock(&pmic_typec_port->vbus_lock);
+ 	pmic_typec_port->tcpm_port = tcpm_port;
++	mutex_unlock(&pmic_typec_port->vbus_lock);
+ 
+ 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
+ 		enable_irq(pmic_typec_port->irq_data[i].irq);
+ 
+ done:
+ 	if (ret)
+ 		disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
+ 
+ 	return ret;
+ }
+ 
+ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
+ {
+ 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+ 	int i;
+ 
+ 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
+ 		disable_irq(pmic_typec_port->irq_data[i].irq);
+ 
+ 	disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
++
++	/* Stop set_vbus() notifications before TCPM destroys its worker. */
++	mutex_lock(&pmic_typec_port->vbus_lock);
++	pmic_typec_port->tcpm_port = NULL;
++	mutex_unlock(&pmic_typec_port->vbus_lock);
+ }
+ 
+ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 			       struct pmic_typec *tcpm,
+ 			       const struct pmic_typec_port_resources *res,
+ 			       struct regmap *regmap,
+ 			       u32 base)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct pmic_typec_port_irq_data *irq_data;
+ 	struct pmic_typec_port *pmic_typec_port;
+ 	struct fwnode_handle *connector;
+ 	int i, ret, irq;
+ 
+ 	pmic_typec_port = devm_kzalloc(dev, sizeof(*pmic_typec_port), GFP_KERNEL);
+ 	if (!pmic_typec_port)
+ 		return -ENOMEM;
+ 
+ 	if (!res->nr_irqs || res->nr_irqs > PMIC_TYPEC_MAX_IRQS)
+ 		return -EINVAL;
+ 
+ 	irq_data = devm_kcalloc(dev, res->nr_irqs, sizeof(*irq_data),
+ 				GFP_KERNEL);
+ 	if (!irq_data)
+ 		return -ENOMEM;
+ 
+ 	mutex_init(&pmic_typec_port->vbus_lock);
+ 
+ 	connector = device_get_named_child_node(dev, "connector");
+ 	if (!connector)
+ 		return -EINVAL;
+ 
+ 	pmic_typec_port->vdd_vbus = devm_of_regulator_get_optional(dev,
+ 								   to_of_node(connector),
+ 								   "vbus");
+ 	if (pmic_typec_port->vdd_vbus == ERR_PTR(-ENODEV))
+ 		pmic_typec_port->vdd_vbus = devm_regulator_get(dev, "vdd-vbus");
+ 	if (IS_ERR(pmic_typec_port->vdd_vbus))
+ 		return PTR_ERR(pmic_typec_port->vdd_vbus);
+ 
+ 	pmic_typec_port->dev = dev;
+ 	pmic_typec_port->base = base;
+ 	pmic_typec_port->regmap = regmap;
+ 	pmic_typec_port->nr_irqs = res->nr_irqs;
+ 	pmic_typec_port->irq_data = irq_data;
