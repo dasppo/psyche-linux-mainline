@@ -134,13 +134,13 @@
 /* clang-format on */
 
 enum charger_status {
-	TRICKLE_CHARGE = 0,
+	INHIBIT_CHARGE = 0,
+	TRICKLE_CHARGE,
 	PRE_CHARGE,
-	FAST_CHARGE,
 	FULLON_CHARGE,
 	TAPER_CHARGE,
 	TERMINATE_CHARGE,
-	INHIBIT_CHARGE,
+	PAUSE_CHARGE,
 	DISABLE_CHARGE,
 };
 
@@ -296,12 +296,12 @@ static int smb5_get_prop_status(struct smb5_chip *chip, int *val)
 	switch (stat[0] & BATTERY_CHARGER_STATUS_MASK) {
 	case TRICKLE_CHARGE:
 	case PRE_CHARGE:
-	case FAST_CHARGE:
 	case FULLON_CHARGE:
 	case TAPER_CHARGE:
 		*val = POWER_SUPPLY_STATUS_CHARGING;
 		return 0;
 	case DISABLE_CHARGE:
+	case PAUSE_CHARGE:
 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		return 0;
 	case TERMINATE_CHARGE:
