@@ -25,12 +25,13 @@ class QcamOrientationTests(unittest.TestCase):
         self.assertIn('const Transform residual = target / orientation_;', self.added)
 
     def test_follows_actual_screen_including_reversed_orientations(self):
-        for signal in ('orientationChanged', 'geometryChanged', 'physicalSizeChanged'):
+        for signal in ('orientationChanged', 'geometryChanged'):
             self.assertIn('&QScreen::' + signal, self.added)
         self.assertIn('QEvent::ScreenChangeInternal', self.added)
         self.assertIn('disconnect(screen_, nullptr, this, nullptr)', self.added)
         self.assertIn('screen_->angleBetween(native, screen_->orientation())', self.added)
-        self.assertIn('screen_->physicalSize()', self.added)
+        self.assertIn('screen_->nativeOrientation()', self.added)
+        self.assertNotIn('screen_->physicalSize()', self.added)
         self.assertNotIn('SensorProxy', self.added)
 
     def test_accounts_for_opposite_front_optical_axis(self):
@@ -79,6 +80,20 @@ class QcamOrientationTests(unittest.TestCase):
         self.assertIn('os.environ.get("PSYCHE_QCAM_BINARY")', audit)
         self.assertIn('read("cat", "/usr/bin/qcam") == Path(qcam_binary).read_bytes()', audit)
         self.assertIn('qcam ownership or mode mismatch', audit)
+
+    def test_phone_entry_supplies_the_native_display_orientation(self):
+        entry = ROOT / 'nura_pmaports/rootfs/camera/usr/local/bin/qcam'
+        source = entry.read_text()
+        self.assertIn('export QCAM_NATIVE_ORIENTATION=portrait', source)
+        self.assertIn('exec /usr/bin/qcam "$@"', source)
+        self.assertIn('qEnvironmentVariable("QCAM_NATIVE_ORIENTATION")', self.added)
+        self.assertIn('nativeOrientation_ = Qt::PortraitOrientation;', self.added)
+        self.assertIn('nativeOrientation_ = Qt::LandscapeOrientation;', self.added)
+        build = (ROOT / 'tools/build_mainline_rootfs.sh').read_text()
+        audit = (ROOT / 'tools/audit_mainline_rootfs.py').read_text()
+        self.assertIn('"$rootfs/usr/local/bin/qcam"', build)
+        self.assertIn('camera_entry = "/usr/local/bin/qcam"', audit)
+        self.assertIn('Camera entry ownership or mode mismatch', audit)
 
 
 if __name__ == '__main__':

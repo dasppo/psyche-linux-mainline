@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# The built-in display has a native portrait orientation.
+export QCAM_NATIVE_ORIENTATION=portrait
+exec /usr/bin/qcam "$@"

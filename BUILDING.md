@@ -72,6 +72,10 @@ The [qcam patch](nura_pmaports/patches/libcamera/qcam-screen-orientation.patch)
 uses the negotiated camera buffer orientation and the Qt window's current
 screen orientation for both the Qt preview and saved images. Camera drivers
 must expose their firmware orientation and rotation controls.
+The device entry point in `/usr/local/bin/qcam` supplies
+`QCAM_NATIVE_ORIENTATION=portrait` for the built-in panel. The application also
+accepts `landscape` for displays with that native orientation. This setting
+defines the hardware reference while Qt reports the current screen rotation.
 
 The manual [qcam workflow](.github/workflows/qcam.yml) builds the application
 against Alpine's installed libcamera 0.7.1 SDK. To build using an existing

@@ -47,7 +47,7 @@ Applies to libcamera v0.7.1.
  
  class ViewFinderQt : public QWidget, public ViewFinder
  {
-@@ -38,21 +42,28 @@
+@@ -38,21 +42,29 @@
  	void stop() override;
  
  	QImage getCurrentImage() override;
@@ -74,6 +74,7 @@ Applies to libcamera v0.7.1.
 -	QRect place_;
 +	libcamera::Orientation orientation_ = libcamera::Orientation::Rotate0;
 +	bool frontFacing_ = false;
++	Qt::ScreenOrientation nativeOrientation_ = Qt::PrimaryOrientation;
 +	QPointer<QScreen> screen_;
  
  	/* Camera stopped icon */
@@ -98,16 +99,26 @@ Applies to libcamera v0.7.1.
  #include <QtDebug>
  
  #include "../common/image.h"
-@@ -37,7 +40,7 @@
+@@ -37,8 +40,16 @@
  };
  
  ViewFinderQt::ViewFinderQt(QWidget *parent)
 -	: QWidget(parent), place_(rect()), buffer_(nullptr)
+-{
 +	: QWidget(parent), buffer_(nullptr)
- {
++{
++	const QString native = qEnvironmentVariable("QCAM_NATIVE_ORIENTATION");
++	if (native == "portrait")
++		nativeOrientation_ = Qt::PortraitOrientation;
++	else if (native == "landscape")
++		nativeOrientation_ = Qt::LandscapeOrientation;
++	else if (!native.isEmpty())
++		qWarning() << "Unsupported QCAM_NATIVE_ORIENTATION";
++
  	icon_ = QIcon(":camera-off.svg");
  
-@@ -150,7 +153,7 @@
+ 	QPalette pal = palette();
+@@ -150,7 +161,7 @@
  {
  	QMutexLocker locker(&mutex_);
  
@@ -116,7 +127,7 @@ Applies to libcamera v0.7.1.
  }
  
  void ViewFinderQt::paintEvent(QPaintEvent *)
-@@ -159,21 +162,20 @@
+@@ -159,21 +170,20 @@
  
  	painter.setBrush(palette().window());
  
@@ -151,7 +162,7 @@ Applies to libcamera v0.7.1.
  		return;
  	}
  
-@@ -203,16 +205,83 @@
+@@ -203,16 +213,75 @@
  
  QSize ViewFinderQt::sizeHint() const
  {
@@ -201,8 +212,6 @@ Applies to libcamera v0.7.1.
 +			this, &ViewFinderQt::updateOrientation);
 +		connect(screen_, &QScreen::geometryChanged,
 +			this, &ViewFinderQt::updateOrientation);
-+		connect(screen_, &QScreen::physicalSizeChanged,
-+			this, &ViewFinderQt::updateOrientation);
 +	}
 +
 +	updateOrientation();
@@ -220,17 +229,11 @@ Applies to libcamera v0.7.1.
 +
 +	int angle = 0;
 +	if (screen_) {
-+		Qt::ScreenOrientation native = screen_->nativeOrientation();
-+		if (native == Qt::PrimaryOrientation) {
-+			/* Wayland reports the panel's unrotated physical dimensions. */
-+			const QSizeF physical = screen_->physicalSize();
-+			if (physical.isEmpty())
-+				native = screen_->primaryOrientation();
-+			else if (physical.height() > physical.width())
-+				native = Qt::PortraitOrientation;
-+			else
-+				native = Qt::LandscapeOrientation;
-+		}
++		Qt::ScreenOrientation native = nativeOrientation_;
++		if (native == Qt::PrimaryOrientation)
++			native = screen_->nativeOrientation();
++		if (native == Qt::PrimaryOrientation)
++			native = screen_->primaryOrientation();
 +		angle = screen_->angleBetween(native, screen_->orientation());
 +	}
 +

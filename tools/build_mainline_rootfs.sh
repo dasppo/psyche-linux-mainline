@@ -269,6 +269,8 @@ install -D -m 0644 "$overlays/sensors/usr/lib/udev/rules.d/99-psyche-sensor.rule
     "$rootfs/etc/udev/rules.d/99-psyche-sensor.rules"
 install -D -m 0644 "$overlays/camera/usr/lib/udev/rules.d/70-psyche-camera-dma.rules" \
     "$rootfs/etc/udev/rules.d/70-psyche-camera-dma.rules"
+install -D -m 0755 "$overlays/camera/usr/local/bin/qcam" \
+    "$rootfs/usr/local/bin/qcam"
 if [[ -n $qcam_binary ]]; then
     install -m 0755 "$qcam_binary" "$rootfs/usr/bin/qcam"
 fi

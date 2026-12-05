@@ -332,6 +332,14 @@ def audit(image, bundle, hardware):
     require(re.search(rb"Mode:\s+0644\b", camera_rule_stat) and
             re.search(rb"User:\s+0\s+Group:\s+0\b", camera_rule_stat),
             "Camera DMA heap rule ownership or mode mismatch")
+    camera_entry = "/usr/local/bin/qcam"
+    require(read("cat", camera_entry) ==
+            (ROOT / "nura_pmaports/rootfs/camera/usr/local/bin/qcam").read_bytes(),
+            "Camera entry differs from its overlay")
+    camera_entry_stat = read("stat", camera_entry)
+    require(re.search(rb"Mode:\s+0755\b", camera_entry_stat) and
+            re.search(rb"User:\s+0\s+Group:\s+0\b", camera_entry_stat),
+            "Camera entry ownership or mode mismatch")
     qcam_binary = os.environ.get("PSYCHE_QCAM_BINARY")
     if qcam_binary:
         require(read("cat", "/usr/bin/qcam") == Path(qcam_binary).read_bytes(),
