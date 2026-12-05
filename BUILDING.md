@@ -66,6 +66,30 @@ package/service profile. It does not upload a boot or rootfs image: a deployable
 image requires user-supplied firmware, credentials and other inputs that must
 remain outside this repository.
 
+## qcam orientation
+
+The [qcam patch](nura_pmaports/patches/libcamera/qcam-screen-orientation.patch)
+uses the negotiated camera buffer orientation and the Qt window's current
+screen orientation for both the Qt preview and saved images. Camera drivers
+must expose their firmware orientation and rotation controls.
+
+The manual [qcam workflow](.github/workflows/qcam.yml) builds the application
+against Alpine's installed libcamera 0.7.1 SDK. To build using an existing
+libcamera 0.7.1 source directory, apply the patch and supply a new output
+directory. The development packages must provide libcamera, libcamera-base,
+Qt6 Core, Gui, OpenGL, OpenGLWidgets, Widgets, moc and rcc. An installed
+libtiff development package enables DNG saving.
+
+```sh
+patch --batch --forward --fuzz=0 -d "$LIBCAMERA_SOURCE" -p1 \
+    < nura_pmaports/patches/libcamera/qcam-screen-orientation.patch
+bash tools/build_qcam.sh "$LIBCAMERA_SOURCE" "$QCAM_OUTPUT"
+```
+
+For offline image assembly, set `PSYCHE_QCAM_BINARY` to the resulting
+AArch64 executable. Assembly installs that file as `/usr/bin/qcam` and the
+rootfs audit verifies its exact bytes, owner and executable mode.
+
 ## Offline image assembly
 
 Assembly requires GNU `cpio`, `fakeroot`, `e2fsprogs`, `openssh-client`,
@@ -90,6 +114,7 @@ starts. Supply the following paths as environment variables:
 | `PSYCHE_HARDWARE_ROOT` | Staged firmware, sensor registry and FastRPC userspace payloads, laid out as they will be installed. Run `python3 tools/rootfs_hardware.py list` for the required paths. |
 | `DESKTOP` | Desktop profile: `kde` (default), `plasma-mobile`, `xfce`, or `gnome`. `PSYCHE_DESKTOP` is accepted as an alias. |
 | `CROSS_COMPILE` | Compiler prefix for the RDP helper in KDE profiles. Defaults to `aarch64-linux-gnu-`. |
+| `PSYCHE_QCAM_BINARY` | Optional prebuilt AArch64 qcam executable linked against the rootfs libcamera and Qt versions. |
 
 The sensor userspace patches are in [nura_pmaports/patches/slpi/](nura_pmaports/patches/slpi/).
 [pil_squash.py](tools/pil_squash.py) can combine split Qualcomm firmware into a

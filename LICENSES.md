@@ -37,6 +37,11 @@ Both patches retain the upstream terms of the
 
 ## Desktop session integration
 
+The [qcam orientation patch](nura_pmaports/patches/libcamera/qcam-screen-orientation.patch)
+modifies the qcam application in [libcamera](https://github.com/libcamera-org/libcamera).
+The affected files retain Google Inc.'s copyright notice and the
+[GNU General Public License, version 2](LICENSES/GPL-2.0.txt) or later.
+
 The [SDDM OpenRC service](nura_pmaports/rootfs/desktops/kde/sddm.initd) is
 derived from Alpine aports `community/sddm/sddm.initd` and retains the
 [GNU General Public License, version 2](LICENSES/GPL-2.0.txt) or later.

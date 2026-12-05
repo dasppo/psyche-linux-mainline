@@ -1,0 +1,248 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Upstream qcam copyright: Google Inc.
+Applies to libcamera v0.7.1.
+
+--- a/src/apps/qcam/main_window.cpp
++++ b/src/apps/qcam/main_window.cpp
+@@ -12,6 +12,7 @@
+ #include <string>
+ 
+ #include <libcamera/camera_manager.h>
++#include <libcamera/property_ids.h>
+ #include <libcamera/version.h>
+ 
+ #include <QCoreApplication>
+@@ -443,6 +444,12 @@
+ 		return ret;
+ 	}
+ 
++	if (auto *viewfinder = dynamic_cast<ViewFinderQt *>(viewfinder_)) {
++		const auto location = camera_->properties().get(properties::Location);
++		viewfinder->setOrientation(config_->orientation,
++			location && *location == properties::CameraLocationFront);
++	}
++
+ 	adjustSize();
+ 
+ 	/* Configure the raw capture button. */
+--- a/src/apps/qcam/viewfinder_qt.h
++++ b/src/apps/qcam/viewfinder_qt.h
+@@ -11,15 +11,19 @@
+ #include <QImage>
+ #include <QList>
+ #include <QMutex>
++#include <QPointer>
+ #include <QSize>
+ #include <QWidget>
+ 
+ #include <libcamera/formats.h>
+ #include <libcamera/framebuffer.h>
+ #include <libcamera/pixel_format.h>
++#include <libcamera/orientation.h>
+ 
+ #include "format_converter.h"
+ #include "viewfinder.h"
++
++class QScreen;
+ 
+ class ViewFinderQt : public QWidget, public ViewFinder
+ {
+@@ -38,21 +42,28 @@
+ 	void stop() override;
+ 
+ 	QImage getCurrentImage() override;
++	void setOrientation(libcamera::Orientation orientation, bool frontFacing);
+ 
+ Q_SIGNALS:
+ 	void renderComplete(libcamera::FrameBuffer *buffer);
+ 
+ protected:
+ 	void paintEvent(QPaintEvent *) override;
+-	void resizeEvent(QResizeEvent *) override;
++	bool event(QEvent *event) override;
+ 	QSize sizeHint() const override;
+ 
+ private:
++	void updateScreen();
++	void updateOrientation();
++	QTransform imageTransform() const;
++
+ 	FormatConverter converter_;
+ 
+ 	libcamera::PixelFormat format_;
+ 	QSize size_;
+-	QRect place_;
++	libcamera::Orientation orientation_ = libcamera::Orientation::Rotate0;
++	bool frontFacing_ = false;
++	QPointer<QScreen> screen_;
+ 
+ 	/* Camera stopped icon */
+ 	QSize vfSize_;
+--- a/src/apps/qcam/viewfinder_qt.cpp
++++ b/src/apps/qcam/viewfinder_qt.cpp
+@@ -12,13 +12,16 @@
+ #include <utility>
+ 
+ #include <libcamera/formats.h>
++#include <libcamera/transform.h>
+ 
+ #include <QImage>
+ #include <QImageWriter>
+ #include <QMap>
+ #include <QMutexLocker>
+ #include <QPainter>
+-#include <QResizeEvent>
++#include <QEvent>
++#include <QScreen>
++#include <QTransform>
+ #include <QtDebug>
+ 
+ #include "../common/image.h"
+@@ -37,7 +40,7 @@
+ };
+ 
+ ViewFinderQt::ViewFinderQt(QWidget *parent)
+-	: QWidget(parent), place_(rect()), buffer_(nullptr)
++	: QWidget(parent), buffer_(nullptr)
+ {
+ 	icon_ = QIcon(":camera-off.svg");
+ 
+@@ -150,7 +153,7 @@
+ {
+ 	QMutexLocker locker(&mutex_);
+ 
+-	return image_.copy();
++	return image_.copy().transformed(imageTransform());
+ }
+ 
+ void ViewFinderQt::paintEvent(QPaintEvent *)
+@@ -159,21 +162,20 @@
+ 
+ 	painter.setBrush(palette().window());
+ 
+-	/* If we have an image, draw it, with black letterbox rectangles. */
++	/* Apply the same pixel transform used when saving a frame. */
++	QMutexLocker locker(&mutex_);
+ 	if (!image_.isNull()) {
+-		if (place_.width() < width()) {
+-			QRect rect{ 0, 0, (width() - place_.width()) / 2, height() };
+-			painter.drawRect(rect);
+-			rect.moveLeft(place_.right());
+-			painter.drawRect(rect);
+-		} else {
+-			QRect rect{ 0, 0, width(), (height() - place_.height()) / 2 };
+-			painter.drawRect(rect);
+-			rect.moveTop(place_.bottom());
+-			painter.drawRect(rect);
+-		}
+-
+-		painter.drawImage(place_, image_, image_.rect());
++		const QTransform transform = imageTransform();
++		const QSize imageSize = transform.mapRect(image_.rect()).size();
++		const QSize fittedSize = imageSize.scaled(size(), Qt::KeepAspectRatio);
++
++		painter.fillRect(rect(), palette().window());
++		painter.translate(width() / 2.0, height() / 2.0);
++		painter.scale(double(fittedSize.width()) / imageSize.width(),
++			      double(fittedSize.height()) / imageSize.height());
++		painter.setTransform(transform, true);
++		painter.drawImage(QRectF(-image_.width() / 2.0, -image_.height() / 2.0,
++					image_.width(), image_.height()), image_);
+ 		return;
+ 	}
+ 
+@@ -203,16 +205,83 @@
+ 
+ QSize ViewFinderQt::sizeHint() const
+ {
+-	return size_.isValid() ? size_ : QSize(640, 480);
+-}
+-
+-void ViewFinderQt::resizeEvent(QResizeEvent *event)
+-{
+-	if (!size_.isValid())
++	const QSize size = size_.isValid() ? size_ : QSize(640, 480);
++	return imageTransform().mapRect(QRect(QPoint(), size)).size();
++}
++
++bool ViewFinderQt::event(QEvent *event)
++{
++	const bool result = QWidget::event(event);
++
++	if (event->type() == QEvent::Show || event->type() == QEvent::ScreenChangeInternal)
++		updateScreen();
++
++	return result;
++}
++
++void ViewFinderQt::setOrientation(libcamera::Orientation orientation, bool frontFacing)
++{
++	orientation_ = orientation;
++	frontFacing_ = frontFacing;
++	updateOrientation();
++}
++
++void ViewFinderQt::updateScreen()
++{
++	if (screen_ == screen())
+ 		return;
+ 
+-	place_.setSize(size_.scaled(event->size(), Qt::KeepAspectRatio));
+-	place_.moveCenter(rect().center());
+-
+-	QWidget::resizeEvent(event);
+-}
++	if (screen_)
++		disconnect(screen_, nullptr, this, nullptr);
++
++	screen_ = screen();
++	if (screen_) {
++		connect(screen_, &QScreen::orientationChanged,
++			this, &ViewFinderQt::updateOrientation);
++		connect(screen_, &QScreen::geometryChanged,
++			this, &ViewFinderQt::updateOrientation);
++		connect(screen_, &QScreen::physicalSizeChanged,
++			this, &ViewFinderQt::updateOrientation);
++	}
++
++	updateOrientation();
++}
++
++void ViewFinderQt::updateOrientation()
++{
++	updateGeometry();
++	update();
++}
++
++QTransform ViewFinderQt::imageTransform() const
++{
++	using namespace libcamera;
++
++	int angle = 0;
++	if (screen_) {
++		Qt::ScreenOrientation native = screen_->nativeOrientation();
++		if (native == Qt::PrimaryOrientation) {
++			/* Wayland reports the panel's unrotated physical dimensions. */
++			const QSizeF physical = screen_->physicalSize();
++			if (physical.isEmpty())
++				native = screen_->primaryOrientation();
++			else if (physical.height() > physical.width())
++				native = Qt::PortraitOrientation;
++			else
++				native = Qt::LandscapeOrientation;
++		}
++		angle = screen_->angleBetween(native, screen_->orientation());
++	}
++
++	/* Front and rear cameras observe rotations around opposite optical axes. */
++	const Orientation target = orientationFromRotation(frontFacing_ ? -angle : angle);
++	const Transform residual = target / orientation_;
++	const int horizontal = !!(residual & Transform::HFlip) ? -1 : 1;
++	const int vertical = !!(residual & Transform::VFlip) ? -1 : 1;
++
++	/* libcamera applies flips before transposing the pixel coordinate axes. */
++	if (!!(residual & Transform::Transpose))
++		return QTransform(0, horizontal, vertical, 0, 0, 0);
++
++	return QTransform(horizontal, 0, 0, vertical, 0, 0);
++}

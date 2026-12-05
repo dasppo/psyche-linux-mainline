@@ -25,6 +25,7 @@ minirootfs_tgz=${PSYCHE_ALPINE_ROOTFS:?Set PSYCHE_ALPINE_ROOTFS}
 apk_static=${PSYCHE_APK_EXECUTABLE:?Set PSYCHE_APK_EXECUTABLE}
 cache_base=${PSYCHE_APK_CACHE:?Set PSYCHE_APK_CACHE}
 slpi_ssc_apk=${PSYCHE_SSC_APK:?Set PSYCHE_SSC_APK}
+qcam_binary=${PSYCHE_QCAM_BINARY:-}
 img_size="${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" property "$desktop" rootfs_size)}"
 if [[ $# == 1 && $1 == --preflight ]]; then
     preflight=1
@@ -44,6 +45,19 @@ require_file() { [[ -s "$1" ]] || { printf '[FAIL] Missing input: %s\n' "$1" >&2
 require_file "$authorized_keys"
 require_file "$minirootfs_tgz"
 require_file "$slpi_ssc_apk"
+if [[ -n $qcam_binary ]]; then
+    require_file "$qcam_binary"
+    python3 - "$qcam_binary" <<'PYQCAM'
+from pathlib import Path
+import sys
+
+data = Path(sys.argv[1]).read_bytes()
+if (len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01"
+        or data[16:18] not in (b"\x02\x00", b"\x03\x00")
+        or data[18:20] != b"\xb7\x00"):
+    raise SystemExit("qcam input is not an AArch64 ELF executable")
+PYQCAM
+fi
 [[ -x "$apk_static" && -d "$cache_base" ]]
 python3 "$root/tools/rootfs_hardware.py" check "$hardware"
 
@@ -255,6 +269,9 @@ install -D -m 0644 "$overlays/sensors/usr/lib/udev/rules.d/99-psyche-sensor.rule
     "$rootfs/etc/udev/rules.d/99-psyche-sensor.rules"
 install -D -m 0644 "$overlays/camera/usr/lib/udev/rules.d/70-psyche-camera-dma.rules" \
     "$rootfs/etc/udev/rules.d/70-psyche-camera-dma.rules"
+if [[ -n $qcam_binary ]]; then
+    install -m 0755 "$qcam_binary" "$rootfs/usr/bin/qcam"
+fi
 
 # Three-button policy daemon. It owns the built-in power and volume devices so
 # the display manager and the daemon cannot apply the same key action twice.

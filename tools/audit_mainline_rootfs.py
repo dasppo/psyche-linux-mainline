@@ -3,6 +3,7 @@
 """Read back the cumulative ext4 image without mounting or modifying it."""
 import argparse
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -331,6 +332,14 @@ def audit(image, bundle, hardware):
     require(re.search(rb"Mode:\s+0644\b", camera_rule_stat) and
             re.search(rb"User:\s+0\s+Group:\s+0\b", camera_rule_stat),
             "Camera DMA heap rule ownership or mode mismatch")
+    qcam_binary = os.environ.get("PSYCHE_QCAM_BINARY")
+    if qcam_binary:
+        require(read("cat", "/usr/bin/qcam") == Path(qcam_binary).read_bytes(),
+                "qcam differs from the supplied executable")
+        qcam_stat = read("stat", "/usr/bin/qcam")
+        require(re.search(rb"Mode:\s+0755\b", qcam_stat) and
+                re.search(rb"User:\s+0\s+Group:\s+0\b", qcam_stat),
+                "qcam ownership or mode mismatch")
     ucm = "/usr/share/alsa/ucm2"
     for name in ("psyche.conf", "HiFi.conf"):
         path = f"Xiaomi/psyche/{name}"
