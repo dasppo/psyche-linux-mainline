@@ -30,6 +30,23 @@ class SensorMountPropertiesTests(unittest.TestCase):
             source = (ROOT / "kernel/drivers/media-i2c" / f"{sensor}.c").read_text()
             cls.sources[sensor] = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
 
+    def test_camera_mount_rotations(self):
+        dts = (ROOT / "kernel/dts/sm8250-xiaomi-psyche.dts").read_text()
+        mounts = {
+            "sony,imx766": (1, 270),
+            "ovti,ov13b10": (1, 270),
+            "samsung,s5k5e9": (1, 270),
+            "ovti,ov32b40": (0, 90),
+        }
+        for compatible, (orientation, rotation) in mounts.items():
+            with self.subTest(compatible=compatible):
+                match = re.search(
+                    r'compatible = "' + re.escape(compatible) +
+                    r'";(.*?)(?=\n\t\tport \{)', dts, re.S)
+                self.assertIsNotNone(match)
+                self.assertRegex(match[1], f"orientation = <{orientation}>;")
+                self.assertRegex(match[1], f"rotation = <{rotation}>;")
+
     def test_properties_come_from_the_sensor_firmware_node(self):
         for sensor, (function, device, handler) in SENSORS.items():
             with self.subTest(sensor=sensor):

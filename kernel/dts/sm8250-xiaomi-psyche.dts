@@ -1544,7 +1544,7 @@
 		vaf-supply = <&pm8008_l7>;
 
 		orientation = <1>;
-		rotation = <90>;
+		rotation = <270>;
 		lens-focus = <&wide_vcm>;
 
 		port {
@@ -1588,7 +1588,7 @@
 		vaf-supply = <&pm8008_l5>;
 
 		orientation = <1>;
-		rotation = <90>;
+		rotation = <270>;
 
 		port {
 			s5k5e9_ep: endpoint {
@@ -1633,7 +1633,7 @@
 		dvdd-supply = <&pm8008_l2>;
 
 		orientation = <1>;
-		rotation = <90>;
+		rotation = <270>;
 
 		port {
 			ov13b10_ep: endpoint {
@@ -1661,7 +1661,7 @@
 		dvdd-supply = <&cam_front_dvdd>;
 
 		orientation = <0>;
-		rotation = <270>;
+		rotation = <90>;
 
 		port {
 			ov32b40_ep: endpoint {
