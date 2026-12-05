@@ -32,7 +32,8 @@
 
 #define IMX766_REG_AGAIN		0x0204
 #define IMX766_AGAIN_MIN		0
-#define IMX766_AGAIN_MAX		978
+/* 14-bit reciprocal gain 16384 / (16384 - code); 16128 gives 64x. */
+#define IMX766_AGAIN_MAX		16128
 #define IMX766_AGAIN_STEP		1
 #define IMX766_AGAIN_DEFAULT		0
 
@@ -41,9 +42,6 @@
 #define IMX766_INCLK_RATE		19200000
 #define IMX766_LINK_FREQ		835200000ULL
 #define IMX766_NUM_DATA_LANES		3
-
-#define IMX766_REG_MIN			0x00
-#define IMX766_REG_MAX			0xffff
 
 struct imx766_reg {
 	u16 address;
@@ -477,7 +475,8 @@ static const struct imx766_reg imx766_4096x3072_regs[] = {
 static const struct imx766_mode supported_mode = {
 	.width = 4096,
 	.height = 3072,
-	.code = MEDIA_BUS_FMT_SRGGB10_1X10,
+	/* imx766_init_regs sets 0x0101 = 0x03 (H+V flip), turning RGGB into BGGR. */
+	.code = MEDIA_BUS_FMT_SBGGR10_1X10,
 	.hblank = 11520,
 	.vblank = 152,
 	.vblank_min = 152,
@@ -967,7 +966,7 @@ static int imx766_init_controls(struct imx766 *imx766)
 
 	imx766->hblank_ctrl = v4l2_ctrl_new_std(ctrl_hdlr, &imx766_ctrl_ops,
 						V4L2_CID_HBLANK,
-						IMX766_REG_MIN, IMX766_REG_MAX,
+						mode->hblank, mode->hblank,
 						1, mode->hblank);
 	if (imx766->hblank_ctrl)
 		imx766->hblank_ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;

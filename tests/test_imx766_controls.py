@@ -292,6 +292,14 @@ class IMX766ControlsTests(unittest.TestCase):
         self.assertEqual((mode_value("width"), mode_value("height")), (4096, 3072))
         self.assertEqual((mode_value("vblank"), mode_value("vblank_min")), (152, 152))
         self.assertEqual(mode_value("vblank_max"), 65535 - 3072)
+        self.assertEqual(number("IMX766_AGAIN_MIN"), 0)
+        self.assertEqual(number("IMX766_AGAIN_MAX"), 16128)
+        mode_block = re.search(r"supported_mode\s*=\s*\{(.*?)\.reg_list", C_SOURCE, re.S)
+        self.assertIsNotNone(mode_block)
+        self.assertRegex(mode_block[1], r"\.code\s*=\s*MEDIA_BUS_FMT_SBGGR10_1X10,")
+        init_regs = re.search(r"imx766_init_regs\[\]\s*=\s*\{(.*?)\n\};", C_SOURCE, re.S)
+        self.assertIsNotNone(init_regs)
+        self.assertRegex(init_regs[1], r"\{\s*0x0101,\s*0x03\s*\}")
         registers = re.search(r"imx766_4096x3072_regs\[\]\s*=\s*\{(.*?)\n\};",
                               C_SOURCE, re.S)
         self.assertIsNotNone(registers)
@@ -304,8 +312,13 @@ class IMX766ControlsTests(unittest.TestCase):
         self.assertRegex(creation, r"V4L2_CID_EXPOSURE, IMX766_EXPOSURE_MIN, "
                                   r"lpfr - IMX766_EXPOSURE_OFFSET, "
                                   r"IMX766_EXPOSURE_STEP, IMX766_EXPOSURE_DEFAULT\)")
+        self.assertRegex(creation, r"V4L2_CID_ANALOGUE_GAIN, IMX766_AGAIN_MIN, "
+                                  r"IMX766_AGAIN_MAX, IMX766_AGAIN_STEP, "
+                                  r"IMX766_AGAIN_DEFAULT\)")
         self.assertRegex(creation, r"V4L2_CID_VBLANK, mode->vblank_min, "
                                   r"mode->vblank_max, 1, mode->vblank\)")
+        self.assertRegex(creation, r"V4L2_CID_HBLANK, mode->hblank, "
+                                  r"mode->hblank, 1, mode->hblank\)")
 
     def test_vblank_alone_updates_frame_length_exposure_and_gain(self):
         for blanking in (152, 1000, mode_value("vblank_max"), 152):
