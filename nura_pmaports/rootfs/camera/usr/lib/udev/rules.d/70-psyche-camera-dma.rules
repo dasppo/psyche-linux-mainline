@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+# SoftwareISP needs a CPU-mappable DMA buffer provider for desktop cameras.
+ACTION=="add|change", SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"

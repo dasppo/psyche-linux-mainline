@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -58,6 +59,28 @@ class MainlineContract(unittest.TestCase):
         audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
         self.assertIn(f'read("cat", "/etc/wireplumber/wireplumber.conf.d/{name}")', audit)
         self.assertIn(f'(ROOT / "nura_pmaports/audio/{name}").read_bytes()', audit)
+
+    def test_camera_dma_heap_access_is_scoped_installed_and_audited(self):
+        name = "70-psyche-camera-dma.rules"
+        source = f"nura_pmaports/rootfs/camera/usr/lib/udev/rules.d/{name}"
+        rules = [line for line in (ROOT / source).read_text().splitlines()
+                 if line.strip() and not line.startswith("#")]
+        self.assertEqual(len(rules), 1)
+        fields = re.findall(r'(\w+)(==|=)"([^"]+)"', rules[0])
+        self.assertEqual(fields, [
+            ("ACTION", "==", "add|change"),
+            ("SUBSYSTEM", "==", "dma_heap"),
+            ("KERNEL", "==", "system"),
+            ("GROUP", "=", "video"),
+            ("MODE", "=", "0660"),
+        ])
+        build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
+        self.assertIn(f'"$overlays/camera/usr/lib/udev/rules.d/{name}"', build)
+        self.assertIn(f'"$rootfs/etc/udev/rules.d/{name}"', build)
+        audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
+        self.assertIn(f'camera_rule = "/etc/udev/rules.d/{name}"', audit)
+        self.assertIn(f'(ROOT / "{source}").read_bytes()', audit)
+        self.assertIn('read("stat", camera_rule)', audit)
 
     def test_initramfs_and_modem_policy_use_same_image(self):
         policy = json.loads((ROOT / "nura_pmaports/rootfs/modem/etc/psyche-modem/policy.json").read_text())

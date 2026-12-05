@@ -253,6 +253,8 @@ install -D -m 0755 "$overlays/sensors/etc/init.d/psyche-sensor-init" \
     "$rootfs/etc/init.d/psyche-sensor-init"
 install -D -m 0644 "$overlays/sensors/usr/lib/udev/rules.d/99-psyche-sensor.rules" \
     "$rootfs/etc/udev/rules.d/99-psyche-sensor.rules"
+install -D -m 0644 "$overlays/camera/usr/lib/udev/rules.d/70-psyche-camera-dma.rules" \
+    "$rootfs/etc/udev/rules.d/70-psyche-camera-dma.rules"
 
 # Three-button policy daemon. It owns the built-in power and volume devices so
 # the display manager and the daemon cannot apply the same key action twice.

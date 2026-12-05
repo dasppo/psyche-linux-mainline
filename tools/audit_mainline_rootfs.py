@@ -323,6 +323,14 @@ def audit(image, bundle, hardware):
         read("stat", path)
     cameras = set((ROOT / "nura_pmaports/rootfs/camera-packages.txt").read_text().splitlines())
     require(cameras <= packages, f"Missing camera packages: {cameras - packages}")
+    camera_rule = "/etc/udev/rules.d/70-psyche-camera-dma.rules"
+    require(read("cat", camera_rule) ==
+            (ROOT / "nura_pmaports/rootfs/camera/usr/lib/udev/rules.d/70-psyche-camera-dma.rules").read_bytes(),
+            "Camera DMA heap access policy differs from its overlay")
+    camera_rule_stat = read("stat", camera_rule)
+    require(re.search(rb"Mode:\s+0644\b", camera_rule_stat) and
+            re.search(rb"User:\s+0\s+Group:\s+0\b", camera_rule_stat),
+            "Camera DMA heap rule ownership or mode mismatch")
     ucm = "/usr/share/alsa/ucm2"
     for name in ("psyche.conf", "HiFi.conf"):
         path = f"Xiaomi/psyche/{name}"
