@@ -3020,6 +3020,7 @@ static int ov32b40_power_off(struct device *dev)
 
 static int ov32b40_probe(struct i2c_client *client)
 {
+	struct v4l2_fwnode_device_properties props;
 	struct ov32b40 *s;
 	struct fwnode_handle *ep;
 	struct v4l2_fwnode_endpoint bus_cfg = { .bus_type = V4L2_MBUS_CSI2_DPHY };
@@ -3075,7 +3076,9 @@ static int ov32b40_probe(struct i2c_client *client)
 	dev_info(s->dev, "detected ov32b40 (%#x)\n", chip_id);
 
 	s->cur_mode = &supported_mode;
-	v4l2_ctrl_handler_init(&s->ctrl_handler, 6);
+	ret = v4l2_ctrl_handler_init(&s->ctrl_handler, 8);
+	if (ret)
+		goto err_power;
 	s->ctrl_handler.lock = &s->mutex;
 	s->exp_ctrl = v4l2_ctrl_new_std(&s->ctrl_handler, &ov32b40_ctrl_ops,
 					V4L2_CID_EXPOSURE, SENSOR_EXP_MIN,
@@ -3105,6 +3108,16 @@ static int ov32b40_probe(struct i2c_client *client)
 		ret = s->ctrl_handler.error;
 		goto err_ctrl;
 	}
+
+	ret = v4l2_fwnode_device_parse(s->dev, &props);
+	if (ret)
+		goto err_ctrl;
+
+	ret = v4l2_ctrl_new_fwnode_properties(&s->ctrl_handler,
+					      &ov32b40_ctrl_ops, &props);
+	if (ret)
+		goto err_ctrl;
+
 	s->sd.ctrl_handler = &s->ctrl_handler;
 
 	s->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;

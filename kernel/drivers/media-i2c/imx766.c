@@ -923,12 +923,13 @@ static int imx766_power_off(struct device *dev)
 
 static int imx766_init_controls(struct imx766 *imx766)
 {
+	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr = &imx766->ctrl_handler;
 	const struct imx766_mode *mode = imx766->cur_mode;
 	u32 lpfr = mode->vblank + mode->height;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 6);
+	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 8);
 	if (ret)
 		return ret;
 
@@ -976,9 +977,22 @@ static int imx766_init_controls(struct imx766 *imx766)
 		return ctrl_hdlr->error;
 	}
 
+	ret = v4l2_fwnode_device_parse(imx766->dev, &props);
+	if (ret)
+		goto err_ctrl;
+
+	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &imx766_ctrl_ops,
+					      &props);
+	if (ret)
+		goto err_ctrl;
+
 	v4l2_ctrl_cluster(2, &imx766->exp_ctrl);
 	imx766->sd.ctrl_handler = ctrl_hdlr;
 	return 0;
+
+err_ctrl:
+	v4l2_ctrl_handler_free(ctrl_hdlr);
+	return ret;
 }
 
 static int imx766_probe(struct i2c_client *client)
