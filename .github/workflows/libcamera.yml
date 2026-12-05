@@ -43,7 +43,7 @@ jobs:
             --workdir /build alpine:3.24 sh -eu <<'SH'
           test "$(apk --print-arch)" = aarch64
           apk add --no-cache bash build-base meson pkgconf python3 curl ca-certificates \
-            patch coreutils eudev-dev glib-dev gnutls-dev gst-plugins-base-dev \
+            patch coreutils openssl eudev-dev glib-dev gnutls-dev gst-plugins-base-dev \
             libevent-dev libunwind-dev libyuv-dev linux-headers py3-jinja2 \
             py3-ply py3-yaml python3-dev qt6-qtbase-dev qt6-qttools-dev \
             tiff-dev yaml-dev

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from shutil import which
 import subprocess
 import tempfile
 import unittest
@@ -127,6 +128,23 @@ class LibcameraBuildTests(unittest.TestCase):
             hashlib.sha256((overlay / "usr/lib/libcamera.so.0.7.1").read_bytes()).hexdigest(),
         )
 
+    def test_missing_signing_tool_aborts_before_compilation(self):
+        isolated = self.root / "without-signing-tool"
+        isolated.mkdir()
+        for tool in ("dirname", "basename", "grep", "python3"):
+            (isolated / tool).symlink_to(which(tool))
+        for tool in ("c++", "meson", "strip", "pkg-config"):
+            (isolated / tool).symlink_to(self.bin / tool)
+        result = subprocess.run(
+            [which("bash"), str(SCRIPT), str(self.source), str(self.output)],
+            env={**self.env, "PATH": str(isolated)}, capture_output=True, text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Required build tool is missing: openssl", result.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.log.exists())
+
     def test_workflow_is_manual_clean_main_native(self):
         workflow = (ROOT / ".github/workflows/libcamera.yml").read_text()
         self.assertIn("on:\n  workflow_dispatch:\n\n", workflow)
@@ -135,6 +153,8 @@ class LibcameraBuildTests(unittest.TestCase):
         self.assertIn("nura_pmaports/patches/libcamera/qcam-screen-orientation.patch", workflow)
         self.assertIn("nura_pmaports/patches/libcamera/imx766-sensor-helper.patch", workflow)
         self.assertIn("bash /work/tools/build_libcamera.sh", workflow)
+        packages = workflow.split("apk add --no-cache", 1)[1].split("export SOURCE_URL", 1)[0]
+        self.assertIn("openssl", packages.split())
 
 
 if __name__ == "__main__":

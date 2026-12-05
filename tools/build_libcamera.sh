@@ -29,7 +29,7 @@ done
 
 cxx=${CXX:-c++}
 strip_bin=${STRIP:-strip}
-for command in "$cxx" "$strip_bin" meson pkg-config python3; do
+for command in "$cxx" "$strip_bin" meson pkg-config python3 openssl; do
     command -v "$command" >/dev/null || fail "Required build tool is missing: $command"
 done
 compiler_version=$("$cxx" -dumpfullversion -dumpversion)
