@@ -106,7 +106,26 @@ def audit_reserved(tree):
                 "ramoops must use the stock write-combined mapping")
 
 
+def audit_display_handoff(tree):
+    mdss = f"{SOC}/display-subsystem@ae00000"
+    tlmm = f"{SOC}/pinctrl@f100000"
+    reset = f"{tlmm}/panel-reset-init-state"
+    panel = f"{mdss}/dsi@ae94000/panel@0"
+    equal(tree, mdss, "pinctrl-names", "init default")
+    equal(tree, mdss, "pinctrl-0", tree.cells(reset, "phandle"))
+    equal(tree, mdss, "pinctrl-1", ())
+    equal(tree, reset, "pins", "gpio12")
+    equal(tree, reset, "function", "gpio")
+    equal(tree, reset, "drive-strength", (8,))
+    require({"output-low", "bias-disable"} <= set(tree.props(reset)),
+            "Panel reset must be asserted before MDSS probe")
+    require(not {"output-high", "input-enable", "output-disable"} & set(tree.props(reset)),
+            "Panel reset init state must keep driving low")
+    equal(tree, panel, "reset-gpios", (*tree.cells(tlmm, "phandle"), 12, 1))
+
+
 def audit_platform(tree):
+    audit_display_handoff(tree)
     uart = tree.text("/aliases", "serial0")
     require(uart.endswith("/serial@a90000"), "serial0 must use UART12")
     equal(tree, "/chosen", "stdout-path", "serial0:115200n8")

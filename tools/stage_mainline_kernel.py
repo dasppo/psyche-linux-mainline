@@ -31,6 +31,7 @@ PATCHES = (
     "0015-usb-typec-qcom-pmic-typec-add-shutdown.patch",
     "0016-qcom-pmic-typec-stop-notifications.patch",
     "0017-camss-sm8250-shared-clock-rates.patch",
+    "0018-drm-msm-mdss-release-init-pins.patch",
 )
 
 

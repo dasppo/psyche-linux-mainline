@@ -122,7 +122,8 @@ static int csot_l3a_on(struct csot_l3a_panel *ctx, int vrefresh)
 				     0x01, 0x7e, 0x00, 0x0f, 0x08, 0xbb, 0x04, 0x3d,
 				     0x10, 0xf0);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x03, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x07, 0xff);
+	/* Keep the panel dark until DSC is configured and the bridge is enabled. */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x00, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
 	mipi_dsi_dcs_set_tear_on_multi(&dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
 	mipi_dsi_dcs_set_column_address_multi(&dsi_ctx, 0x0000, 1080 - 1);
@@ -139,21 +140,20 @@ static int csot_l3a_on(struct csot_l3a_panel *ctx, int vrefresh)
 
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
-	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 50);
 
 	return dsi_ctx.accum_err;
 }
 
-static u8 csot_l3a_read_pwr(struct csot_l3a_panel *ctx)
+static int csot_l3a_read_pwr(struct csot_l3a_panel *ctx, u8 *pwr)
 {
 	unsigned long saved_flags = ctx->dsi->mode_flags;
-	u8 pwr = 0;
+	int ret;
 
+	*pwr = 0;
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-	mipi_dsi_dcs_read(ctx->dsi, MIPI_DCS_GET_POWER_MODE, &pwr, 1);
+	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, pwr);
 	ctx->dsi->mode_flags = saved_flags;
-	return pwr;
+	return ret;
 }
 
 static int csot_l3a_prepare(struct drm_panel *panel)
@@ -175,16 +175,18 @@ static int csot_l3a_prepare(struct drm_panel *panel)
 		if (ret < 0)
 			goto err_disable;
 
-		pwr = csot_l3a_read_pwr(ctx);
-		if ((pwr & 0x14) == 0x14)
+		ret = csot_l3a_read_pwr(ctx, &pwr);
+		/* DISPLAY_ON is deliberately deferred to enable(). */
+		if (!ret && (pwr & MIPI_DSI_DCS_POWER_MODE_SLEEP))
 			break;
-		dev_warn(dev, "wake attempt %d got PWR=%02x, retrying reset\n",
-			 attempt + 1, pwr);
+		dev_warn(dev, "wake attempt %d failed (%d, PWR=%02x)\n",
+			 attempt + 1, ret, pwr);
 	}
 
-	if ((pwr & 0x14) != 0x14) {
+	if (ret < 0 || !(pwr & MIPI_DSI_DCS_POWER_MODE_SLEEP)) {
 		dev_err(dev, "panel failed to wake after retries (PWR=%02x)\n", pwr);
-		ret = -EIO;
+		if (!ret)
+			ret = -EIO;
 		goto err_disable;
 	}
 
@@ -203,12 +205,48 @@ static int csot_l3a_prepare(struct drm_panel *panel)
 	}
 
 	msleep(28);
-	dev_info(dev, "ready %dHz 8-bpc DSC (PWR=%02x)\n", vrefresh, csot_l3a_read_pwr(ctx));
+	dev_info(dev, "prepared %dHz 8-bpc DSC (PWR=%02x)\n", vrefresh, pwr);
 	return 0;
 
 err_disable:
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(csot_l3a_supplies), ctx->supplies);
+	return ret;
+}
+
+static int csot_l3a_enable(struct drm_panel *panel)
+{
+	struct csot_l3a_panel *ctx = to_csot_l3a(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	u8 expected = MIPI_DSI_DCS_POWER_MODE_SLEEP | MIPI_DSI_DCS_POWER_MODE_DISPLAY;
+	u8 pwr;
+	int ret;
+
+	if (!panel->prepared)
+		return -EIO;
+
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+	mipi_dsi_msleep(&dsi_ctx, 50);
+	ret = dsi_ctx.accum_err;
+	if (ret < 0)
+		goto err_display_off;
+
+	ret = csot_l3a_read_pwr(ctx, &pwr);
+	if (ret < 0)
+		goto err_display_off;
+
+	if ((pwr & expected) != expected) {
+		dev_err(&ctx->dsi->dev, "panel failed to enable (PWR=%02x)\n", pwr);
+		ret = -EIO;
+		goto err_display_off;
+	}
+
+	/* drm_panel_enable() restores the requested backlight after this returns. */
+	return 0;
+
+err_display_off:
+	mipi_dsi_dcs_set_display_off(ctx->dsi);
 	return ret;
 }
 
@@ -307,6 +345,7 @@ static int csot_l3a_get_modes(struct drm_panel *panel,
 
 static const struct drm_panel_funcs csot_l3a_panel_funcs = {
 	.prepare = csot_l3a_prepare,
+	.enable = csot_l3a_enable,
 	.disable = csot_l3a_disable,
 	.unprepare = csot_l3a_unprepare,
 	.get_modes = csot_l3a_get_modes,
@@ -363,7 +402,7 @@ static int csot_l3a_probe(struct mipi_dsi_device *dsi)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to get regulators\n");
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");

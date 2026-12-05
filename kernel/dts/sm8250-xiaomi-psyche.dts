@@ -474,6 +474,14 @@
 &tlmm {
 	gpio-reserved-ranges = <28 4>, <40 4>;
 
+	panel_reset_init: panel-reset-init-state {
+		pins = "gpio12";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+		output-low;
+	};
+
 	panel_reset_active: panel-reset-active-state {
 		pins = "gpio12";
 		function = "gpio";
@@ -585,6 +593,10 @@
 };
 
 &mdss {
+	/* Blank the inherited panel before MDSS resets the display pipeline. */
+	pinctrl-names = "init", "default";
+	pinctrl-0 = <&panel_reset_init>;
+	pinctrl-1 = <>;
 	status = "okay";
 };
 

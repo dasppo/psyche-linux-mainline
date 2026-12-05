@@ -1,0 +1,39 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+Select the default pin state after MDSS initialization and before creating
+its children. An init state can hold a downstream panel in reset while the
+display pipeline is reset. Release those temporary pin mux claims before
+the panel driver requests its own pins. Devices without an init state keep
+their existing default state.
+
+---
+diff --git a/drivers/gpu/drm/msm/msm_mdss.c b/drivers/gpu/drm/msm/msm_mdss.c
+--- a/drivers/gpu/drm/msm/msm_mdss.c
++++ b/drivers/gpu/drm/msm/msm_mdss.c
+@@ -12,6 +12,7 @@
+ #include <linux/irqdesc.h>
+ #include <linux/irqchip/chained_irq.h>
+ #include <linux/of_platform.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
+@@ -479,10 +480,18 @@
+ 
+ 	platform_set_drvdata(pdev, mdss);
+ 
++	/* Release init pin ownership before the children request their pins. */
++	ret = pinctrl_select_default_state(dev);
++	if (ret) {
++		msm_mdss_destroy(mdss);
++		return dev_err_probe(dev, ret,
++				     "failed to select default pins\n");
++	}
++
+ 	/*
+ 	 * MDP5/DPU based devices don't have a flat hierarchy. There is a top
+ 	 * level parent: MDSS, and children: MDP5/DPU, DSI, HDMI, eDP etc.
+ 	 * Populate the children devices, find the MDP5/DPU node, and then add
+ 	 * the interfaces to our components list.
+ 	 */
+ 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
