@@ -341,6 +341,26 @@ def audit(image, bundle, hardware):
             re.search(rb"User:\s+0\s+Group:\s+0\b", camera_entry_stat),
             "Camera entry ownership or mode mismatch")
     qcam_binary = os.environ.get("PSYCHE_QCAM_BINARY")
+    libcamera_overlay = os.environ.get("PSYCHE_LIBCAMERA_OVERLAY")
+    if libcamera_overlay:
+        overlay_usr = Path(libcamera_overlay) / "usr"
+        require(overlay_usr.is_dir(), "Missing libcamera overlay usr directory")
+        expected_ipas = set()
+        for path in sorted(p for p in overlay_usr.rglob("*") if p.is_file()):
+            rel = "/" + str(path.relative_to(Path(libcamera_overlay)))
+            if rel == "/usr/bin/qcam" and qcam_binary:
+                continue
+            if rel.startswith("/usr/lib/libcamera/ipa/"):
+                expected_ipas.add(Path(rel).name)
+            require(read("cat", rel) == path.read_bytes(),
+                    f"libcamera overlay file mismatch: {rel}")
+            file_stat = read("stat", rel)
+            mode_expect = rb"Mode:\s+0644\b" if rel.endswith(".sign") else rb"Mode:\s+0755\b"
+            require(re.search(mode_expect, file_stat) and
+                    re.search(rb"User:\s+0\s+Group:\s+0\b", file_stat),
+                    f"libcamera overlay ownership or mode mismatch: {rel}")
+        require(set(names("/usr/lib/libcamera/ipa")) == expected_ipas,
+                "Unexpected or missing IPA modules alongside libcamera overlay")
     if qcam_binary:
         require(read("cat", "/usr/bin/qcam") == Path(qcam_binary).read_bytes(),
                 "qcam differs from the supplied executable")

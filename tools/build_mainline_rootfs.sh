@@ -26,6 +26,7 @@ apk_static=${PSYCHE_APK_EXECUTABLE:?Set PSYCHE_APK_EXECUTABLE}
 cache_base=${PSYCHE_APK_CACHE:?Set PSYCHE_APK_CACHE}
 slpi_ssc_apk=${PSYCHE_SSC_APK:?Set PSYCHE_SSC_APK}
 qcam_binary=${PSYCHE_QCAM_BINARY:-}
+libcamera_overlay=${PSYCHE_LIBCAMERA_OVERLAY:-}
 img_size="${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" property "$desktop" rootfs_size)}"
 if [[ $# == 1 && $1 == --preflight ]]; then
     preflight=1
@@ -45,6 +46,32 @@ require_file() { [[ -s "$1" ]] || { printf '[FAIL] Missing input: %s\n' "$1" >&2
 require_file "$authorized_keys"
 require_file "$minirootfs_tgz"
 require_file "$slpi_ssc_apk"
+if [[ -n $libcamera_overlay ]]; then
+    [[ -d $libcamera_overlay/usr && ! -L $libcamera_overlay ]] || {
+        printf '[FAIL] Missing libcamera overlay usr tree: %s\n' "$libcamera_overlay" >&2
+        exit 1
+    }
+    for rel in \
+        usr/lib/libcamera.so.0.7.1 \
+        usr/lib/libcamera-base.so.0.7.1 \
+        usr/lib/libcamera/ipa/ipa_soft_simple.so \
+        usr/lib/libcamera/ipa/ipa_soft_simple.so.sign \
+        usr/bin/qcam; do
+        require_file "$libcamera_overlay/$rel"
+    done
+    python3 - "$libcamera_overlay" <<'PYLIBCAM'
+from pathlib import Path
+import sys
+
+overlay = Path(sys.argv[1]) / "usr"
+for path in sorted(p for p in overlay.rglob("*") if p.is_file()):
+    if path.is_symlink():
+        raise SystemExit(f"libcamera overlay contains symlink: {path}")
+    data = path.read_bytes()
+    if data[:4] == b"\x7fELF" and (len(data) < 20 or data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\xb7\x00"):
+        raise SystemExit(f"libcamera overlay ELF is not AArch64: {path}")
+PYLIBCAM
+fi
 if [[ -n $qcam_binary ]]; then
     require_file "$qcam_binary"
     python3 - "$qcam_binary" <<'PYQCAM'
@@ -271,6 +298,14 @@ install -D -m 0644 "$overlays/camera/usr/lib/udev/rules.d/70-psyche-camera-dma.r
     "$rootfs/etc/udev/rules.d/70-psyche-camera-dma.rules"
 install -D -m 0755 "$overlays/camera/usr/local/bin/qcam" \
     "$rootfs/usr/local/bin/qcam"
+if [[ -n $libcamera_overlay ]]; then
+    # Drop stock IPA modules whose signing key differs from the overlaid libcamera.
+    rm -f -- "$rootfs"/usr/lib/libcamera/ipa/ipa*.so*
+    while IFS= read -r -d '' file; do
+        rel=${file#"$libcamera_overlay/"}
+        install -D -m "$([[ $rel == *.sign ]] && echo 0644 || echo 0755)" "$file" "$rootfs/$rel"
+    done < <(find "$libcamera_overlay/usr" -type f -print0)
+fi
 if [[ -n $qcam_binary ]]; then
     install -m 0755 "$qcam_binary" "$rootfs/usr/bin/qcam"
 fi

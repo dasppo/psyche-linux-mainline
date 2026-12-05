@@ -90,9 +90,10 @@ patch --batch --forward --fuzz=0 -d "$LIBCAMERA_SOURCE" -p1 \
 bash tools/build_qcam.sh "$LIBCAMERA_SOURCE" "$QCAM_OUTPUT"
 ```
 
-For offline image assembly, set `PSYCHE_QCAM_BINARY` to the resulting
-AArch64 executable. Assembly installs that file as `/usr/bin/qcam` and the
-rootfs audit verifies its exact bytes, owner and executable mode.
+For offline image assembly, set `PSYCHE_LIBCAMERA_OVERLAY` to the staged
+`rootfs-overlay` directory from [libcamera](.github/workflows/libcamera.yml) (or
+set `PSYCHE_QCAM_BINARY` to override `/usr/bin/qcam` alone). Assembly installs
+those files and the rootfs audit verifies their exact bytes, owner and mode.
 
 ## Offline image assembly
 
@@ -119,6 +120,7 @@ starts. Supply the following paths as environment variables:
 | `DESKTOP` | Desktop profile: `kde` (default), `plasma-mobile`, `xfce`, or `gnome`. `PSYCHE_DESKTOP` is accepted as an alias. |
 | `CROSS_COMPILE` | Compiler prefix for the RDP helper in KDE profiles. Defaults to `aarch64-linux-gnu-`. |
 | `PSYCHE_QCAM_BINARY` | Optional prebuilt AArch64 qcam executable linked against the rootfs libcamera and Qt versions. |
+| `PSYCHE_LIBCAMERA_OVERLAY` | Optional prebuilt AArch64 patched libcamera `rootfs-overlay` directory (`libcamera.so.0.7.1`, `ipa_soft_simple.so`, `qcam`). |
 
 The sensor userspace patches are in [nura_pmaports/patches/slpi/](nura_pmaports/patches/slpi/).
 [pil_squash.py](tools/pil_squash.py) can combine split Qualcomm firmware into a

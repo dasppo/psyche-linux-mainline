@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: libcamera
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: libcamera
+  cancel-in-progress: false
+
+jobs:
+  libcamera:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - name: Check out main
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Require clean dispatched main
+        run: |
+          test "$(git branch --show-current)" = main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test -s nura_pmaports/patches/libcamera/qcam-screen-orientation.patch
+          test -s nura_pmaports/patches/libcamera/imx766-sensor-helper.patch
+      - name: Check the build tool with synthetic inputs
+        run: |
+          bash -n tools/build_libcamera.sh
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tests.test_libcamera_build
+      - name: Build patched libcamera in native Alpine
+        run: |
+          mkdir "$RUNNER_TEMP/libcamera-work"
+          docker run --rm -i \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/work,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/libcamera-work,dst=/build" \
+            --env SOURCE_REVISION="$GITHUB_SHA" \
+            --workdir /build alpine:3.24 sh -eu <<'SH'
+          test "$(apk --print-arch)" = aarch64
+          apk add --no-cache bash build-base meson pkgconf python3 curl ca-certificates \
+            patch coreutils eudev-dev glib-dev gnutls-dev gst-plugins-base-dev \
+            libevent-dev libunwind-dev libyuv-dev linux-headers py3-jinja2 \
+            py3-ply py3-yaml python3-dev qt6-qtbase-dev qt6-qttools-dev \
+            tiff-dev yaml-dev
+          export SOURCE_URL=https://gitlab.freedesktop.org/camera/libcamera/-/archive/v0.7.1/libcamera-v0.7.1.tar.gz
+          # Archive SHA-512 cross-checked against Alpine's 3.24-stable libcamera APKBUILD.
+          # https://raw.githubusercontent.com/alpinelinux/aports/3.24-stable/community/libcamera/APKBUILD
+          export SOURCE_SHA256=0904342980cb228a7f930ddee813de9f6196bca38a15670e0fb6072a0d143f1d
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            "$SOURCE_URL" --output libcamera-v0.7.1.tar.gz
+          printf '%s  %s\n' "$SOURCE_SHA256" libcamera-v0.7.1.tar.gz | sha256sum -c -
+          tar -xzf libcamera-v0.7.1.tar.gz
+          for p in qcam-screen-orientation.patch imx766-sensor-helper.patch; do
+            patch --batch --forward --fuzz=0 -d libcamera-v0.7.1 -p1 \
+              < "/work/nura_pmaports/patches/libcamera/$p"
+          done
+          bash /work/tools/build_libcamera.sh /build/libcamera-v0.7.1 /build/libcamera-output
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path("libcamera-output/build-metadata.json")
+          metadata = json.loads(path.read_text())
+          patches = {
+              name: hashlib.sha256(
+                  Path("/work/nura_pmaports/patches/libcamera", name).read_bytes()
+              ).hexdigest()
+              for name in ("qcam-screen-orientation.patch", "imx766-sensor-helper.patch")
+          }
+          metadata.update({
+              "upstream_archive_url": os.environ["SOURCE_URL"],
+              "upstream_archive_sha256": os.environ["SOURCE_SHA256"],
+              "patch_sha256s": patches,
+              "repository_revision": os.environ["SOURCE_REVISION"],
+              "build_environment": "Alpine 3.24 aarch64",
+          })
+          path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+          PY
+          SH
+      - name: Upload libcamera overlay and public build metadata
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: libcamera-0.7.1-aarch64
+          path: |
+            ${{ runner.temp }}/libcamera-work/libcamera-output/rootfs-overlay
+            ${{ runner.temp }}/libcamera-work/libcamera-output/build-metadata.json
+          if-no-files-found: error
+          retention-days: 3

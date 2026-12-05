@@ -42,6 +42,12 @@ modifies the qcam application in [libcamera](https://github.com/libcamera-org/li
 The affected files retain Google Inc.'s copyright notice and the
 [GNU General Public License, version 2](LICENSES/GPL-2.0.txt) or later.
 
+The [IMX766 sensor helper patch](nura_pmaports/patches/libcamera/imx766-sensor-helper.patch)
+modifies `camera_sensor_helper.cpp`, `camera_sensor_properties.cpp` and `soft_simple.cpp`
+in [libcamera](https://github.com/libcamera-org/libcamera).
+The affected files retain Google Inc.'s and Linaro Ltd.'s copyright notices and
+the GNU Lesser General Public License, version 2.1 or later (`LGPL-2.1-or-later`).
+
 The [SDDM OpenRC service](nura_pmaports/rootfs/desktops/kde/sddm.initd) is
 derived from Alpine aports `community/sddm/sddm.initd` and retains the
 [GNU General Public License, version 2](LICENSES/GPL-2.0.txt) or later.
