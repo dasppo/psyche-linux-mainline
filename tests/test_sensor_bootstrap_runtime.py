@@ -22,10 +22,10 @@ logger() { :; }
 sleep() { :; }
 gdbus() {
     case "$*" in
-        *org.freedesktop.PolicyKit1*)
+        "call --system --dest org.freedesktop.PolicyKit1 --object-path /org/freedesktop/PolicyKit1/Authority --method org.freedesktop.DBus.Peer.Ping")
             event polkit-query
             return "${POLKIT_RC:-0}" ;;
-        *HasAccelerometer*)
+        "call --system --dest net.hadess.SensorProxy --object-path /net/hadess/SensorProxy --method org.freedesktop.DBus.Properties.Get net.hadess.SensorProxy HasAccelerometer")
             event accel-query
             printf '%s\n' "$ACCEL_OUTPUT"
             return "${ACCEL_RC:-0}" ;;
