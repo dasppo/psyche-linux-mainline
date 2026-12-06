@@ -543,7 +543,6 @@ class VolumeController:
         self.step_percent = step_percent
         self.wpctl_retry_after = 0.0
         self.osd_retry_after = 0.0
-        self.control_ids: dict[str, int] = {}
         self.session: DesktopSession | None = None
         self.percent: int | None = None
 
@@ -618,12 +617,9 @@ class VolumeController:
             return False
 
         for control, maximum in SAFE_ALSA_CONTROLS:
-            numid = self.control_ids.get(control)
+            numid = parse_amixer_control_id(controls_result.stdout, control)
             if numid is None:
-                numid = parse_amixer_control_id(controls_result.stdout, control)
-                if numid is None:
-                    continue
-                self.control_ids[control] = numid
+                continue
             try:
                 current_result = subprocess.run(
                     [amixer, "-c", "0", "cget", f"numid={numid}"],

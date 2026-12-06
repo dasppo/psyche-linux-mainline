@@ -213,6 +213,51 @@ class VolumeFeedbackTests(unittest.TestCase):
         self.assertEqual(self.volume.percent, 5)
         self.assertEqual(self.feedback, [])
 
+    def test_alsa_refreshes_control_ids_after_reenumeration(self):
+        self.alsa_audio()
+        self.assertTrue(self.volume.adjust(1))
+        controls = {
+            1: ("SPK Analog PCM Volume", 10),
+            2: ("RCV Analog PCM Volume", 4),
+            3: ("SPK Digital PCM Volume", 300),
+            4: ("RCV Digital PCM Volume", 250),
+        }
+        writes = []
+
+        def run(arguments, **kwargs):
+            action = arguments[3]
+            if action == "controls":
+                output = "\n".join(f"numid={i},iface=MIXER,name='{name}'"
+                                   for i, (name, _) in controls.items())
+            else:
+                numid = int(arguments[4].split("=")[1])
+                name, actual = controls[numid]
+                if action == "cset":
+                    actual = int(arguments[5])
+                    writes.append((numid, name, actual))
+                output = amixer_text(numid, name, 913, actual)
+            return subprocess.CompletedProcess(arguments, 0, output, "")
+
+        self.keyd["subprocess"].run = run
+        self.assertTrue(self.volume.adjust(1))
+        self.assertEqual(writes, [(3, "SPK Digital PCM Volume", 333),
+                                  (4, "RCV Digital PCM Volume", 278)])
+
+    def test_alsa_skips_removed_controls_even_when_old_ids_are_reused(self):
+        self.alsa_audio()
+        self.assertTrue(self.volume.adjust(1))
+
+        def run(arguments, **kwargs):
+            self.assertEqual(arguments[3], "controls",
+                             "must not access a removed control through its old numid")
+            output = ("numid=1,iface=MIXER,name='SPK Analog PCM Volume'\n"
+                      "numid=2,iface=MIXER,name='RCV Analog PCM Volume'\n")
+            return subprocess.CompletedProcess(arguments, 0, output, "")
+
+        self.keyd["subprocess"].run = run
+        self.assertFalse(self.volume.adjust(1))
+        self.assertIsNone(self.volume.percent)
+
     def test_failed_alsa_write_produces_no_success_feedback(self):
         self.alsa_audio(set_ok=False)
         self.assertFalse(self.volume.adjust(1))
