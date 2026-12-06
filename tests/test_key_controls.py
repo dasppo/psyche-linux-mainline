@@ -2,6 +2,7 @@
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -202,6 +203,123 @@ class HardwareKeyContract(unittest.TestCase):
         self.assertEqual(keyd["parse_config"]("backlight_min_brightness=-1\n")["backlight_min_brightness"], 0)
         overlay = ROOT / "nura_pmaports/rootfs/input/etc/psyche-keyd.conf"
         self.assertEqual(keyd["parse_config"](overlay.read_text())["backlight_min_brightness"], 20)
+
+    def test_backlight_toggle_recovers_a_zero_panel_after_a_restart(self):
+        keyd = load_keyd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = root / "panel0"
+            device.mkdir()
+            (device / "max_brightness").write_text("2048\n")
+            brightness = device / "brightness"
+            brightness.write_text("0\n")
+            # A restarted daemon has lost the level it saved before blanking.
+            backlight = keyd["BacklightController"](root, minimum=20)
+            self.assertEqual(backlight.toggle(), "on")
+            self.assertEqual(brightness.read_text(), "20\n")
+
+    def test_vanished_power_key_cancels_a_pending_long_press(self):
+        keyd = load_keyd()
+        daemon = keyd["KeyDaemon"](keyd["parse_config"]("power_long_command=/run/long\n"))
+        commands = []
+        keyd["run_command"] = lambda line, **kwargs: commands.append(line) or True
+        read_end, write_end = os.pipe()
+        device = keyd["InputDevice"](Path("/dev/input/event0"), "pm8941_pwrkey",
+                                     keyd["KEY_POWER"], read_end)
+        daemon._power_event(1, 100.0)
+        self.assertEqual(daemon.power_started, 100.0)
+        daemon._drop(device)
+        daemon._run_timers(101.0)
+        os.close(write_end)
+        self.assertIsNone(daemon.power_started)
+        self.assertEqual(commands, [])
+
+    def test_vanished_volume_key_stops_the_pending_repeat(self):
+        keyd = load_keyd()
+        daemon = keyd["KeyDaemon"](keyd["parse_config"](""))
+        calls = []
+        daemon.volume.adjust = lambda direction: calls.append(direction) or True
+        daemon._volume_event(keyd["KEY_VOLUMEUP"], 1, 0.0)
+        self.assertIn(keyd["KEY_VOLUMEUP"], daemon.volume_repeat_at)
+        read_end, write_end = os.pipe()
+        device = keyd["InputDevice"](Path("/dev/input/event1"), "GPIO Buttons",
+                                     keyd["KEY_VOLUMEUP"], read_end)
+        daemon._drop(device)
+        daemon._run_timers(5.0)
+        os.close(write_end)
+        self.assertEqual(daemon.volume_repeat_at, {})
+        self.assertEqual(calls, [1])
+
+    def test_kernel_event_timestamps_keep_a_late_long_press_long(self):
+        keyd = load_keyd()
+        daemon = keyd["KeyDaemon"](keyd["parse_config"](
+            "power_long_command=/run/long\n"))
+        actions = []
+        keyd["run_command"] = lambda line, **kwargs: actions.append(line) or True
+        keyd["toggle_display"] = lambda config, backlight=None: actions.append("display")
+        read_end, write_end = os.pipe()
+        device = keyd["InputDevice"](Path("/dev/input/event0"), "pm8941_pwrkey",
+                                     keyd["KEY_POWER"], read_end)
+        base = time.clock_gettime(time.CLOCK_REALTIME)
+
+        def event(at, value):
+            seconds = int(at)
+            return keyd["INPUT_EVENT"].pack(
+                seconds, int(round((at - seconds) * 1_000_000)),
+                keyd["EV_KEY"], keyd["KEY_POWER"], value)
+
+        # Both transitions arrive in one batch, as they do after a blocking
+        # PipeWire or D-Bus call: the duration must come from the kernel.
+        os.write(write_end, event(base, 1) + event(base + 2.5, 0))
+        for item in daemon._read(device):
+            daemon._handle(device, item)
+        os.write(write_end, event(base + 10.0, 1) + event(base + 10.3, 0))
+        for item in daemon._read(device):
+            daemon._handle(device, item)
+        os.close(read_end)
+        os.close(write_end)
+        self.assertEqual(actions, ["/run/long", "display"])
+
+    def test_syn_dropped_forgets_a_press_in_progress(self):
+        keyd = load_keyd()
+        daemon = keyd["KeyDaemon"](keyd["parse_config"](""))
+        read_end, write_end = os.pipe()
+        device = keyd["InputDevice"](Path("/dev/input/event0"), "pm8941_pwrkey",
+                                     keyd["KEY_POWER"], read_end)
+        daemon.power_started = 100.0
+        daemon.power_long_sent = False
+        os.write(write_end, b"".join([
+            keyd["INPUT_EVENT"].pack(0, 0, keyd["EV_KEY"], keyd["KEY_POWER"], 1),
+            keyd["INPUT_EVENT"].pack(0, 0, keyd["EV_SYN"], keyd["SYN_DROPPED"], 0),
+            keyd["INPUT_EVENT"].pack(int(time.clock_gettime(time.CLOCK_REALTIME)), 0,
+                                      keyd["EV_KEY"], keyd["KEY_POWER"], 0),
+        ]))
+        events = daemon._read(device)
+        os.close(read_end)
+        os.close(write_end)
+        self.assertIsNone(daemon.power_started)
+        self.assertEqual([(kind, code, value) for _at, kind, code, value in events],
+                         [(keyd["EV_KEY"], keyd["KEY_POWER"], 0)])
+
+    def test_closed_descriptor_is_dropped_before_any_read(self):
+        keyd = load_keyd()
+        daemon = keyd["KeyDaemon"](keyd["parse_config"](""))
+        daemon.scan = mock.Mock()
+        read_end, write_end = os.pipe()
+        device = keyd["InputDevice"](Path("/dev/input/event0"), "pm8941_pwrkey",
+                                     keyd["KEY_POWER"], read_end)
+        daemon.devices[device.path] = device
+        os.close(read_end)
+        os.close(write_end)
+        poller = mock.Mock()
+        poller.poll.side_effect = [
+            [(read_end, keyd["select"].POLLNVAL), (read_end, keyd["select"].POLLIN)],
+            KeyboardInterrupt,
+        ]
+        with mock.patch.object(keyd["select"], "poll", return_value=poller):
+            with self.assertRaises(KeyboardInterrupt):
+                daemon.run()
+        self.assertEqual(daemon.devices, {})
 
     def test_keyd_uses_kscreen_doctor_to_toggle_and_wake_wayland_dpms(self):
         keyd = load_keyd()

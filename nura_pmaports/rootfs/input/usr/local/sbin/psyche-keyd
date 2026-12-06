@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 EV_KEY = 1
+EV_SYN = 0
+SYN_DROPPED = 3
 KEY_VOLUMEDOWN = 114
 KEY_VOLUMEUP = 115
 KEY_POWER = 116
@@ -269,12 +271,20 @@ class BacklightController:
                 current = int(path.read_text().strip())
             except (OSError, ValueError):
                 continue
+            try:
+                maximum = max(1, int((device / "max_brightness").read_text().strip()))
+            except (OSError, ValueError):
+                maximum = max(1, current)
             if path in self.saved:
                 target = self.saved[path]
                 action = "on"
+            elif current <= 0:
+                # A restarted daemon has no saved level, and a zero panel is
+                # always blanked: restore a visible floor instead of ignoring
+                # the press and leaving the screen black.
+                target = max(1, min(self.minimum or maximum // 2, maximum))
+                action = "on"
             else:
-                if current <= 0:
-                    continue
                 target = 0
                 action = "off"
             try:
@@ -808,8 +818,20 @@ class KeyDaemon:
         except OSError:
             pass
         self.devices.pop(device.path, None)
+        self._forget(device.role)
 
-    def _read(self, device: InputDevice) -> list[tuple[int, int, int]]:
+    def _forget(self, role: int) -> None:
+        """Discard state that a vanished device can never complete."""
+        if role == KEY_POWER:
+            # The release event is gone, so a pending long press would fire on
+            # the next timer tick and power off the device unattended.
+            self.power_started = None
+            self.power_long_sent = False
+            self.mode_switch_on_release = False
+            return
+        self.volume_repeat_at.pop(role, None)
+
+    def _read(self, device: InputDevice) -> list[tuple[float, int, int, int]]:
         try:
             data = os.read(device.fd, INPUT_EVENT.size * 64)
         except BlockingIOError:
@@ -821,11 +843,31 @@ class KeyDaemon:
             self._drop(device)
             return []
         device.pending.extend(data)
-        events = []
+        events: list[tuple[float, int, int, int]] = []
+        offset: float | None = None
         while len(device.pending) >= INPUT_EVENT.size:
-            event = INPUT_EVENT.unpack_from(device.pending)
+            seconds, microseconds, event_type, code, value = INPUT_EVENT.unpack_from(
+                device.pending)
             del device.pending[:INPUT_EVENT.size]
-            events.append((event[2], event[3], event[4]))
+            if offset is None:
+                # input_event timestamps are CLOCK_REALTIME; key policy runs on
+                # CLOCK_BOOTTIME so resume gaps stay visible.  Reading the
+                # offset once per batch keeps press durations independent of how
+                # long a PipeWire or D-Bus call blocked this loop.
+                offset = time.clock_gettime(time.CLOCK_REALTIME) - boottime()
+            if event_type == EV_SYN and code == SYN_DROPPED:
+                # The kernel dropped events: any press in progress has lost its
+                # release, and keeping the stale start time would turn it into
+                # a long press.
+                events.clear()
+                self._forget(KEY_POWER)
+                self.volume_repeat_at.clear()
+                self.mode_gesture.reset()
+                logging.warning("input queue overflow on %s; key state reset",
+                                device.path)
+                continue
+            events.append((seconds + microseconds / 1_000_000.0 - offset,
+                           event_type, code, value))
         return events
 
     def _toggle_session_mode(self) -> None:
@@ -901,8 +943,9 @@ class KeyDaemon:
         else:
             self.volume_repeat_at[code] = now + 1.0
 
-    def _handle(self, device: InputDevice, event: tuple[int, int, int], now: float) -> None:
-        event_type, code, value = event
+    def _handle(self, device: InputDevice,
+                event: tuple[float, int, int, int]) -> None:
+        now, event_type, code, value = event
         if event_type != EV_KEY or code != device.role:
             return
         if value in (0, 1):
@@ -969,14 +1012,15 @@ class KeyDaemon:
                     self.backlight.changed(fd)
                     continue
                 device = by_fd.get(fd)
-                if device is None:
+                if device is None or self.devices.get(device.path) is not device:
+                    # The descriptor was closed earlier in this batch and the
+                    # number may already belong to another device.
                     continue
-                if mask & (select.POLLERR | select.POLLHUP):
+                if mask & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
                     self._drop(device)
                     continue
-                event_time = boottime()
                 for event in self._read(device):
-                    self._handle(device, event, event_time)
+                    self._handle(device, event)
 
             self._run_timers(boottime())
 
