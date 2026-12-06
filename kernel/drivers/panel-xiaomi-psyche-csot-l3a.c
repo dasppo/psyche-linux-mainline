@@ -11,9 +11,13 @@
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 #include <video/mipi_display.h>
 
@@ -34,6 +38,23 @@ struct csot_l3a_panel {
 	struct drm_dsc_config dsc;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data *supplies;
+	struct mutex lifecycle_lock;
+	struct mutex lock;
+	spinlock_t frame_lock;
+	struct delayed_work backlight_work;
+	struct mipi_dsi_frame_transfer frame;
+	u64 enable_epoch;
+	u64 checked_sequence;
+	u64 frame_error_sequence;
+	unsigned long enable_deadline;
+	unsigned long settle_deadline;
+	unsigned long next_restore;
+	unsigned int restore_attempts;
+	bool powered;
+	/* The frame lock protects notifications, retry state and readiness. */
+	bool frame_active;
+	bool frame_registered;
+	bool backlight_ready;
 };
 
 static const struct regulator_bulk_data csot_l3a_supplies[] = {
@@ -122,7 +143,7 @@ static int csot_l3a_on(struct csot_l3a_panel *ctx, int vrefresh)
 				     0x01, 0x7e, 0x00, 0x0f, 0x08, 0xbb, 0x04, 0x3d,
 				     0x10, 0xf0);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x03, 0x01);
-	/* Keep the panel dark until DSC is configured and the bridge is enabled. */
+	/* Keep the panel dark until a complete frame has reached it. */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x00, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
 	mipi_dsi_dcs_set_tear_on_multi(&dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
@@ -162,12 +183,21 @@ static int csot_l3a_prepare(struct drm_panel *panel)
 	struct device *dev = &ctx->dsi->dev;
 	struct drm_dsc_picture_parameter_set pps;
 	int vrefresh = csot_l3a_get_vrefresh(ctx);
+	unsigned long flags;
 	u8 pwr = 0;
 	int attempt, ret;
 
+	mutex_lock(&ctx->lifecycle_lock);
+	mutex_lock(&ctx->lock);
+	ctx->powered = false;
+	spin_lock_irqsave(&ctx->frame_lock, flags);
+	ctx->backlight_ready = false;
+	spin_unlock_irqrestore(&ctx->frame_lock, flags);
+	mutex_unlock(&ctx->lock);
+
 	ret = regulator_bulk_enable(ARRAY_SIZE(csot_l3a_supplies), ctx->supplies);
 	if (ret < 0)
-		return ret;
+		goto out;
 
 	for (attempt = 0; attempt < 2; attempt++) {
 		csot_l3a_reset(ctx);
@@ -205,48 +235,217 @@ static int csot_l3a_prepare(struct drm_panel *panel)
 	}
 
 	msleep(28);
+	mutex_lock(&ctx->lock);
+	ctx->powered = true;
+	mutex_unlock(&ctx->lock);
 	dev_info(dev, "prepared %dHz 8-bpc DSC (PWR=%02x)\n", vrefresh, pwr);
-	return 0;
+	ret = 0;
+	goto out;
 
 err_disable:
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(csot_l3a_supplies), ctx->supplies);
+out:
+	mutex_unlock(&ctx->lifecycle_lock);
 	return ret;
+}
+
+/* Called with frame_lock held; no DSI commands run in notification context. */
+static void csot_l3a_queue_backlight_locked(struct csot_l3a_panel *ctx)
+{
+	unsigned long delay = 0;
+
+	if (!ctx->frame_active || ctx->backlight_ready ||
+	    !ctx->frame.sequence || ctx->frame.status)
+		return;
+
+	/* After the bounded retry window, only a new successful frame may retry. */
+	if ((ctx->restore_attempts >= 3 ||
+	     time_after_eq(jiffies, ctx->enable_deadline)) &&
+	    ctx->frame.sequence <= ctx->checked_sequence)
+		return;
+
+	if (time_before(jiffies, ctx->settle_deadline))
+		delay = ctx->settle_deadline - jiffies;
+	if (time_before(jiffies, ctx->next_restore) &&
+	    time_before(jiffies + delay, ctx->next_restore))
+		delay = ctx->next_restore - jiffies;
+
+	/* Do not postpone the settling timer on every frame of an active stream. */
+	schedule_delayed_work(&ctx->backlight_work, delay);
+}
+
+static void csot_l3a_frame_transfer(void *data,
+				  const struct mipi_dsi_frame_transfer *event)
+{
+	struct csot_l3a_panel *ctx = data;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctx->frame_lock, flags);
+	if (!ctx->frame_active || event->epoch != ctx->enable_epoch ||
+	    !event->sequence || event->sequence <= ctx->frame.sequence)
+		goto out;
+
+	if (event->status) {
+		ctx->frame_error_sequence = event->sequence;
+	} else if (!ctx->frame.sequence || ctx->frame.status) {
+		/* This is panel settling after proven transfer, not proof of transfer. */
+		ctx->settle_deadline = jiffies + msecs_to_jiffies(50);
+	}
+	ctx->frame = *event;
+	csot_l3a_queue_backlight_locked(ctx);
+out:
+	spin_unlock_irqrestore(&ctx->frame_lock, flags);
+}
+
+static void csot_l3a_backlight_work(struct work_struct *work)
+{
+	struct csot_l3a_panel *ctx = container_of(to_delayed_work(work),
+						struct csot_l3a_panel, backlight_work);
+	u8 expected = MIPI_DSI_DCS_POWER_MODE_SLEEP | MIPI_DSI_DCS_POWER_MODE_DISPLAY;
+	unsigned long flags;
+	u64 epoch, error_sequence;
+	bool ready = false;
+	u8 pwr = 0;
+	int ret;
+
+	/* Lock order is panel mutex, then frame spinlock. */
+	mutex_lock(&ctx->lock);
+	spin_lock_irqsave(&ctx->frame_lock, flags);
+	if (!ctx->powered || !ctx->frame_active || ctx->backlight_ready ||
+	    !ctx->frame.sequence || ctx->frame.status)
+		goto unlock;
+	if (time_before(jiffies, ctx->settle_deadline) ||
+	    time_before(jiffies, ctx->next_restore)) {
+		csot_l3a_queue_backlight_locked(ctx);
+		goto unlock;
+	}
+	if ((ctx->restore_attempts >= 3 ||
+	     time_after_eq(jiffies, ctx->enable_deadline)) &&
+	    ctx->frame.sequence <= ctx->checked_sequence)
+		goto unlock;
+
+	epoch = ctx->enable_epoch;
+	error_sequence = ctx->frame_error_sequence;
+	ctx->checked_sequence = ctx->frame.sequence;
+	if (ctx->restore_attempts < 3)
+		ctx->restore_attempts++;
+	ctx->next_restore = jiffies + msecs_to_jiffies(250);
+	spin_unlock_irqrestore(&ctx->frame_lock, flags);
+
+	ret = csot_l3a_read_pwr(ctx, &pwr);
+	spin_lock_irqsave(&ctx->frame_lock, flags);
+	if (ctx->frame_active && ctx->enable_epoch == epoch &&
+	    ctx->frame_error_sequence == error_sequence && !ctx->frame.status &&
+	    time_after_eq(jiffies, ctx->settle_deadline) &&
+	    !ret && (pwr & expected) == expected) {
+		ctx->backlight_ready = true;
+		ready = true;
+	} else {
+		/* Preserve DISPLAY_ON/TE so a later normal transfer can recover. */
+		csot_l3a_queue_backlight_locked(ctx);
+	}
+	spin_unlock_irqrestore(&ctx->frame_lock, flags);
+	mutex_unlock(&ctx->lock);
+
+	if (ready) {
+		/* The core applies the current request and its current blanking state. */
+		ret = backlight_update_status(ctx->panel.backlight);
+		if (ret < 0)
+			dev_err_ratelimited(&ctx->dsi->dev,
+					    "failed to restore backlight: %d\n", ret);
+	} else if (ret < 0 || (pwr & expected) != expected) {
+		dev_warn_ratelimited(&ctx->dsi->dev,
+				     "panel not ready (%d, PWR=%02x); keeping brightness zero\n",
+				     ret, pwr);
+	}
+	return;
+
+unlock:
+	spin_unlock_irqrestore(&ctx->frame_lock, flags);
+	mutex_unlock(&ctx->lock);
+}
+
+/* lifecycle_lock serializes enable, cancellation and teardown. */
+static void csot_l3a_cancel_backlight(struct csot_l3a_panel *ctx)
+{
+	unsigned long flags;
+	u64 epoch;
+	bool active;
+
+	spin_lock_irqsave(&ctx->frame_lock, flags);
+	epoch = ctx->enable_epoch;
+	active = ctx->frame_registered;
+	ctx->frame_active = false;
+	ctx->frame_registered = false;
+	ctx->backlight_ready = false;
+	spin_unlock_irqrestore(&ctx->frame_lock, flags);
+
+	/* Drain the producer before work; neither panel nor frame lock is held. */
+	if (active)
+		mipi_dsi_unregister_frame_transfer(ctx->dsi, epoch);
+	cancel_delayed_work_sync(&ctx->backlight_work);
 }
 
 static int csot_l3a_enable(struct drm_panel *panel)
 {
 	struct csot_l3a_panel *ctx = to_csot_l3a(panel);
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-	u8 expected = MIPI_DSI_DCS_POWER_MODE_SLEEP | MIPI_DSI_DCS_POWER_MODE_DISPLAY;
-	u8 pwr;
+	unsigned long flags;
+	u64 epoch;
 	int ret;
 
-	if (!panel->prepared)
-		return -EIO;
-
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 50);
-	ret = dsi_ctx.accum_err;
-	if (ret < 0)
-		goto err_display_off;
-
-	ret = csot_l3a_read_pwr(ctx, &pwr);
-	if (ret < 0)
-		goto err_display_off;
-
-	if ((pwr & expected) != expected) {
-		dev_err(&ctx->dsi->dev, "panel failed to enable (PWR=%02x)\n", pwr);
+	mutex_lock(&ctx->lifecycle_lock);
+	if (!panel->prepared) {
 		ret = -EIO;
-		goto err_display_off;
+		goto out;
 	}
+	csot_l3a_cancel_backlight(ctx);
 
-	/* drm_panel_enable() restores the requested backlight after this returns. */
-	return 0;
+	spin_lock_irqsave(&ctx->frame_lock, flags);
+	epoch = ++ctx->enable_epoch;
+	if (!epoch)
+		epoch = ++ctx->enable_epoch;
+	ctx->frame = (struct mipi_dsi_frame_transfer) {
+		.epoch = epoch,
+		.status = -EINPROGRESS,
+	};
+	ctx->frame_error_sequence = 0;
+	ctx->checked_sequence = 0;
+	ctx->restore_attempts = 0;
+	ctx->enable_deadline = jiffies + msecs_to_jiffies(1000);
+	ctx->settle_deadline = jiffies;
+	ctx->next_restore = jiffies;
+	ctx->frame_active = true;
+	spin_unlock_irqrestore(&ctx->frame_lock, flags);
 
-err_display_off:
-	mipi_dsi_dcs_set_display_off(ctx->dsi);
+	/* Subscribe before DISPLAY_ON; only a later normal kickoff can qualify. */
+	ret = mipi_dsi_register_frame_transfer(ctx->dsi, csot_l3a_frame_transfer,
+					     ctx, epoch);
+	if (ret)
+		goto cancel;
+
+	spin_lock_irqsave(&ctx->frame_lock, flags);
+	ctx->frame_registered = true;
+	spin_unlock_irqrestore(&ctx->frame_lock, flags);
+
+	mutex_lock(&ctx->lock);
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, 0);
+	if (ret >= 0)
+		ret = mipi_dsi_dcs_set_display_on(ctx->dsi);
+	if (ret < 0)
+		mipi_dsi_dcs_set_display_off(ctx->dsi);
+	mutex_unlock(&ctx->lock);
+	if (ret < 0)
+		goto cancel;
+
+	/* Never wait here: MSM starts the transfer after panel enable returns. */
+	ret = 0;
+	goto out;
+cancel:
+	csot_l3a_cancel_backlight(ctx);
+out:
+	mutex_unlock(&ctx->lifecycle_lock);
 	return ret;
 }
 
@@ -255,12 +454,17 @@ static int csot_l3a_disable(struct drm_panel *panel)
 	struct csot_l3a_panel *ctx = to_csot_l3a(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
+	mutex_lock(&ctx->lifecycle_lock);
+	csot_l3a_cancel_backlight(ctx);
+	mutex_lock(&ctx->lock);
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 120);
+	mutex_unlock(&ctx->lock);
+	mutex_unlock(&ctx->lifecycle_lock);
 
 	return dsi_ctx.accum_err;
 }
@@ -269,8 +473,14 @@ static int csot_l3a_unprepare(struct drm_panel *panel)
 {
 	struct csot_l3a_panel *ctx = to_csot_l3a(panel);
 
+	mutex_lock(&ctx->lifecycle_lock);
+	csot_l3a_cancel_backlight(ctx);
+	mutex_lock(&ctx->lock);
+	ctx->powered = false;
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(csot_l3a_supplies), ctx->supplies);
+	mutex_unlock(&ctx->lock);
+	mutex_unlock(&ctx->lifecycle_lock);
 	return 0;
 }
 
@@ -354,14 +564,37 @@ static const struct drm_panel_funcs csot_l3a_panel_funcs = {
 static int csot_l3a_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct csot_l3a_panel *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
-	int ret;
+	unsigned long flags;
+	bool ready;
+	int ret = 0;
+
+	mutex_lock(&ctx->lock);
+	if (!ctx->powered)
+		goto out;
+	spin_lock_irqsave(&ctx->frame_lock, flags);
+	ready = ctx->frame_active && ctx->backlight_ready;
+	spin_unlock_irqrestore(&ctx->frame_lock, flags);
+	if (!ready)
+		brightness = 0;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
-	if (ret < 0)
-		dev_err(&dsi->dev, "Failed to set brightness %u: %d\n", brightness, ret);
-
+	if (ret < 0) {
+		dev_err_ratelimited(&dsi->dev, "Failed to set brightness %u: %d\n",
+				    brightness, ret);
+		if (ready) {
+			spin_lock_irqsave(&ctx->frame_lock, flags);
+			ctx->backlight_ready = false;
+			csot_l3a_queue_backlight_locked(ctx);
+			spin_unlock_irqrestore(&ctx->frame_lock, flags);
+			/* A failed restore may have partially reached the panel. */
+			mipi_dsi_dcs_set_display_brightness_large(dsi, 0);
+		}
+	}
+out:
+	mutex_unlock(&ctx->lock);
 	return ret;
 }
 
@@ -408,6 +641,10 @@ static int csot_l3a_probe(struct mipi_dsi_device *dsi)
 				     "Failed to get reset-gpios\n");
 
 	ctx->dsi = dsi;
+	mutex_init(&ctx->lifecycle_lock);
+	mutex_init(&ctx->lock);
+	spin_lock_init(&ctx->frame_lock);
+	INIT_DELAYED_WORK(&ctx->backlight_work, csot_l3a_backlight_work);
 	mipi_dsi_set_drvdata(dsi, ctx);
 
 	dsi->lanes = 4;
@@ -446,11 +683,14 @@ static void csot_l3a_remove(struct mipi_dsi_device *dsi)
 	struct csot_l3a_panel *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
+	mutex_lock(&ctx->lifecycle_lock);
+	csot_l3a_cancel_backlight(ctx);
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)
 		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);
 
 	drm_panel_remove(&ctx->panel);
+	mutex_unlock(&ctx->lifecycle_lock);
 }
 
 static const struct of_device_id csot_l3a_of_match[] = {
