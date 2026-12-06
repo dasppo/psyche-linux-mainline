@@ -592,6 +592,12 @@ class SourceBinding(unittest.TestCase):
         self.assertIn("transfer_poisoned", begin)
         self.assertIn("pending_kickoff_cnt) > 0", done)
         self.assertIn("if (!dpu_enc->transfer_pending)", done)
+        # Only the encoder that actually reported PP_DONE may drop its bit; a
+        # blanket reset would let one slave completion release the aggregate.
+        self.assertIn("dpu_enc->transfer_pending &= ~BIT(i)", done)
+        self.assertNotIn("transfer_pending = 0", done)
+        self.assertLess(done.index("phys_encs[i] == ready_phys"),
+                        done.index("transfer_pending &= ~BIT(i)"))
         self.assertLess(done.index("transfer_deadline"), done.index("dpu_frame_end_locked(dpu_enc, 0)"))
         phys = view(DPU + "dpu_encoder_phys_cmd.c")
         self.assertEqual(phys.count("dpu_encoder_frame_transfer_done(phys_enc->parent, phys_enc)"), 1)
