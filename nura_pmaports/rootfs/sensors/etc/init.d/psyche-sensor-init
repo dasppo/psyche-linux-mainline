@@ -42,7 +42,11 @@ start() {
 		return 1
 	fi
 
-	rc-service iio-sensor-proxy stop >/dev/null 2>&1 || true
+	if ! rc-service --ifstarted iio-sensor-proxy stop >/dev/null 2>&1; then
+		logger -t psyche-sensor-init "cannot stop iio-sensor-proxy before FastRPC restart"
+		eend 1
+		return 1
+	fi
 	rc-service hexagonrpcd-sdsp restart >/dev/null 2>&1 || rc=1
 	sleep 3
 	rc-service iio-sensor-proxy start >/dev/null 2>&1 || rc=1
