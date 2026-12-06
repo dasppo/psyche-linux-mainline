@@ -46,22 +46,46 @@ for name in "${applets[@]}"; do
     ln -s busybox "$staging/bin/$name"
 done
 
-# Include the ELF loader and runtime dependency closure of Dropbear.
+# Include the ELF loader and runtime dependency closure of every executable we
+# ship. BusyBox may be linked against the sysroot's libc, and seeding the queue
+# from Dropbear alone would then leave /init unable to exec /bin/busybox.
 needed() { LC_ALL=C readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p'; }
-needed "$staging/sbin/dropbear" > "$work/needed"
-mapfile -t queue < "$work/needed"
-queue+=(ld-linux-aarch64.so.1 libnss_files.so.2)
+interpreter() { LC_ALL=C readelf -l "$1" | sed -n 's/.*interpreter: \(.*\)\]/\1/p'; }
+executables=("$staging/bin/busybox" "$staging/sbin/dropbear")
+queue=(ld-linux-aarch64.so.1 libnss_files.so.2)
+for executable in "${executables[@]}"; do
+    while IFS= read -r lib; do
+        queue+=("$lib")
+    done < <(needed "$executable")
+done
 for ((i=0; i<${#queue[@]}; i++)); do
     lib=${queue[i]}
     [[ "$lib" =~ ^lib[a-zA-Z0-9_.+-]+$ || "$lib" == ld-linux-aarch64.so.1 ]] || exit 1
     dest="$staging/usr/lib/aarch64-linux-gnu/$lib"
     [[ -f "$dest" ]] && continue
     install -m 0755 "$gnu_lib/$lib" "$dest"
-    needed "$dest" > "$work/needed"
-    mapfile -t extra < "$work/needed"
-    queue+=("${extra[@]}")
+    while IFS= read -r extra; do
+        queue+=("$extra")
+    done < <(needed "$dest")
 done
 ln -s aarch64-linux-gnu/ld-linux-aarch64.so.1 "$staging/usr/lib/ld-linux-aarch64.so.1"
+
+# Verify the closure against the staged tree itself. The install loop above can
+# only fail on a missing sysroot library; this catches an interpreter or NEEDED
+# entry that resolved somewhere other than the paths the initramfs actually has.
+for executable in "${executables[@]}"; do
+    loader=$(interpreter "$executable")
+    if [[ -n "$loader" && ! -e "$staging$loader" ]]; then
+        echo "[FAIL] $executable needs ELF interpreter $loader, which is not staged" >&2
+        exit 1
+    fi
+    while IFS= read -r lib; do
+        [[ -e "$staging/usr/lib/aarch64-linux-gnu/$lib" ]] || {
+            echo "[FAIL] $executable needs $lib, which is not staged" >&2
+            exit 1
+        }
+    done < <(needed "$executable")
+done
 install -m 0755 "$root/kernel/initramfs/init" "$staging/init"
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$staging/etc/passwd"
 printf 'root:*:0:0:99999:7:::\n' > "$staging/etc/shadow"
@@ -76,7 +100,7 @@ key=$("$dropbearkey" -y -f "$host_key" | awk '/^ssh-ed25519 / {print $1, $2}')
 test -s "$dtbo"
 for tool in cpio gzip fdtget fdtput mkbootimg unpack_bootimg; do command -v "$tool" >/dev/null; done
 if (( preflight )); then
-    printf '[PASS] Rescue inputs and ARM64 Dropbear dependencies\n'
+    printf '[PASS] Rescue inputs and staged ARM64 runtime dependencies\n'
     exit 0
 fi
 install -m 0600 "$authorized_keys" "$staging/root/.ssh/authorized_keys"
