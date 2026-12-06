@@ -592,6 +592,13 @@
 	bias-disable;
 };
 
+&dispcc {
+	/* Hold the panel in reset before changing its inherited display clocks. */
+	pinctrl-names = "init", "default";
+	pinctrl-0 = <&panel_reset_init>;
+	pinctrl-1 = <>;
+};
+
 &mdss {
 	/* Blank the inherited panel before MDSS resets the display pipeline. */
 	pinctrl-names = "init", "default";

@@ -32,6 +32,7 @@ PATCHES = (
     "0016-qcom-pmic-typec-stop-notifications.patch",
     "0017-camss-sm8250-shared-clock-rates.patch",
     "0018-drm-msm-mdss-release-init-pins.patch",
+    "0019-clk-qcom-dispcc-release-init-pins.patch",
 )
 
 

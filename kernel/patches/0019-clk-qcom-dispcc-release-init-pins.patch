@@ -1,0 +1,42 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+Release an optional init pin state before registering the display clock,
+reset and power-domain providers. Consumers can then claim their own pins
+without overlapping the clock controller's temporary reset ownership.
+Leave devices without an init state on their existing pinctrl path, and
+drop the runtime PM reference if selecting the default state fails.
+
+---
+diff --git a/drivers/clk/qcom/dispcc-sm8250.c b/drivers/clk/qcom/dispcc-sm8250.c
+--- a/drivers/clk/qcom/dispcc-sm8250.c
++++ b/drivers/clk/qcom/dispcc-sm8250.c
+@@ -5,6 +5,8 @@
+ 
+ #include <linux/clk-provider.h>
+ #include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+@@ -1373,8 +1375,20 @@
+ 	/* Keep some clocks always-on */
+ 	qcom_branch_set_clk_en(regmap, 0x605c); /* DISP_CC_XO_CLK */
+ 
++	/* Release temporary reset pins before making providers available. */
++	if (of_property_match_string(pdev->dev.of_node, "pinctrl-names",
++				     PINCTRL_STATE_INIT) >= 0) {
++		ret = pinctrl_select_default_state(&pdev->dev);
++		if (ret) {
++			dev_err_probe(&pdev->dev, ret,
++				      "failed to select default pins\n");
++			goto out_pm;
++		}
++	}
++
+ 	ret = qcom_cc_really_probe(&pdev->dev, &disp_cc_sm8250_desc, regmap);
+ 
++out_pm:
+ 	pm_runtime_put(&pdev->dev);
+ 
+ 	return ret;
