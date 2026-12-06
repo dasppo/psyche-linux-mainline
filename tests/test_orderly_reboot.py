@@ -174,7 +174,9 @@ class OrderlyReboot(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_public_state_directory_is_rejected(self):
-        self.state.mkdir(mode=0o755)
+        self.state.mkdir(mode=0o700)
+        # mkdir()'s mode is filtered by the caller's umask.
+        self.state.chmod(0o755)
         self.assertEqual(reboot.main(["bootloader"]), 1)
         self.run.assert_not_called()
 
