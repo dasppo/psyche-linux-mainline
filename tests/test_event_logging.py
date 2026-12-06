@@ -36,10 +36,10 @@ class EventLogging(unittest.TestCase):
         device = self.keyd.InputDevice(Path('/dev/input/event0'), 'GPIO Buttons', 115, 17)
         with mock.patch.object(self.keyd, 'emit_hardware_key') as emit, \
              mock.patch.object(daemon, '_volume_event') as volume:
-            daemon._handle(device, (1, 115, 1), 1.0)
-            daemon._handle(device, (1, 115, 2), 1.2)
-            daemon._handle(device, (1, 115, 0), 1.3)
-            daemon._handle(device, (1, 30, 1), 1.4)
+            daemon._handle(device, (1.0, 1, 115, 1))
+            daemon._handle(device, (1.2, 1, 115, 2))
+            daemon._handle(device, (1.3, 1, 115, 0))
+            daemon._handle(device, (1.4, 1, 30, 1))
             self.assertEqual(emit.call_args_list, [mock.call(115, 1), mock.call(115, 0)])
             self.assertEqual(volume.call_count, 3)
 
@@ -49,7 +49,7 @@ class EventLogging(unittest.TestCase):
         calls = []
         with mock.patch.object(self.keyd, 'emit_hardware_key', side_effect=lambda *args: calls.append('event')), \
              mock.patch.object(daemon, '_power_event', side_effect=lambda *args: calls.append('action')):
-            daemon._handle(device, (1, 116, 1), 1.0)
+            daemon._handle(device, (1.0, 1, 116, 1))
             self.assertEqual(calls, ['event', 'action'])
 
     def test_key_socket_is_nonblocking_and_optional(self):
