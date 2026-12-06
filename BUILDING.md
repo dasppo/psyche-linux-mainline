@@ -5,7 +5,9 @@
 Use a Linux host with GNU make, Python 3.11 or newer, an AArch64 GCC
 cross-toolchain (including its libc development files), `curl`, `xz`, `patch`,
 `bc`, `bison`, `flex`, libelf and OpenSSL development headers, `dtc`, and `kmod`.
-Run these commands from the repository root:
+Run these commands from the repository root. Boot-tool integration tests also
+require GNU `cpio`, `mkbootimg`, `unpack_bootimg`, and Python bindings for libfdt;
+tests report a skip when those tools are unavailable:
 
 ```sh
 make preflight

@@ -176,18 +176,15 @@ def main() -> int:
     parsed = parse(blob)
     before = root_children(parsed["struct"])
 
-    if "__symbols__" in before:
-        print(f"[SKIP] {args.src} already declares /__symbols__")
-        return 0
-
-    result = rebuild(parsed, [("__symbols__", [])])
+    already_present = "__symbols__" in before
+    result = blob if already_present else rebuild(parsed, [("__symbols__", [])])
 
     after_parsed = parse(result)
     after = root_children(after_parsed["struct"])
     if "__symbols__" not in after:
         print("[FAIL] /__symbols__ missing after rebuild", file=sys.stderr)
         return 1
-    if [n for n in after if n != "__symbols__"] != before:
+    if [n for n in after if n != "__symbols__"] != [n for n in before if n != "__symbols__"]:
         print("[FAIL] other root children changed", file=sys.stderr)
         return 1
     if after_parsed["mem_rsv"] != parsed["mem_rsv"]:
@@ -210,7 +207,8 @@ def main() -> int:
         print("[FAIL] dtc does not report __symbols__", file=sys.stderr)
         return 1
 
-    print(f"[PASS] empty /__symbols__ added: {args.src.name} -> {args.dst.name}")
+    action = "existing /__symbols__ preserved" if already_present else "empty /__symbols__ added"
+    print(f"[PASS] {action}: {args.src.name} -> {args.dst.name}")
     print(f"       {len(blob)} -> {len(result)} bytes (+{len(result) - len(blob)}); "
           "reservations and existing strings byte-identical.")
     return 0

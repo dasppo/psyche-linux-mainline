@@ -31,6 +31,8 @@ def props_of(tree: "libfdt.Fdt", node: int) -> dict[str, bytes]:
     pos = tree.first_property_offset(node, quiet=(libfdt.NOTFOUND,))
     while pos >= 0:
         prop = tree.get_property_by_offset(pos)
+        if prop.name in out:
+            raise ValueError(f"duplicate property {prop.name!r} at node offset {node}")
         out[prop.name] = bytes(prop)
         pos = tree.next_property_offset(pos, quiet=(libfdt.NOTFOUND,))
     return out
@@ -38,9 +40,14 @@ def props_of(tree: "libfdt.Fdt", node: int) -> dict[str, bytes]:
 
 def children_of(tree: "libfdt.Fdt", node: int) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
+    names: set[str] = set()
     pos = tree.first_subnode(node, quiet=(libfdt.NOTFOUND,))
     while pos >= 0:
-        out.append((tree.get_name(pos), pos))
+        name = tree.get_name(pos)
+        if name in names:
+            raise ValueError(f"duplicate child {name!r} at node offset {node}")
+        names.add(name)
+        out.append((name, pos))
         pos = tree.next_subnode(pos, quiet=(libfdt.NOTFOUND,))
     return out
 
@@ -51,9 +58,25 @@ def u32s(value: bytes | None) -> tuple[int, ...]:
     return tuple(v for (v,) in struct.iter_unpack(">I", value[: len(value) // 4 * 4]))
 
 
+def checked_fdt(data: bytes) -> "libfdt.Fdt":
+    """Validate the entire tree against the actual supplied buffer length."""
+    if len(data) < 40:
+        raise ValueError("FDT is shorter than its header")
+    result = libfdt.fdt_check_full(bytearray(data), len(data))
+    if result != 0:
+        raise libfdt.FdtException(result)
+    tree = libfdt.Fdt(data)
+    pending = [0]
+    while pending:
+        node = pending.pop()
+        props_of(tree, node)
+        pending.extend(offset for _, offset in children_of(tree, node))
+    return tree
+
+
 def describe_dtb(path: Path) -> dict:
     data = path.read_bytes()
-    tree = libfdt.Fdt(data)
+    tree = checked_fdt(data)
     root_props = props_of(tree, 0)
     names = [n for n, _ in children_of(tree, 0)]
 
@@ -79,7 +102,11 @@ def describe_dtb(path: Path) -> dict:
 
 def check_dtb(path: Path) -> tuple[bool, bool]:
     """Print DTB facts. Return (usable, has_symbols)."""
-    info = describe_dtb(path)
+    try:
+        info = describe_dtb(path)
+    except (OSError, libfdt.FdtException, ValueError) as error:
+        print(f"  [BLOCKER] {path.name}: invalid DTB: {error}")
+        return False, False
     usable = True
 
     print(f"  file        : {path} ({info['size']} bytes)")
@@ -131,8 +158,8 @@ def check_dtb(path: Path) -> tuple[bool, bool]:
     return usable, info["symbols"]
 
 
-def check_dtbo(path: Path) -> tuple[bool, int, int]:
-    """Return (dtbo usable by ABL, entry count, entries carrying /__fixups__)."""
+def check_dtbo(path: Path, *, require_empty_fixups: bool = False) -> tuple[bool, int, int]:
+    """Return (container usable, entry count, entries carrying /__fixups__)."""
     data = path.read_bytes()
     if len(data) < TABLE.size:
         print(f"  {path.name}: {len(data)} bytes -> shorter than a dt_table_header")
@@ -142,7 +169,9 @@ def check_dtbo(path: Path) -> tuple[bool, int, int]:
         print(f"  {path.name}: magic {magic:#010x} != {DTBO_MAGIC:#010x}")
         print("  -> Not an Android DTBO container; bootloader fallback is not evaluated.")
         return False, 0, 0
-    if hs != 32 or es != 32 or version != 0 or start + count * es > len(data) or total > len(data):
+    table_end = start + count * es
+    if (hs != TABLE.size or es != TABLE.size or version != 0 or count == 0
+            or start < hs or table_end > total or total > len(data)):
         print(f"  {path.name}: malformed table header "
               f"(header_size={hs} entry_size={es} version={version})")
         return False, 0, 0
@@ -150,11 +179,20 @@ def check_dtbo(path: Path) -> tuple[bool, int, int]:
     with_fixups = 0
     for index in range(count):
         size, offset, *_ = TABLE.unpack_from(data, start + index * es)
-        if offset < start + count * es or offset + size > total:
+        if size < 40 or offset < table_end or offset + size > total:
             print(f"  {path.name}: entry {index} has a bad extent")
             return False, count, with_fixups
-        tree = libfdt.Fdt(data[offset:offset + size])
-        if "__fixups__" in [n for n, _ in children_of(tree, 0)]:
+        try:
+            tree = checked_fdt(data[offset:offset + size])
+            nodes = dict(children_of(tree, 0))
+            fixup_node = nodes.get("__fixups__")
+            if require_empty_fixups and fixup_node is not None:
+                if props_of(tree, fixup_node) or children_of(tree, fixup_node):
+                    raise ValueError("boot assembly requires an empty /__fixups__ table")
+        except (libfdt.FdtException, ValueError) as error:
+            print(f"  {path.name}: entry {index} has an invalid FDT: {error}")
+            return False, count, with_fixups
+        if fixup_node is not None:
             with_fixups += 1
 
     print(f"  {path.name}: {count} entries, {with_fixups} carry /__fixups__")
@@ -218,8 +256,12 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dtb", type=Path)
     parser.add_argument("--dtbo", type=Path)
+    parser.add_argument("--require-dtbo", action="store_true",
+                        help="require a valid Android DTBO with empty fixup tables")
     parser.add_argument("--vendor-boot", type=Path)
     args = parser.parse_args()
+    if args.require_dtbo and args.dtbo is None:
+        parser.error("--require-dtbo requires --dtbo")
     if not any((args.dtb, args.dtbo, args.vendor_boot)):
         parser.error("give at least one of --dtb/--dtbo/--vendor-boot")
 
@@ -234,7 +276,8 @@ def main() -> int:
     entries = fixups = 0
     if args.dtbo:
         print("== dtbo candidate ==")
-        dtbo_usable, entries, fixups = check_dtbo(args.dtbo)
+        dtbo_usable, entries, fixups = check_dtbo(
+            args.dtbo, require_empty_fixups=args.require_dtbo)
 
     if args.vendor_boot:
         print("== vendor_boot blobs ==")
@@ -250,6 +293,9 @@ def main() -> int:
         return 0
 
     if not dtbo_usable:
+        if args.require_dtbo:
+            print("[FAIL] DTBO is not a usable overlay image; required for boot assembly.")
+            return 1
         print("[INFO] DTBO is not a usable overlay image; this check does not evaluate bootloader fallback.")
         return 0
 

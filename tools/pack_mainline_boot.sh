@@ -26,7 +26,7 @@ grep -Fq 'modprobe.blacklist=mhi_pci_generic' "$work/header"
 cmp "$work/board.dtb" "$work/unpacked/dtb"
 gzip -dc "$work/unpacked/kernel" | cmp "$bundle/Image" -
 cmp "$ramdisk" "$work/unpacked/ramdisk"
-python3 "$root/tools/validate_board_boot.py" --dtb "$work/unpacked/dtb" --dtbo "$dtbo"
+python3 "$root/tools/validate_board_boot.py" --dtb "$work/unpacked/dtb" --dtbo "$dtbo" --require-dtbo
 
 read_cpio() { gzip -dc "$work/unpacked/ramdisk" | cpio --quiet -i --to-stdout "$1"; }
 read_cpio init | cmp "$root/kernel/initramfs/init" -
