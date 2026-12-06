@@ -136,20 +136,24 @@ if ! mount -t ext4 -o rw,noatime /dev/loop0 /newroot; then
     rescue_shell "failed to mount ext4 rootfs image"
 fi
 
-if [ ! -d "/newroot/lib/modules/$release" ] ||
-    [ "$(cat /newroot/etc/psyche-kernel-build-id 2>/dev/null)" != "$build_id" ]; then
-    umount /newroot 2>/dev/null || true
-    losetup -d /dev/loop0 2>/dev/null || true
-    umount /mnt/userdata 2>/dev/null || true
-    rescue_shell "rootfs kernel release or bundle ID does not match"
-fi
-
 # Execute the rootfs BusyBox before moving any rescue mounts. Its test applet
 # resolves absolute init symlinks inside the new root and checks that this
 # OpenRC rootfs uses the same executable. This also exercises the ELF loader
 # without starting init or sending PID1 a control signal.
 chroot /newroot /bin/busybox test /sbin/init -ef /bin/busybox ||
     rescue_shell "rootfs BusyBox init cannot execute or does not match"
+
+# Inspect the rootfs through that BusyBox as well. Testing "/newroot/lib/..."
+# from the initramfs root would resolve an absolute lib -> usr/lib symlink
+# against the initramfs instead of the new root, so a usr-merged rootfs would
+# look like it has no modules and never boot.
+if ! chroot /newroot /bin/busybox test -d "/lib/modules/$release" ||
+    [ "$(chroot /newroot /bin/busybox cat /etc/psyche-kernel-build-id 2>/dev/null)" != "$build_id" ]; then
+    umount /newroot 2>/dev/null || true
+    losetup -d /dev/loop0 2>/dev/null || true
+    umount /mnt/userdata 2>/dev/null || true
+    rescue_shell "rootfs kernel release or bundle ID does not match"
+fi
 
 # Pre-create USB RNDIS gadget so usb0 exists as soon as rootfs init runs
 setup_usb_rndis || true

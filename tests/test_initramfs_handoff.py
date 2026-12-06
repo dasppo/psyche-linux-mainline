@@ -29,7 +29,13 @@ log_step() {
     printf '%s\n' "$*" >> "$HANDOFF_LOG"
     [ "$*" != "$FAIL_STEP" ]
 }
-chroot() { log_step chroot "$@"; return "$PROBE_STATUS"; }
+chroot() {
+    log_step chroot "$@" || return 1
+    case $* in
+        *psyche-kernel-build-id*) [ -n "$CHROOT_BUILD_ID" ] && printf '%s\n' "$CHROOT_BUILD_ID" ;;
+    esac
+    return "$PROBE_STATUS"
+}
 setup_usb_rndis() { log_step setup_usb_rndis; }
 mkdir() { log_step mkdir "$@"; }
 mount() { log_step mount "$@"; }
@@ -44,7 +50,7 @@ ROOTFS_IMG=/mnt/userdata/example.img
 
 class InitramfsHandoff(unittest.TestCase):
     def handoff(self, shell, fail_step="", probe_status=0, executor_status=0,
-                missing_executor=False):
+                missing_executor=False, chroot_build_id=""):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             switch_root = root / "switch_root"
@@ -59,7 +65,8 @@ class InitramfsHandoff(unittest.TestCase):
                 [*shell, "-c", HARNESS + HANDOFF], cwd=root,
                 env={**os.environ, "PATH": str(root), "HANDOFF_LOG": str(log),
                      "SWITCH_ROOT": str(switch_root), "FAIL_STEP": fail_step,
-                     "PROBE_STATUS": str(probe_status), "EXECUTOR_STATUS": str(executor_status)},
+                     "PROBE_STATUS": str(probe_status), "EXECUTOR_STATUS": str(executor_status),
+                     "CHROOT_BUILD_ID": chroot_build_id},
                 capture_output=True, text=True, timeout=5,
             )
             return result, log.read_text().splitlines()
@@ -102,6 +109,40 @@ class InitramfsHandoff(unittest.TestCase):
                     self.assertNotIn(PREPARE, steps)
                     self.assertNotIn(MOVE_USERDATA, steps)
                     self.assertNotIn(MOVE_DEV, steps)
+
+    def test_rootfs_metadata_is_read_through_the_new_root(self):
+        # A rootfs with lib -> /usr/lib can only be inspected through chroot;
+        # testing /newroot/lib from the initramfs resolves against the wrong root.
+        source = INIT.read_text()
+        self.assertIn('chroot /newroot /bin/busybox test -d "/lib/modules/$release"', source)
+        self.assertIn('chroot /newroot /bin/busybox cat /etc/psyche-kernel-build-id', source)
+        self.assertNotRegex(source, r"-d\s+[\"']?/newroot/")
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result, steps = self.handoff(shell)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                release = 'chroot /newroot /bin/busybox test -d /lib/modules/'
+                self.assertLess(steps.index(PROBE), steps.index(release))
+                self.assertLess(steps.index(release), steps.index("setup_usb_rndis"))
+
+    def test_missing_kernel_modules_in_the_new_root_enters_rescue(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result, steps = self.handoff(shell, 'chroot /newroot /bin/busybox test -d /lib/modules/')
+                self.assertEqual(result.returncode, 71, result.stderr)
+                self.assertEqual(steps[-1], "rescue rootfs kernel release or bundle ID does not match")
+                self.assertIn("umount /newroot", steps)
+                self.assertIn("umount /mnt/userdata", steps)
+                self.assertNotIn(MOVE_USERDATA, steps)
+                self.assertNotIn(MOVE_DEV, steps)
+
+    def test_bundle_id_mismatch_enters_rescue(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result, steps = self.handoff(shell, chroot_build_id="deadbeef")
+                self.assertEqual(result.returncode, 71, result.stderr)
+                self.assertEqual(steps[-1], "rescue rootfs kernel release or bundle ID does not match")
+                self.assertNotIn(MOVE_USERDATA, steps)
 
     def test_mountpoint_failure_enters_rescue(self):
         for shell in SHELLS:
