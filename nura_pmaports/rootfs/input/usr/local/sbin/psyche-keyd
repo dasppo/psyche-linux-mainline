@@ -617,12 +617,14 @@ class VolumeController:
             return False
 
         for control, maximum in SAFE_ALSA_CONTROLS:
-            numid = parse_amixer_control_id(controls_result.stdout, control)
-            if numid is None:
+            if parse_amixer_control_id(controls_result.stdout, control) is None:
                 continue
+            # Resolve the name again in each amixer process: numeric IDs can be
+            # reassigned while the sound card is being registered again.
+            selector = f"iface=MIXER,name='{control}'"
             try:
                 current_result = subprocess.run(
-                    [amixer, "-c", "0", "cget", f"numid={numid}"],
+                    [amixer, "-c", "0", "cget", selector],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
@@ -637,7 +639,7 @@ class VolumeController:
                     continue
                 target = scale_volume(current, maximum, self._delta)
                 set_result = subprocess.run(
-                    [amixer, "-c", "0", "cset", f"numid={numid}", str(target)],
+                    [amixer, "-c", "0", "cset", selector, str(target)],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
@@ -651,7 +653,7 @@ class VolumeController:
                     if actual is not None:
                         percentage = (actual * 100 + maximum // 2) // maximum
                         levels.append(max(0, min(100, percentage)))
-                    logging.info("%s numid=%d %d -> %d", control, numid, current, target)
+                    logging.info("%s %d -> %d", control, current, target)
             except (OSError, subprocess.TimeoutExpired):
                 continue
         if levels:

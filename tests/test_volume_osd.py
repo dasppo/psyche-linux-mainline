@@ -18,6 +18,18 @@ def amixer_text(numid, name, maximum, values):
             f"  | dBscale-min=-102.00dB,step=1.00dB,mute=0\n")
 
 
+def resolve_amixer_control(selector, controls):
+    """Resolve the requested ALSA identity against the currently registered card."""
+    if selector.startswith("numid="):
+        numid = int(selector.removeprefix("numid="))
+        return numid if numid in controls else None
+    prefix = "iface=MIXER,name='"
+    if not selector.startswith(prefix) or not selector.endswith("'"):
+        raise ValueError(selector)
+    name = selector[len(prefix):-1]
+    return next((i for i, (current, _) in controls.items() if current == name), None)
+
+
 class VolumeParserTests(unittest.TestCase):
     def setUp(self):
         self.keyd = load_keyd()
@@ -121,7 +133,9 @@ class VolumeFeedbackTests(unittest.TestCase):
                     f"numid={i},iface=MIXER,name='{name}'"
                     for i, name in enumerate(controls, 1))
             else:
-                index = int(arguments[4].split("=")[1]) - 1
+                table = {i: (name, self.raw_values[i - 1])
+                         for i, name in enumerate(controls, 1)}
+                index = resolve_amixer_control(arguments[4], table) - 1
                 if action == "cset":
                     code = 0 if set_ok else 1
                     if set_ok:
@@ -230,7 +244,7 @@ class VolumeFeedbackTests(unittest.TestCase):
                 output = "\n".join(f"numid={i},iface=MIXER,name='{name}'"
                                    for i, (name, _) in controls.items())
             else:
-                numid = int(arguments[4].split("=")[1])
+                numid = resolve_amixer_control(arguments[4], controls)
                 name, actual = controls[numid]
                 if action == "cset":
                     actual = int(arguments[5])
@@ -242,6 +256,76 @@ class VolumeFeedbackTests(unittest.TestCase):
         self.assertTrue(self.volume.adjust(1))
         self.assertEqual(writes, [(3, "SPK Digital PCM Volume", 333),
                                   (4, "RCV Digital PCM Volume", 278)])
+
+    def test_alsa_keeps_per_control_limits_across_inflight_reenumeration(self):
+        for rebuild_after in ("controls", "cget"):
+            with self.subTest(rebuild_after=rebuild_after):
+                self.alsa_audio()
+                controls = {1: ("SPK Digital PCM Volume", 640),
+                            2: ("RCV Digital PCM Volume", 549)}
+                writes = []
+                rebuilt = False
+
+                def run(arguments, **kwargs):
+                    nonlocal controls, rebuilt
+                    action = arguments[3]
+                    if action == "controls":
+                        output = "\n".join(f"numid={i},iface=MIXER,name='{name}'"
+                                           for i, (name, _) in controls.items())
+                    else:
+                        numid = resolve_amixer_control(arguments[4], controls)
+                        name, actual = controls[numid]
+                        if action == "cset":
+                            actual = int(arguments[5])
+                            controls[numid] = (name, actual)
+                            writes.append((name, actual))
+                        output = amixer_text(numid, name, 913, actual)
+                    if action == rebuild_after and not rebuilt:
+                        controls = {1: controls[2], 2: controls[1]}
+                        rebuilt = True
+                    return subprocess.CompletedProcess(arguments, 0, output, "")
+
+                self.keyd["subprocess"].run = run
+                self.assertTrue(self.volume.adjust(1))
+                self.assertEqual(writes, [("SPK Digital PCM Volume", 673),
+                                          ("RCV Digital PCM Volume", 577)])
+
+    def test_alsa_does_not_write_reused_id_after_read_and_recovers_next_press(self):
+        self.alsa_audio()
+        controls = {1: ("SPK Digital PCM Volume", 640),
+                    2: ("RCV Digital PCM Volume", 549)}
+        removed = False
+        writes = []
+
+        def run(arguments, **kwargs):
+            nonlocal removed
+            action = arguments[3]
+            if action == "controls":
+                output = "\n".join(f"numid={i},iface=MIXER,name='{name}'"
+                                   for i, (name, _) in controls.items())
+            else:
+                numid = resolve_amixer_control(arguments[4], controls)
+                if numid is None:
+                    return subprocess.CompletedProcess(arguments, 1, "", "")
+                name, actual = controls[numid]
+                if action == "cset":
+                    actual = int(arguments[5])
+                    controls[numid] = (name, actual)
+                    writes.append((name, actual))
+                output = amixer_text(numid, name, 913, actual)
+                if action == "cget" and not removed:
+                    controls[1] = ("SPK Analog PCM Volume", 10)
+                    removed = True
+            return subprocess.CompletedProcess(arguments, 0, output, "")
+
+        self.keyd["subprocess"].run = run
+        self.assertTrue(self.volume.adjust(1))
+        self.assertEqual(writes, [("RCV Digital PCM Volume", 577)])
+        controls[3] = ("SPK Digital PCM Volume", 300)
+        writes.clear()
+        self.assertTrue(self.volume.adjust(1))
+        self.assertEqual(writes, [("SPK Digital PCM Volume", 333),
+                                  ("RCV Digital PCM Volume", 577)])
 
     def test_alsa_skips_removed_controls_even_when_old_ids_are_reused(self):
         self.alsa_audio()
