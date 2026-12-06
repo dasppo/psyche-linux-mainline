@@ -38,7 +38,8 @@ class ChargeGuardTests(unittest.TestCase):
         self.input_limit = charger / "input_current_limit"
         self.input_limit.write_text("500000\n")
         self.module = load_guard()
-        self.guard = self.module.ChargeGuard(self.root)
+        self.state = self.root / "guard.state"
+        self.guard = self.module.ChargeGuard(self.root, state=self.state)
         self.writes = []
         self.write_errors = []
         self.ignored_writes = 0
@@ -111,7 +112,7 @@ class ChargeGuardTests(unittest.TestCase):
         for restart in (False, True, False):
             self.raw_write(self.input_limit, "1500000\n")
             if restart:
-                self.guard = self.module.ChargeGuard(self.root)
+                self.guard = self.module.ChargeGuard(self.root, state=self.state)
             self.guard.poll()
             self.assertEqual(self.input_limit.read_text(), "500000\n")
         self.assertEqual(self.input_writes, [(self.input_limit, 500000)] * 3)
@@ -185,7 +186,8 @@ class ChargeGuardTests(unittest.TestCase):
         self.assertEqual(self.modes_written(), ["inhibit-charge", "auto"])
 
     def test_input_cap_accepts_hardware_rounding_down(self):
-        self.guard = self.module.ChargeGuard(self.root, self.module.Limits(max_input_ua=525000))
+        self.guard = self.module.ChargeGuard(self.root, self.module.Limits(max_input_ua=525000),
+                                                             state=self.state)
         self.raw_write(self.input_limit, "1500000\n")
         self.input_readback_override = 500000
         self.guard.poll()
@@ -205,7 +207,8 @@ class ChargeGuardTests(unittest.TestCase):
         self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
 
     def test_input_cap_rejects_readback_above_ceiling(self):
-        self.guard = self.module.ChargeGuard(self.root, self.module.Limits(max_input_ua=525000))
+        self.guard = self.module.ChargeGuard(self.root, self.module.Limits(max_input_ua=525000),
+                                                             state=self.state)
         self.raw_write(self.input_limit, "1500000\n")
         self.input_readback_override = 550000
         self.guard.poll()
@@ -389,9 +392,51 @@ class ChargeGuardTests(unittest.TestCase):
 
     def test_restart_preserves_preexisting_inhibition(self):
         self.set_mode("inhibit-charge")
-        self.guard = self.module.ChargeGuard(self.root)
+        self.guard = self.module.ChargeGuard(self.root, state=self.state)
         self.guard.poll()
         self.assertEqual(self.writes, [])
+
+    def test_restart_resumes_its_own_inhibition_after_the_battery_cools(self):
+        self.sample(voltage=4460000)
+        self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+        self.guard = self.module.ChargeGuard(self.root, state=self.state)
+        self.sample()
+        self.guard.poll()
+        self.assertEqual(self.modes_written(), ["inhibit-charge", "auto"])
+        self.assertEqual(self.module.read_behaviour(self.control), "auto")
+
+    def test_restart_keeps_its_own_inhibition_while_the_sample_is_unsafe(self):
+        self.sample(voltage=4460000)
+        self.guard.poll()
+        self.guard = self.module.ChargeGuard(self.root, state=self.state)
+        self.guard.poll()
+        self.assertEqual(self.modes_written(), ["inhibit-charge"])
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+
+    def test_inhibition_state_file_is_private_and_holds_only_known_controls(self):
+        self.sample(voltage=4460000)
+        self.guard.poll()
+        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.state.read_text(), self.control.as_posix() + "\n")
+
+    def test_unwritable_state_directory_does_not_stop_guarding(self):
+        state = self.root / "missing" / "guard.state"
+        self.guard = self.module.ChargeGuard(self.root, state=state)
+        self.sample(voltage=4460000)
+        self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+        self.assertEqual(self.module.ChargeGuard(
+            self.root, state=state).requested_inhibition, set())
+
+    def test_stale_state_entries_never_drive_a_write(self):
+        self.state.write_text("/sys/class/power_supply/stale/charge_behaviour\n"
+                              "/etc/passwd\n")
+        self.guard = self.module.ChargeGuard(self.root, state=self.state)
+        self.guard.poll()
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.state.read_text(), "")
+        self.assertEqual(self.module.read_behaviour(self.control), "auto")
 
     def test_external_force_discharge_is_preserved_on_recovery(self):
         self.sample(voltage=4460000)

@@ -103,12 +103,45 @@ def cap_input_current(control, maximum):
 
 
 class ChargeGuard:
-    def __init__(self, supplies=Path("/sys/class/power_supply"), limits=Limits()):
+    def __init__(self, supplies=Path("/sys/class/power_supply"), limits=Limits(),
+                 state=Path("/run/psyche-charge-guard.state")):
         self.supplies = supplies
         self.limits = limits
-        # Only resume inhibition requested by this process.
-        # Actual mode is read on every poll, including after a failed write.
+        # Only resume inhibition this guard requested: another writer may have
+        # stopped charging on purpose.  The state file survives a restart of
+        # this process so an inhibition is not left in place for ever after the
+        # battery has cooled down; /run is cleared on boot, where the kernel
+        # starts from "auto" again anyway.
+        self.state = state
         self.requested_inhibition = set()
+        self._load_state()
+
+    def _load_state(self):
+        try:
+            lines = self.state.read_text(encoding="ascii").splitlines()
+        except (OSError, UnicodeError):
+            return
+        for line in lines[:16]:
+            path = Path(line.strip())
+            if line.strip() and path.name == "charge_behaviour":
+                self.requested_inhibition.add(path)
+
+    def _save_state(self):
+        temporary = self.state.with_name(self.state.name + ".tmp")
+        try:
+            temporary.write_text(
+                "".join(path.as_posix() + "\n" for path in sorted(self.requested_inhibition)),
+                encoding="ascii")
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, self.state)
+        except OSError as error:
+            LOG.error("Could not record the charge inhibition state (%s)", error)
+
+    def _prune_state(self, controls):
+        before = set(self.requested_inhibition)
+        self.requested_inhibition.intersection_update(controls)
+        if self.requested_inhibition != before:
+            self._save_state()
 
     def poll(self):
         try:
@@ -129,7 +162,7 @@ class ChargeGuard:
             except (OSError, UnicodeError):
                 pass
             controls.append(control)
-        self.requested_inhibition.intersection_update(controls)
+        self._prune_state(controls)
         if not controls:
             LOG.error("No charge inhibition control available, retrying next poll")
             return
@@ -156,13 +189,21 @@ class ChargeGuard:
                                             limits.max_input_ua)
             if unsafe or current is None or not input_ready:
                 if current != "inhibit-charge":
-                    self.requested_inhibition.add(control)
+                    # Record the attempt before writing: a write that fails can
+                    # still leave the controller inhibited, and forgetting it
+                    # here would keep charging disabled for ever.
+                    if control not in self.requested_inhibition:
+                        self.requested_inhibition.add(control)
+                        self._save_state()
                     set_behaviour(control, "inhibit-charge")
             elif current != "inhibit-charge":
-                self.requested_inhibition.discard(control)
+                if control in self.requested_inhibition:
+                    self.requested_inhibition.discard(control)
+                    self._save_state()
             elif control in self.requested_inhibition and resume:
                 if set_behaviour(control, "auto"):
                     self.requested_inhibition.discard(control)
+                    self._save_state()
 
 
 def main():
