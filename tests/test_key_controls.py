@@ -24,6 +24,17 @@ def load_keyd():
     return module.__dict__
 
 
+def default_runlevel_services(build):
+    """Return the service names the build script enables in the default runlevel."""
+    for line in build.splitlines():
+        line = line.strip()
+        if not line.startswith("for s in ") or 'enable_svc default "$s"' not in line:
+            continue
+        names = line[len("for s in "):].split(";", 1)[0]
+        return names.split()
+    raise AssertionError("the build script has no default runlevel service loop")
+
+
 class HardwareKeyContract(unittest.TestCase):
     def test_three_keys_are_wired_and_wake_the_system(self):
         dts = (ROOT / "kernel/dts/sm8250-xiaomi-psyche.dts").read_text()
@@ -414,7 +425,11 @@ class HardwareKeyContract(unittest.TestCase):
         self.assertIn("psyche-keyd", build)
         self.assertIn("psyche-session-switch", build)
         self.assertIn("desktop_profile.py", build)
-        self.assertIn("enable_svc default", build)
+        # enable_svc silently skips a service whose init script is missing, so
+        # membership has to be proven from the loop itself, not from a substring
+        # somewhere in the build script.
+        self.assertIn("psyche-keyd", default_runlevel_services(build))
+        self.assertTrue((ROOT / "nura_pmaports/rootfs/input/etc/init.d/psyche-keyd").is_file())
         self.assertIn("command_background=true", service)
         self.assertIn('pidfile="/run/psyche-keyd.pid"', service)
         self.assertIn("rc-service", switch)
