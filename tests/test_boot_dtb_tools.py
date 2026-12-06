@@ -99,6 +99,75 @@ class AddSymbols(DtcFixture):
         self.assertIn(b"test_node", decoded.stdout)
         self.assertIn(b"/memreserve/", decoded.stdout)
 
+    def test_v16_header_is_accepted(self):
+        """A v16 blob has no size_dt_struct, so the struct block must be walked."""
+        headerless = BASE.replace("SYMBOLS", "")
+        result = subprocess.run(
+            [DTC, "-qqq", "-V", "16", "-I", "dts", "-O", "dtb"], input=headerless.encode(),
+            capture_output=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        blob = result.stdout
+        self.assertEqual(struct.unpack_from(">I", blob, 20)[0], 16)
+        converted = self.convert(blob)
+        decoded = subprocess.run(
+            [DTC, "-qqq", "-I", "dtb", "-O", "dts"], input=converted,
+            capture_output=True, timeout=5,
+        )
+        self.assertEqual(decoded.returncode, 0, decoded.stderr)
+        self.assertIn(b"__symbols__", decoded.stdout)
+        self.assertIn(b"/memreserve/", decoded.stdout)
+
+    def test_reservation_map_after_structure_block_is_preserved(self):
+        """The map is a terminated record list, not the gap before off_dt_struct."""
+        blob = reorder_reservation_map(self.dtb(BASE.replace("SYMBOLS", "")))
+        converted = self.convert(blob)
+        decoded = subprocess.run(
+            [DTC, "-qqq", "-I", "dtb", "-O", "dts"], input=converted,
+            capture_output=True, timeout=5,
+        )
+        self.assertEqual(decoded.returncode, 0, decoded.stderr)
+        self.assertIn(b"/memreserve/\t0x0000000080000000 0x0000000000001000;", decoded.stdout)
+        self.assertIn(b"__symbols__", decoded.stdout)
+
+    def test_truncated_reservation_map_is_rejected(self):
+        blob = bytearray(self.dtb(BASE.replace("SYMBOLS", "")))
+        struct.pack_into(">I", blob, 16, 8 * ((len(blob) - 8) // 8))
+        result = self.run_tool("add_symbols_node.py", "--in", write_blob(self.directory, bytes(blob)),
+                               "--out", self.directory / "rejected.dtb")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not terminated", result.stderr)
+
+
+def reorder_reservation_map(blob):
+    """Move the v17 reservation map behind the strings block without corrupting it."""
+    magic, _, off_struct, off_strings, off_rsv, version, last, cpu, size_strings, size_struct = \
+        struct.unpack_from(">10I", blob, 0)
+    struct_block = blob[off_struct:off_struct + size_struct]
+    strings = blob[off_strings:off_strings + size_strings]
+    reservations = blob[off_rsv:off_struct]
+    position = 40
+    new_struct = position
+    position += len(struct_block)
+    new_strings = position
+    position += len(strings)
+    position += (8 - position % 8) % 8
+    new_rsv = position
+    position += len(reservations)
+    out = bytearray(position)
+    struct.pack_into(">10I", out, 0, magic, position, new_struct, new_strings, new_rsv,
+                     version, last, cpu, len(strings), len(struct_block))
+    out[new_struct:new_struct + len(struct_block)] = struct_block
+    out[new_strings:new_strings + len(strings)] = strings
+    out[new_rsv:new_rsv + len(reservations)] = reservations
+    return bytes(out)
+
+
+def write_blob(directory, blob):
+    path = directory / "synthetic.dtb"
+    path.write_bytes(blob)
+    return path
+
 
 @unittest.skipUnless(DTC and HAS_LIBFDT, "dtc and python libfdt are required")
 class ValidateDtbo(DtcFixture):

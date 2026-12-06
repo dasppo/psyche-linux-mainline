@@ -4,6 +4,12 @@
 
 This is sufficient when the overlay's /__fixups__ node is empty. Verify that
 the base DTB changes only by the addition of this node.
+
+Both the v16 header (no ``size_dt_struct``) and the v17 header are accepted.
+The memory reservation map is read as zero-terminated records instead of as the
+byte range between two arbitrary block offsets, so a valid blob whose blocks are
+ordered unusually still keeps its reservations. The result is always written
+with a canonical v17 layout: header, reservation map, structure block, strings.
 """
 from __future__ import annotations
 
@@ -22,21 +28,95 @@ FDT_PROP = 0x3
 FDT_NOP = 0x4
 FDT_END = 0x9
 
-# struct fdt_header, big endian, 10 * u32 = 40 bytes
-HEADER = struct.Struct(">10I")
+# struct fdt_header, big endian. v16 stops after size_dt_strings; v17 appends
+# size_dt_struct. Writing a v17 header for every input keeps one code path.
+HEADER_V16 = struct.Struct(">9I")   # 36 bytes: fields up to size_dt_strings
+HEADER = struct.Struct(">10I")      # 40 bytes: adds size_dt_struct
+RESERVATION = struct.Struct(">QQ")
+
+
+def _struct_extent(blob: bytes, off_struct: int) -> int:
+    """Return the offset just past the structure block's final FDT_END tag.
+
+    Only needed for v16 blobs, which do not record size_dt_struct. Walking the
+    tags is the only portable way to size the block without libfdt.
+    """
+    pos = off_struct
+    depth = 0
+    while pos + 4 <= len(blob):
+        tag, = struct.unpack_from(">I", blob, pos)
+        if tag == FDT_BEGIN_NODE:
+            end = blob.find(b"\x00", pos + 4)
+            if end < 0:
+                raise ValueError("unterminated node name")
+            depth += 1
+            pos = (end + 1 + 3) & ~3
+        elif tag == FDT_END_NODE:
+            depth -= 1
+            if depth < 0:
+                raise ValueError("structure block closes the root node twice")
+            pos += 4
+        elif tag == FDT_PROP:
+            if pos + 12 > len(blob):
+                raise ValueError("truncated property header")
+            length, = struct.unpack_from(">I", blob, pos + 4)
+            pos = (pos + 12 + length + 3) & ~3
+        elif tag == FDT_NOP:
+            pos += 4
+        elif tag == FDT_END:
+            if depth != 0:
+                raise ValueError("structure block ends inside a node")
+            return pos + 4
+        else:
+            raise ValueError(f"bad tag {tag:#x} at {pos}")
+    raise ValueError("structure block has no FDT_END tag")
+
+
+def _reservations(blob: bytes, off_memrsvmap: int) -> tuple[list[tuple[int, int]], int]:
+    """Read the zero-terminated reservation records; return entries and end offset."""
+    entries: list[tuple[int, int]] = []
+    pos = off_memrsvmap
+    while True:
+        if pos + RESERVATION.size > len(blob):
+            raise ValueError("memory reservation map is not terminated")
+        address, size = RESERVATION.unpack_from(blob, pos)
+        pos += RESERVATION.size
+        if address == 0 and size == 0:
+            return entries, pos
+        entries.append((address, size))
 
 
 def parse(blob: bytes) -> dict:
+    if len(blob) < HEADER.size:
+        raise ValueError("blob is shorter than an FDT header")
     (magic, totalsize, off_struct, off_strings, off_memrsvmap,
-     version, last_comp, boot_cpuid, size_strings, size_struct) = HEADER.unpack_from(blob, 0)
+     version, last_comp, boot_cpuid, size_strings) = HEADER_V16.unpack_from(blob, 0)
     if magic != FDT_MAGIC:
         raise ValueError("not an FDT blob")
     if totalsize != len(blob):
         raise ValueError(f"totalsize {totalsize} != file size {len(blob)}")
+    if version < 16:
+        raise ValueError(f"unsupported FDT version {version}")
+    if last_comp > version:
+        raise ValueError(f"last compatible version {last_comp} exceeds {version}")
+    if version >= 17:
+        size_struct, = struct.unpack_from(">I", blob, 36)
+        if off_struct + size_struct > len(blob):
+            raise ValueError("structure block exceeds the blob")
+    else:
+        size_struct = _struct_extent(blob, off_struct) - off_struct
     if off_memrsvmap % 8:
         raise ValueError("misaligned memory reservation map")
-    if off_struct + size_struct > len(blob) or off_strings + size_strings > len(blob):
-        raise ValueError("block offsets exceed the blob")
+    if off_strings + size_strings > len(blob):
+        raise ValueError("strings block exceeds the blob")
+    if off_struct % 4:
+        raise ValueError("misaligned structure block")
+
+    reservations, rsv_end = _reservations(blob, off_memrsvmap)
+    blocks = [(off_struct, off_struct + size_struct), (off_strings, off_strings + size_strings)]
+    if any(off_memrsvmap < end and start < rsv_end for start, end in blocks):
+        raise ValueError("memory reservation map overlaps another block")
+
     return {
         "totalsize": totalsize,
         "off_struct": off_struct,
@@ -45,7 +125,8 @@ def parse(blob: bytes) -> dict:
         "version": version,
         "last_comp": last_comp,
         "boot_cpuid": boot_cpuid,
-        "mem_rsv": blob[off_memrsvmap:off_struct],
+        "reservations": reservations,
+        "mem_rsv": blob[off_memrsvmap:rsv_end],
         "struct": blob[off_struct:off_struct + size_struct],
         "strings": blob[off_strings:off_strings + size_strings],
     }
@@ -145,16 +226,21 @@ def rebuild(parsed: dict, extra: list[tuple[str, list[tuple[str, bytes]]]]) -> b
     new_struct = struct_block[:insert_at] + bytes(added) + struct_block[insert_at:]
     new_struct += b"\x00" * ((4 - len(new_struct) % 4) % 4)
 
+    # Canonical layout: the reservation map goes right after the header and is
+    # rewritten from the parsed entries, so its placement in the input no
+    # longer matters.
+    mem_rsv = b"".join(RESERVATION.pack(address, size)
+                       for address, size in parsed["reservations"])
+    mem_rsv += b"\x00" * RESERVATION.size
     off_memrsvmap = HEADER.size            # 40, already 8-byte aligned
-    off_struct = off_memrsvmap + len(parsed["mem_rsv"])
+    off_struct = off_memrsvmap + len(mem_rsv)
     off_strings = off_struct + len(new_struct)
     totalsize = off_strings + len(strings)
 
     out = bytearray(totalsize)
     HEADER.pack_into(out, 0, FDT_MAGIC, totalsize, off_struct, off_strings, off_memrsvmap,
-                     parsed["version"], parsed["last_comp"], parsed["boot_cpuid"],
-                     len(strings), len(new_struct))
-    out[off_memrsvmap:off_struct] = parsed["mem_rsv"]
+                     17, 16, parsed["boot_cpuid"], len(strings), len(new_struct))
+    out[off_memrsvmap:off_struct] = mem_rsv
     out[off_struct:off_strings] = new_struct
     out[off_strings:] = strings
     return bytes(out)
@@ -187,8 +273,12 @@ def main() -> int:
     if [n for n in after if n != "__symbols__"] != [n for n in before if n != "__symbols__"]:
         print("[FAIL] other root children changed", file=sys.stderr)
         return 1
+    if after_parsed["reservations"] != parsed["reservations"]:
+        print("[FAIL] memory reservation map changed: "
+              f"{parsed['reservations']} -> {after_parsed['reservations']}", file=sys.stderr)
+        return 1
     if after_parsed["mem_rsv"] != parsed["mem_rsv"]:
-        print("[FAIL] memory reservation map changed", file=sys.stderr)
+        print("[FAIL] memory reservation records are not byte-identical", file=sys.stderr)
         return 1
     if after_parsed["strings"][:len(parsed["strings"])] != parsed["strings"]:
         print("[FAIL] existing strings were modified", file=sys.stderr)
@@ -206,11 +296,28 @@ def main() -> int:
     if "__symbols__" not in probe.stdout:
         print("[FAIL] dtc does not report __symbols__", file=sys.stderr)
         return 1
+    reported = []
+    for line in probe.stdout.splitlines():
+        if not line.startswith("/memreserve/"):
+            continue
+        fields = line.split()
+        if len(fields) < 3:
+            print(f"[FAIL] unparsable memreserve line: {line}", file=sys.stderr)
+            return 1
+        try:
+            reported.append((int(fields[1], 16), int(fields[2].rstrip(";"), 16)))
+        except ValueError:
+            print(f"[FAIL] unparsable memreserve line: {line}", file=sys.stderr)
+            return 1
+    if reported != parsed["reservations"]:
+        print("[FAIL] dtc reads back a different reservation map: "
+              f"{parsed['reservations']} -> {reported}", file=sys.stderr)
+        return 1
 
     action = "existing /__symbols__ preserved" if already_present else "empty /__symbols__ added"
     print(f"[PASS] {action}: {args.src.name} -> {args.dst.name}")
     print(f"       {len(blob)} -> {len(result)} bytes (+{len(result) - len(blob)}); "
-          "reservations and existing strings byte-identical.")
+          f"{len(parsed['reservations'])} reservation(s) and existing strings byte-identical.")
     return 0
 
 
