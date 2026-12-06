@@ -35,17 +35,22 @@ setup_usb_rndis() {
 
     if [ -z "$iface" ]; then
         gadget=/sys/kernel/config/usb_gadget/psyche
-        mkdir -p "$gadget" && cd "$gadget" || return 1
-        printf '0x1d6b\n' > idVendor && printf '0x0104\n' > idProduct || return 1
-        mkdir -p strings/0x409 configs/c.1/strings/0x409 functions/rndis.usb0 || return 1
-        printf 'Psyche Nura/Linux\n' > strings/0x409/product
-        printf 'RNDIS\n' > configs/c.1/strings/0x409/configuration
-        printf '02:12:42:00:00:01\n' > functions/rndis.usb0/dev_addr || return 1
-        printf '02:12:42:00:00:02\n' > functions/rndis.usb0/host_addr || return 1
-        ln -s functions/rndis.usb0 configs/c.1/ || return 1
-        printf '%s\n' "${dev##*/}" > UDC || return 1
-        iface=$(cat functions/rndis.usb0/ifname) || return 1
-        cd / || true
+        mkdir -p "$gadget" || return 1
+        # Create the gadget in a subshell: a partial attempt must not leave the
+        # rescue shell in the gadget directory, and a retry must not trip over
+        # what the previous attempt already created.
+        (
+            cd "$gadget" || exit 1
+            printf '0x1d6b\n' > idVendor && printf '0x0104\n' > idProduct || exit 1
+            mkdir -p strings/0x409 configs/c.1/strings/0x409 functions/rndis.usb0 || exit 1
+            printf 'Psyche Nura/Linux\n' > strings/0x409/product
+            printf 'RNDIS\n' > configs/c.1/strings/0x409/configuration
+            printf '02:12:42:00:00:01\n' > functions/rndis.usb0/dev_addr || exit 1
+            printf '02:12:42:00:00:02\n' > functions/rndis.usb0/host_addr || exit 1
+            [ -L configs/c.1/rndis.usb0 ] || ln -s functions/rndis.usb0 configs/c.1/ || exit 1
+            [ -s UDC ] || printf '%s\n' "${dev##*/}" > UDC || exit 1
+        ) || return 1
+        iface=$(cat "$gadget/functions/rndis.usb0/ifname") || return 1
     fi
     return 0
 }
