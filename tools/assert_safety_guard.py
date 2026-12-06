@@ -55,6 +55,10 @@ def check_forbidden_writes(repo_root: Path) -> list[str]:
             stripped = line.strip()
             if stripped.startswith("#"):
                 continue
+            if f.relative_to(repo_root).as_posix() == "kernel/initramfs/init":
+                # The runtime splash writes the framebuffer. Remove only this
+                # exact destination, so other writes on the same line are checked.
+                line = re.sub(r"(^|[ \t])of=/dev/fb0(?=[ \t;&|]|$)", r"\1of=runtime-framebuffer", line)
             for pat in compiled:
                 if pat.search(line):
                     errors.append(f"[OFFLINE] {f.relative_to(repo_root)}:{lineno}: direct device write in an offline tool")
