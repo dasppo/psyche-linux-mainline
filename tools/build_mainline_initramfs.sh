@@ -39,7 +39,7 @@ for executable in "$staging/bin/busybox" "$staging/sbin/dropbear"; do
     LC_ALL=C readelf -h "$executable" > "$work/header"
     grep -q 'Machine:.*AArch64' "$work/header"
 done
-applets=(sh mount cat sleep mkdir ln ip dmesg sync ls uname umount blockdev fdisk df find grep hexdump
+applets=(sh mount cat sleep mkdir ln ip dmesg sync ls uname umount blockdev fdisk df find grep hexdump dd
          date hwclock awk sed head tail wc tr cut sort tee losetup switch_root chroot poweroff rm mv cp chmod
          readlink stat touch insmod rmmod lsmod modinfo)
 for name in "${applets[@]}"; do

@@ -83,7 +83,7 @@ show_splash() {
     echo '0 4 1 7' > /proc/sys/kernel/printk
     if dd if=/splash.raw of=/dev/fb0 bs=4096 2>/dev/null; then
         sleep 2
-        dd if=/dev/zero of=/dev/fb0 bs=4096 count=$(((expected + 4095) / 4096)) 2>/dev/null || true
+        dd if=/dev/zero of=/dev/fb0 bs="$stride" count="$height" 2>/dev/null || true
         echo '7 4 1 7' > /proc/sys/kernel/printk
     else
         echo "$saved" > /proc/sys/kernel/printk

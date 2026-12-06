@@ -42,7 +42,7 @@ class BootSplash(unittest.TestCase):
         block = function(INIT, "show_splash")
         self.assertIn("dd if=/splash.raw of=/dev/fb0 bs=4096", block)
         self.assertIn("sleep 2", block)
-        self.assertIn("dd if=/dev/zero of=/dev/fb0 bs=4096", block)
+        self.assertIn('dd if=/dev/zero of=/dev/fb0 bs="$stride" count="$height"', block)
         self.assertIn("saved=$(cat /proc/sys/kernel/printk)", block)
         self.assertIn("echo '0 4 1 7' > /proc/sys/kernel/printk", block)
         self.assertIn("echo '7 4 1 7' > /proc/sys/kernel/printk", block)
