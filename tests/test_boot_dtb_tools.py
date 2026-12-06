@@ -85,6 +85,43 @@ class AddSymbols(DtcFixture):
         blob = self.dtb(BASE.replace("SYMBOLS", "__symbols__ {};"))
         self.assertEqual(self.convert(blob, in_place=True), blob)
 
+    def test_added_symbols_change_nothing_else_in_the_tree(self):
+        """Byte offsets move, but every other node and property must survive."""
+        blob = self.dtb(BASE.replace("SYMBOLS", ""))
+        converted = self.convert(blob)
+
+        def lines(data):
+            decoded = subprocess.run([DTC, "-qqq", "-I", "dtb", "-O", "dts"], input=data,
+                                     capture_output=True, timeout=5)
+            self.assertEqual(decoded.returncode, 0, decoded.stderr)
+            kept = [line for line in decoded.stdout.decode().splitlines() if line.strip()]
+            for index, line in enumerate(kept):
+                if line.strip() == "__symbols__ {":
+                    del kept[index:index + 2]
+                    break
+            return kept
+
+        self.assertEqual(lines(converted), lines(blob))
+
+    def test_every_reservation_record_is_kept_in_order(self):
+        text = BASE.replace(
+            "/memreserve/ 0x80000000 0x1000;",
+            "/memreserve/ 0x80000000 0x1000;\n/memreserve/ 0x90000000 0x2000;")
+        blob = self.dtb(text.replace("SYMBOLS", ""))
+        source = self.directory / "multi.dtb"
+        source.write_bytes(blob)
+        result = self.run_tool("add_symbols_node.py", "--in", source,
+                              "--out", self.directory / "multi-out.dtb")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("2 reservation(s)", result.stdout)
+        decoded = subprocess.run(
+            [DTC, "-qqq", "-I", "dtb", "-O", "dts"],
+            input=(self.directory / "multi-out.dtb").read_bytes(),
+            capture_output=True, timeout=5)
+        self.assertEqual(decoded.returncode, 0, decoded.stderr)
+        self.assertIn(b"/memreserve/\t0x0000000080000000 0x0000000000001000;", decoded.stdout)
+        self.assertIn(b"/memreserve/\t0x0000000090000000 0x0000000000002000;", decoded.stdout)
+
     def test_added_symbols_are_idempotent_and_keep_existing_data(self):
         blob = self.dtb(BASE.replace("SYMBOLS", ""))
         converted = self.convert(blob)
