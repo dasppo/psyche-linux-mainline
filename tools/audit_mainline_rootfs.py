@@ -55,6 +55,13 @@ def audit(image, bundle, hardware):
     require(read("cat", "/etc/psyche-keyd.conf") ==
             (ROOT / "nura_pmaports/rootfs/input/etc/psyche-keyd.conf").read_bytes(),
             "Hardware key and backlight policy differs from its overlay")
+    for key_daemon in ("/usr/local/sbin/psyche-keyd", "/etc/init.d/psyche-keyd"):
+        require(read("cat", key_daemon) ==
+                (ROOT / "nura_pmaports/rootfs/input" / key_daemon.lstrip("/")).read_bytes(),
+                f"Key daemon differs from its overlay: {key_daemon}")
+        require(re.search(rb"Mode:\s+0755\b", read("stat", key_daemon)),
+                f"Key daemon is not executable: {key_daemon}")
+    require("psyche-keyd" in names("/etc/runlevels/default"), "Key daemon is not enabled")
 
     for charge_guard in ("/usr/local/sbin/psyche-charge-guard", "/etc/init.d/psyche-charge-guard"):
         require(read("cat", charge_guard) ==

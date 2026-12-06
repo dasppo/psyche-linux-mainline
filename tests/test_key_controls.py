@@ -449,6 +449,14 @@ class HardwareKeyContract(unittest.TestCase):
         self.assertNotIn('"sset"', keyd)
         self.assertNotIn("shell=True", keyd)
 
+    def test_offline_audit_pins_the_key_daemon_payload_and_runlevel(self):
+        audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
+        self.assertIn('for key_daemon in ("/usr/local/sbin/psyche-keyd", '
+                      '"/etc/init.d/psyche-keyd"):', audit)
+        self.assertIn('read("cat", key_daemon)', audit)
+        self.assertIn('read("stat", key_daemon)', audit)
+        self.assertIn('require("psyche-keyd" in names("/etc/runlevels/default")', audit)
+
 
 class SessionSwitchTests(unittest.TestCase):
     def setUp(self):
