@@ -1,0 +1,1025 @@
+SPDX-License-Identifier: GPL-2.0-only
+Subject: [PATCH] drm/msm/dsi: report complete command frame transfers
+
+Add an optional IRQ-safe MIPI DSI subscription for normal pixel transfers.
+Capture registration and transfer identities at kickoff; require all physical
+encoders, including split slaves, to observe PP_DONE before reporting success.
+Keep the notification result independent from atomic commit and frame event
+completion. Serialize callback cancellation with a leaf IRQ-safe lock.
+
+Hardware PP_DONE has no generation tag. After any transfer/drain error, fail
+closed until driver reinitialization: IRQ unregistration and a zero software
+pending count do not prove that a timed-out transfer stopped in hardware. A
+clean cancellation still permits a later enable after the existing idle wait.
+Propagate autorefresh drain failures and clear latched PP_DONE before a normal
+kickoff. Timeout polling recovery never reports success. No replay or new reset
+is introduced. Bonded links require every slave already out of autorefresh; no
+slave autorefresh shutdown is provided. This reports controller completion, not
+DSC decoding or panel visual correctness.
+
+diff --git a/include/drm/drm_mipi_dsi.h b/include/drm/drm_mipi_dsi.h
+--- a/include/drm/drm_mipi_dsi.h
++++ b/include/drm/drm_mipi_dsi.h
+@@ -14,6 +14,27 @@
+ 
+ struct mipi_dsi_host;
+ struct mipi_dsi_device;
++
++/**
++ * struct mipi_dsi_frame_transfer - a completed display pixel transfer
++ * @epoch: nonzero caller-selected enable generation
++ * @sequence: nonzero host-selected normal kickoff sequence
++ * @status: zero for complete hardware transfer, negative errno on failure
++ *
++ * This describes the controller transfer, not panel decoding or visible output.
++ */
++struct mipi_dsi_frame_transfer {
++	u64 epoch;
++	u64 sequence;
++	int status;
++};
++
++typedef void (*mipi_dsi_frame_transfer_cb)(void *data,
++		const struct mipi_dsi_frame_transfer *event);
++
++int mipi_dsi_register_frame_transfer(struct mipi_dsi_device *dsi,
++		mipi_dsi_frame_transfer_cb notify, void *data, u64 epoch);
++void mipi_dsi_unregister_frame_transfer(struct mipi_dsi_device *dsi, u64 epoch);
+ struct drm_dsc_picture_parameter_set;
+ 
+ /* request ACK from peripheral */
+@@ -94,6 +115,12 @@
+ 		      struct mipi_dsi_device *dsi);
+ 	ssize_t (*transfer)(struct mipi_dsi_host *host,
+ 			    const struct mipi_dsi_msg *msg);
++	/* Optional paired operations; see mipi_dsi_register_frame_transfer(). */
++	int (*register_frame_transfer)(struct mipi_dsi_host *host,
++		struct mipi_dsi_device *dsi, mipi_dsi_frame_transfer_cb notify,
++		void *data, u64 epoch);
++	void (*unregister_frame_transfer)(struct mipi_dsi_host *host,
++		struct mipi_dsi_device *dsi, u64 epoch);
+ };
+ 
+ /**
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -290,6 +290,13 @@
+ static inline void __exit msm_hdmi_unregister(void) {}
+ #endif
+ 
++/* Captured at a normal kickoff, never reconstructed at IRQ delivery. */
++struct msm_dsi_frame_token {
++	u64 serial;
++	u64 epoch;
++	u64 sequence;
++};
++
+ struct msm_dsi;
+ #ifdef CONFIG_DRM_MSM_DSI
+ int dsi_dev_attach(struct platform_device *pdev);
+@@ -305,6 +312,10 @@
+ bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi);
+ struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
+ const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
++void msm_dsi_frame_transfer_support(struct msm_dsi *dsi);
++struct msm_dsi_frame_token msm_dsi_frame_transfer_begin(struct msm_dsi *dsi);
++int msm_dsi_frame_transfer_end(struct msm_dsi **dsis,
++		const struct msm_dsi_frame_token *tokens, unsigned int count, int status);
+ #else
+ static inline void __init msm_dsi_register(void)
+ {
+@@ -346,6 +357,16 @@
+ static inline const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
+ {
+ 	return NULL;
++}
++static inline void msm_dsi_frame_transfer_support(struct msm_dsi *dsi) {}
++static inline struct msm_dsi_frame_token msm_dsi_frame_transfer_begin(struct msm_dsi *dsi)
++{
++	return (struct msm_dsi_frame_token) { 0 };
++}
++static inline int msm_dsi_frame_transfer_end(struct msm_dsi **dsis,
++		const struct msm_dsi_frame_token *tokens, unsigned int count, int status)
++{
++	return status;
+ }
+ #endif
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+@@ -346,6 +346,10 @@
+ void dpu_encoder_underrun_callback(struct drm_encoder *drm_enc,
+ 				   struct dpu_encoder_phys *phy_enc);
+ 
++void dpu_encoder_frame_transfer_error(struct drm_encoder *drm_enc, int status);
++void dpu_encoder_frame_transfer_done(struct drm_encoder *drm_enc,
++		struct dpu_encoder_phys *ready_phys);
++
+ void dpu_encoder_frame_done_callback(
+ 		struct drm_encoder *drm_enc,
+ 		struct dpu_encoder_phys *ready_phys, u32 event);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+@@ -39,7 +39,7 @@
+ #define DEFAULT_TEARCHECK_SYNC_THRESH_START	4
+ #define DEFAULT_TEARCHECK_SYNC_THRESH_CONTINUE	4
+ 
+-static void dpu_encoder_phys_cmd_enable_te(struct dpu_encoder_phys *phys_enc);
++static int dpu_encoder_phys_cmd_enable_te(struct dpu_encoder_phys *phys_enc);
+ 
+ static bool dpu_encoder_phys_cmd_is_master(struct dpu_encoder_phys *phys_enc)
+ {
+@@ -84,7 +84,7 @@
+ 		phys_enc->hw_intf->ops.program_intf_cmd_cfg(phys_enc->hw_intf, &cmd_mode_cfg);
+ }
+ 
+-static void dpu_encoder_phys_cmd_pp_tx_done_irq(void *arg)
++static void dpu_encoder_phys_cmd_pp_tx_done(void *arg, bool from_irq)
+ {
+ 	struct dpu_encoder_phys *phys_enc = arg;
+ 	unsigned long lock_flags;
+@@ -95,6 +95,12 @@
+ 		return;
+ 
+ 	DPU_ATRACE_BEGIN("pp_done_irq");
++	/* Only the core IRQ dispatch has the complete error batch snapshot. */
++	if (from_irq)
++		dpu_encoder_frame_transfer_done(phys_enc->parent, phys_enc);
++	else
++		dpu_encoder_frame_transfer_error(phys_enc->parent, -ETIMEDOUT);
++
+ 	/* notify all synchronous clients first, then asynchronous clients */
+ 	dpu_encoder_frame_done_callback(phys_enc->parent, phys_enc, event);
+ 
+@@ -111,6 +117,17 @@
+ 	DPU_ATRACE_END("pp_done_irq");
+ }
+ 
++static void dpu_encoder_phys_cmd_pp_tx_done_irq(void *arg)
++{
++	dpu_encoder_phys_cmd_pp_tx_done(arg, true);
++}
++
++static void dpu_encoder_phys_cmd_pp_tx_done_recover(void *arg)
++{
++	/* Preserve commit recovery, but never treat a wait timeout as success. */
++	dpu_encoder_phys_cmd_pp_tx_done(arg, false);
++}
++
+ static void dpu_encoder_phys_cmd_te_rd_ptr_irq(void *arg)
+ {
+ 	struct dpu_encoder_phys *phys_enc = arg;
+@@ -143,6 +160,7 @@
+ {
+ 	struct dpu_encoder_phys *phys_enc = arg;
+ 
++	dpu_encoder_frame_transfer_error(phys_enc->parent, -EIO);
+ 	dpu_encoder_underrun_callback(phys_enc->parent, phys_enc);
+ }
+ 
+@@ -228,7 +246,7 @@
+ 
+ 	ret = dpu_encoder_helper_wait_for_irq(phys_enc,
+ 			phys_enc->irq[INTR_IDX_PINGPONG],
+-			dpu_encoder_phys_cmd_pp_tx_done_irq,
++			dpu_encoder_phys_cmd_pp_tx_done_recover,
+ 			&wait_info);
+ 	if (ret == -ETIMEDOUT)
+ 		_dpu_encoder_phys_cmd_handle_ppdone_timeout(phys_enc);
+@@ -606,38 +624,58 @@
+ 			  phys_enc->hw_pp->idx - PINGPONG_0);
+ 	}
+ 
+-	dpu_encoder_phys_cmd_enable_te(phys_enc);
++	ret = dpu_encoder_phys_cmd_enable_te(phys_enc);
++	if (ret)
++		dpu_encoder_frame_transfer_error(phys_enc->parent, ret);
++
++	/*
++	 * Previous normal transfer is idle and autorefresh has been disabled.
++	 * Drain an old latched PP_DONE and synchronize an in-progress callback
++	 * under the core IRQ lock BEFORE the next enc_spinlock/kickoff token.
++	 * On any failure notifications stay poisoned until driver reinitialization.
++	 */
++	dpu_core_irq_read(phys_enc->dpu_kms, phys_enc->irq[INTR_IDX_PINGPONG]);
+ 
+ 	DPU_DEBUG_CMDENC(cmd_enc, "pp:%d pending_cnt %d\n",
+ 			phys_enc->hw_pp->idx - PINGPONG_0,
+ 			atomic_read(&phys_enc->pending_kickoff_cnt));
+ }
+ 
+-static void dpu_encoder_phys_cmd_enable_te(struct dpu_encoder_phys *phys_enc)
++static int dpu_encoder_phys_cmd_enable_te(struct dpu_encoder_phys *phys_enc)
+ {
+ 	if (!phys_enc)
+-		return;
+-	if (!dpu_encoder_phys_cmd_is_master(phys_enc))
+-		return;
++		return -EINVAL;
++	if (!dpu_encoder_phys_cmd_is_master(phys_enc)) {
++		/*
++		 * No slave autorefresh shutdown is implemented here. Bonded mode
++		 * is eligible only when every slave is already out of autorefresh;
++		 * otherwise fail closed without altering slave TE programming.
++		 */
++		if (phys_enc->has_intf_te) {
++			if (!phys_enc->hw_intf->ops.get_autorefresh_config)
++				return -EOPNOTSUPP;
++			return phys_enc->hw_intf->ops.get_autorefresh_config(
++				phys_enc->hw_intf, NULL) ? -EBUSY : 0;
++		}
++		if (!phys_enc->hw_pp || !phys_enc->hw_pp->ops.get_autorefresh_config)
++			return -EOPNOTSUPP;
++		return phys_enc->hw_pp->ops.get_autorefresh_config(
++			phys_enc->hw_pp, NULL) ? -EBUSY : 0;
++	}
+ 
+ 	if (phys_enc->has_intf_te) {
+ 		if (!phys_enc->hw_intf->ops.disable_autorefresh)
+-			return;
+-
+-		phys_enc->hw_intf->ops.disable_autorefresh(
++			return -EOPNOTSUPP;
++
++		return phys_enc->hw_intf->ops.disable_autorefresh(
+ 				phys_enc->hw_intf,
+ 				DRMID(phys_enc->parent),
+ 				phys_enc->cached_mode.vdisplay);
+-	} else {
+-		if (!phys_enc->hw_pp ||
+-		    !phys_enc->hw_pp->ops.disable_autorefresh)
+-			return;
+-
+-		phys_enc->hw_pp->ops.disable_autorefresh(
+-				phys_enc->hw_pp,
+-				DRMID(phys_enc->parent),
+-				phys_enc->cached_mode.vdisplay);
+-	}
++	}
++	if (!phys_enc->hw_pp || !phys_enc->hw_pp->ops.disable_autorefresh)
++		return -EOPNOTSUPP;
++	return phys_enc->hw_pp->ops.disable_autorefresh(phys_enc->hw_pp,
++			DRMID(phys_enc->parent), phys_enc->cached_mode.vdisplay);
+ }
+ 
+ static int _dpu_encoder_phys_cmd_wait_for_ctl_start(
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -641,6 +641,12 @@
+ 					other, rc);
+ 				break;
+ 			}
++		}
++
++		if (info.is_cmd_mode) {
++			msm_dsi_frame_transfer_support(priv->kms->dsi[i]);
++			if (info.num_of_h_tiles == 2 && priv->kms->dsi[other])
++				msm_dsi_frame_transfer_support(priv->kms->dsi[other]);
+ 		}
+ 	}
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.c
+@@ -543,15 +543,15 @@
+ 	dpu_hw_intf_vsync_sel(intf, cfg);
+ }
+ 
+-static void dpu_hw_intf_disable_autorefresh(struct dpu_hw_intf *intf,
++static int dpu_hw_intf_disable_autorefresh(struct dpu_hw_intf *intf,
+ 					    uint32_t encoder_id, u16 vdisplay)
+ {
+ 	struct dpu_hw_pp_vsync_info info;
+-	int trial = 0;
++	int trial = 0, ret = 0;
+ 
+ 	/* If autorefresh is already disabled, we have nothing to do */
+ 	if (!dpu_hw_intf_get_autorefresh_config(intf, NULL))
+-		return;
++		return 0;
+ 
+ 	/*
+ 	 * If autorefresh is enabled, disable it and make sure it is safe to
+@@ -571,6 +571,7 @@
+ 				> (KICKOFF_TIMEOUT_MS * USEC_PER_MSEC)) {
+ 			DPU_ERROR("enc%d intf%d disable autorefresh failed\n",
+ 				  encoder_id, intf->idx - INTF_0);
++			ret = -ETIMEDOUT;
+ 			break;
+ 		}
+ 
+@@ -585,6 +586,7 @@
+ 	DPU_DEBUG("enc%d intf%d disabled autorefresh\n",
+ 		  encoder_id, intf->idx - INTF_0);
+ 
++	return ret;
+ }
+ 
+ static void dpu_hw_intf_program_intf_cmd_cfg(struct dpu_hw_intf *intf,
+@@ -659,6 +661,7 @@
+ 		else
+ 			c->ops.vsync_sel = dpu_hw_intf_vsync_sel;
+ 		c->ops.disable_autorefresh = dpu_hw_intf_disable_autorefresh;
++		c->ops.get_autorefresh_config = dpu_hw_intf_get_autorefresh_config;
+ 	}
+ 
+ 	/* Technically, INTF_CONFIG2 is present for DPU 5.0+, but
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_intf.h
+@@ -108,7 +108,8 @@
+ 
+ 	void (*vsync_sel)(struct dpu_hw_intf *intf, struct dpu_vsync_source_cfg *cfg);
+ 
+-	void (*disable_autorefresh)(struct dpu_hw_intf *intf, uint32_t encoder_id, u16 vdisplay);
++	int (*disable_autorefresh)(struct dpu_hw_intf *intf, uint32_t encoder_id, u16 vdisplay);
++	bool (*get_autorefresh_config)(struct dpu_hw_intf *intf, u32 *frame_count);
+ 
+ 	void (*program_intf_cmd_cfg)(struct dpu_hw_intf *intf,
+ 				     struct dpu_hw_intf_cmd_mode_cfg *cmd_mode_cfg);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.c
+@@ -214,15 +214,15 @@
+ 	return line;
+ }
+ 
+-static void dpu_hw_pp_disable_autorefresh(struct dpu_hw_pingpong *pp,
++static int dpu_hw_pp_disable_autorefresh(struct dpu_hw_pingpong *pp,
+ 					  uint32_t encoder_id, u16 vdisplay)
+ {
+ 	struct dpu_hw_pp_vsync_info info;
+-	int trial = 0;
++	int trial = 0, ret = 0;
+ 
+ 	/* If autorefresh is already disabled, we have nothing to do */
+ 	if (!dpu_hw_pp_get_autorefresh_config(pp, NULL))
+-		return;
++		return 0;
+ 
+ 	/*
+ 	 * If autorefresh is enabled, disable it and make sure it is safe to
+@@ -242,6 +242,7 @@
+ 				> (KICKOFF_TIMEOUT_MS * USEC_PER_MSEC)) {
+ 			DPU_ERROR("enc%d pp%d disable autorefresh failed\n",
+ 				  encoder_id, pp->idx - PINGPONG_0);
++			ret = -ETIMEDOUT;
+ 			break;
+ 		}
+ 
+@@ -255,6 +256,7 @@
+ 
+ 	DPU_DEBUG("enc%d pp%d disabled autorefresh\n",
+ 		  encoder_id, pp->idx - PINGPONG_0);
++	return ret;
+ }
+ 
+ static int dpu_hw_pp_dsc_enable(struct dpu_hw_pingpong *pp)
+@@ -317,6 +319,7 @@
+ 		c->ops.connect_external_te = dpu_hw_pp_connect_external_te;
+ 		c->ops.get_line_count = dpu_hw_pp_get_line_count;
+ 		c->ops.disable_autorefresh = dpu_hw_pp_disable_autorefresh;
++		c->ops.get_autorefresh_config = dpu_hw_pp_get_autorefresh_config;
+ 	}
+ 
+ 	if (mdss_rev->core_major_ver < 7) {
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_pingpong.h
+@@ -70,7 +70,8 @@
+ 	/**
+ 	 * @disable_autorefresh: Disable autorefresh if enabled
+ 	 */
+-	void (*disable_autorefresh)(struct dpu_hw_pingpong *pp, uint32_t encoder_id, u16 vdisplay);
++	int (*disable_autorefresh)(struct dpu_hw_pingpong *pp, uint32_t encoder_id, u16 vdisplay);
++	bool (*get_autorefresh_config)(struct dpu_hw_pingpong *pp, u32 *frame_count);
+ 
+ 	/**
+ 	 * @setup_dither: Setup dither matix for pingpong block
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.c
+@@ -343,6 +343,7 @@
+ 
+ 	spin_lock_irqsave(&intr->irq_lock, irq_flags);
+ 	for (reg_idx = 0; reg_idx < MDP_INTR_MAX; reg_idx++) {
++		intr->save_irq_status[reg_idx] = 0;
+ 		if (!test_bit(reg_idx, &intr->irq_mask))
+ 			continue;
+ 
+@@ -359,7 +360,12 @@
+ 
+ 		/* Finally update IRQ status based on enable mask */
+ 		irq_status &= enable_mask;
+-
++		intr->save_irq_status[reg_idx] = irq_status;
++	}
++
++	/* Snapshot every bank before callbacks can report a successful frame. */
++	for (reg_idx = 0; reg_idx < MDP_INTR_MAX; reg_idx++) {
++		irq_status = intr->save_irq_status[reg_idx];
+ 		if (!irq_status)
+ 			continue;
+ 
+@@ -530,6 +536,24 @@
+ 
+ 	/* ensure register writes go through */
+ 	wmb();
++}
++
++/* Inspect both this dispatch batch and newly latched errors without clearing. */
++bool dpu_core_irq_pending(struct dpu_kms *dpu_kms, unsigned int irq_idx)
++{
++	struct dpu_hw_intr *intr = dpu_kms->hw_intr;
++	unsigned int reg_idx;
++	u32 status;
++
++	if (!intr || !dpu_core_irq_is_valid(irq_idx))
++		return false;
++	lockdep_assert_held(&intr->irq_lock);
++	reg_idx = DPU_IRQ_REG(irq_idx);
++	if (!test_bit(reg_idx, &intr->irq_mask))
++		return false;
++	status = intr->save_irq_status[reg_idx] |
++		DPU_REG_READ(&intr->hw, intr->intr_set[reg_idx].status_off);
++	return status & DPU_IRQ_MASK(irq_idx);
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_interrupts.h
+@@ -60,7 +60,7 @@
+ struct dpu_hw_intr {
+ 	struct dpu_hw_blk_reg_map hw;
+ 	u32 cache_irq_mask[MDP_INTR_MAX];
+-	u32 *save_irq_status;
++	u32 save_irq_status[MDP_INTR_MAX];
+ 	spinlock_t irq_lock;
+ 	unsigned long irq_mask;
+ 	const struct dpu_intr_reg *intr_set;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_irq.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_irq.h
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_core_irq.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_core_irq.h
+@@ -13,6 +13,9 @@
+ void dpu_core_irq_uninstall(struct msm_kms *kms);
+ 
+ irqreturn_t dpu_core_irq(struct msm_kms *kms);
++
++/* Only from a core IRQ callback, with the core IRQ lock already held. */
++bool dpu_core_irq_pending(struct dpu_kms *dpu_kms, unsigned int irq_idx);
+ 
+ u32 dpu_core_irq_read(
+ 		struct dpu_kms *dpu_kms,
+diff --git a/drivers/gpu/drm/drm_mipi_dsi.c b/drivers/gpu/drm/drm_mipi_dsi.c
+--- a/drivers/gpu/drm/drm_mipi_dsi.c
++++ b/drivers/gpu/drm/drm_mipi_dsi.c
+@@ -409,6 +409,62 @@
+ 	return ops->detach(dsi->host, dsi);
+ }
+ EXPORT_SYMBOL(mipi_dsi_detach);
++
++/**
++ * mipi_dsi_register_frame_transfer - subscribe to hardware frame transfers
++ * @dsi: attached DSI device
++ * @notify: atomic callback, called with interrupts disabled
++ * @data: callback context, owned by the caller
++ * @epoch: nonzero generation, changed for each enable
++ *
++ * Call before the normal display kickoff that must be observed. A transfer
++ * already started before registration cannot satisfy this subscription. Only
++ * all required physical controllers completing that kickoff may report zero.
++ * TE, CTL_START, DMA command completion and atomic commit completion are not
++ * successful pixel transfer evidence. A host may fail closed after an error
++ * until driver reinitialization when hardware quiescence cannot be proved.
++ *
++ * Registration is IRQ-safe and does not allocate. The callback can run on
++ * another CPU before this function returns, and may repeat for later frames.
++ * It must not sleep, re-enter these operations, perform DSI I/O or take a lock
++ * held across unregistration. Copy the event before returning. The caller
++ * keeps @data alive until synchronous unregistration returns and then drains
++ * any work queued by the callback.
++ *
++ * Return: 0, -EOPNOTSUPP for unsupported hosts/modes, -EBUSY if subscribed,
++ * or -EINVAL for invalid arguments.
++ */
++int mipi_dsi_register_frame_transfer(struct mipi_dsi_device *dsi,
++		mipi_dsi_frame_transfer_cb notify, void *data, u64 epoch)
++{
++	const struct mipi_dsi_host_ops *ops = dsi->host->ops;
++
++	if (!notify || !epoch)
++		return -EINVAL;
++	if (!ops || !ops->register_frame_transfer || !ops->unregister_frame_transfer)
++		return -EOPNOTSUPP;
++
++	return ops->register_frame_transfer(dsi->host, dsi, notify, data, epoch);
++}
++EXPORT_SYMBOL_GPL(mipi_dsi_register_frame_transfer);
++
++/**
++ * mipi_dsi_unregister_frame_transfer - synchronously cancel a subscription
++ * @dsi: subscribed DSI device
++ * @epoch: matching registration generation
++ *
++ * IRQ-safe. A mismatched generation is a no-op. On return no matching callback
++ * is running or can start; queued client work is still the caller's to drain.
++ * Do not call from the callback or with a lock the callback needs held.
++ */
++void mipi_dsi_unregister_frame_transfer(struct mipi_dsi_device *dsi, u64 epoch)
++{
++	const struct mipi_dsi_host_ops *ops = dsi->host->ops;
++
++	if (ops && ops->unregister_frame_transfer)
++		ops->unregister_frame_transfer(dsi->host, dsi, epoch);
++}
++EXPORT_SYMBOL_GPL(mipi_dsi_unregister_frame_transfer);
+ 
+ static void devm_mipi_dsi_detach(void *arg)
+ {
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -146,6 +146,15 @@
+ 	struct mutex cmd_mutex;
+ 	spinlock_t intr_lock; /* Protect interrupt ctrl register */
+ 
++	/* Leaf lock: callbacks may only record state and queue client work. */
++	spinlock_t frame_lock;
++	struct mipi_dsi_device *frame_device;
++	mipi_dsi_frame_transfer_cb frame_notify;
++	void *frame_data;
++	u64 frame_epoch, frame_serial, frame_sequence;
++	struct msm_dsi_frame_token frame_token;
++	bool frame_supported, frame_pending, frame_failed;
++
+ 	u32 err_work_state;
+ 	struct work_struct err_work;
+ 	struct workqueue_struct *workqueue;
+@@ -1676,6 +1685,166 @@
+ 	}
+ }
+ 
++/* frame_lock also synchronizes unregistration with callbacks on every CPU. */
++static void dsi_frame_end_locked(struct msm_dsi_host *msm_host, int status)
++{
++	struct mipi_dsi_frame_transfer event = {
++		.epoch = msm_host->frame_token.epoch,
++		.sequence = msm_host->frame_token.sequence,
++		.status = status,
++	};
++
++	lockdep_assert_held(&msm_host->frame_lock);
++	if (!msm_host->frame_pending)
++		return;
++	msm_host->frame_pending = false;
++	if (status && status != -ECANCELED)
++		msm_host->frame_failed = true;
++	if (msm_host->frame_notify &&
++	    msm_host->frame_token.serial == msm_host->frame_serial)
++		msm_host->frame_notify(msm_host->frame_data, &event);
++}
++
++void msm_dsi_frame_transfer_support(struct msm_dsi *dsi)
++{
++	struct msm_dsi_host *msm_host;
++	unsigned long flags;
++
++	if (!dsi || !dsi->host)
++		return;
++	msm_host = to_msm_dsi_host(dsi->host);
++
++	spin_lock_irqsave(&msm_host->frame_lock, flags);
++	msm_host->frame_supported = true;
++	spin_unlock_irqrestore(&msm_host->frame_lock, flags);
++}
++
++struct msm_dsi_frame_token msm_dsi_frame_transfer_begin(struct msm_dsi *dsi)
++{
++	struct msm_dsi_host *msm_host;
++	struct msm_dsi_frame_token token = { 0 };
++	unsigned long flags;
++
++	if (!dsi || !dsi->host)
++		return token;
++	msm_host = to_msm_dsi_host(dsi->host);
++
++	spin_lock_irqsave(&msm_host->frame_lock, flags);
++	if (msm_host->frame_notify) {
++		if (msm_host->frame_pending)
++			dsi_frame_end_locked(msm_host, -EOVERFLOW);
++		if (!++msm_host->frame_sequence)
++			++msm_host->frame_sequence;
++		token.serial = msm_host->frame_serial;
++		token.epoch = msm_host->frame_epoch;
++		token.sequence = msm_host->frame_sequence;
++		msm_host->frame_token = token;
++		msm_host->frame_pending = true;
++	}
++	spin_unlock_irqrestore(&msm_host->frame_lock, flags);
++	return token;
++}
++
++int msm_dsi_frame_transfer_end(struct msm_dsi **dsis,
++		const struct msm_dsi_frame_token *tokens, unsigned int count, int status)
++{
++	struct msm_dsi_host *hosts[DSI_MAX] = { 0 }, *links[DSI_MAX] = { 0 };
++	struct msm_dsi_host *msm_host;
++	const struct msm_dsi_frame_token *token;
++	unsigned long flags;
++	int i;
++
++	if (!dsis || !tokens || !count || count > DSI_MAX)
++		return -EINVAL;
++	for (i = 0; i < count; i++) {
++		if (!dsis[i] || !dsis[i]->host ||
++		    dsis[i]->id < 0 || dsis[i]->id >= DSI_MAX) {
++			status = -ENODEV;
++			continue;
++		}
++		msm_host = to_msm_dsi_host(dsis[i]->host);
++		if (hosts[dsis[i]->id] || hosts[0] == msm_host || hosts[1] == msm_host) {
++			status = -EINVAL;
++			continue;
++		}
++		links[i] = msm_host;
++		hosts[dsis[i]->id] = msm_host;
++	}
++
++	/* Bonded links share one outcome; never report one half as successful. */
++	local_irq_save(flags);
++	for (i = 0; i < DSI_MAX; i++)
++		if (hosts[i])
++			spin_lock_nested(&hosts[i]->frame_lock, i);
++	for (i = 0; i < count; i++) {
++		msm_host = links[i];
++		if (!msm_host)
++			continue;
++		/* IRQ dispatch latches failure before acknowledging this status. */
++		if (!status && (msm_host->frame_failed ||
++		    (dsi_read(msm_host, REG_DSI_INTR_CTRL) & DSI_IRQ_ERROR)))
++			status = -EIO;
++	}
++	for (i = 0; i < count; i++) {
++		msm_host = links[i];
++		if (!msm_host)
++			continue;
++		token = &tokens[i];
++		if (status && status != -ECANCELED)
++			msm_host->frame_failed = true;
++		if (token->sequence && token->serial == msm_host->frame_serial &&
++		    token->sequence == msm_host->frame_token.sequence)
++			dsi_frame_end_locked(msm_host, status);
++	}
++	for (i = DSI_MAX - 1; i >= 0; i--)
++		if (hosts[i])
++			spin_unlock(&hosts[i]->frame_lock);
++	local_irq_restore(flags);
++	return status;
++}
++
++static int dsi_register_frame_transfer(struct mipi_dsi_host *host,
++		struct mipi_dsi_device *dsi, mipi_dsi_frame_transfer_cb notify,
++		void *data, u64 epoch)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&msm_host->frame_lock, flags);
++	if (!msm_host->frame_supported || dsi->mode_flags & MIPI_DSI_MODE_VIDEO)
++		ret = -EOPNOTSUPP;
++	else if (msm_host->frame_notify)
++		ret = -EBUSY;
++	else {
++		if (!++msm_host->frame_serial)
++			++msm_host->frame_serial;
++		msm_host->frame_device = dsi;
++		msm_host->frame_epoch = epoch;
++		msm_host->frame_data = data;
++		msm_host->frame_notify = notify;
++	}
++	spin_unlock_irqrestore(&msm_host->frame_lock, flags);
++	return ret;
++}
++
++static void dsi_unregister_frame_transfer(struct mipi_dsi_host *host,
++		struct mipi_dsi_device *dsi, u64 epoch)
++{
++	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
++	unsigned long flags;
++
++	spin_lock_irqsave(&msm_host->frame_lock, flags);
++	if (msm_host->frame_device == dsi && msm_host->frame_epoch == epoch) {
++		msm_host->frame_notify = NULL;
++		msm_host->frame_data = NULL;
++		msm_host->frame_device = NULL;
++		msm_host->frame_pending = false;
++		++msm_host->frame_serial;
++	}
++	spin_unlock_irqrestore(&msm_host->frame_lock, flags);
++}
++
+ static void dsi_error(struct msm_dsi_host *msm_host)
+ {
+ 	/* disable dsi error interrupt */
+@@ -1702,6 +1871,13 @@
+ 
+ 	spin_lock_irqsave(&msm_host->intr_lock, flags);
+ 	isr = dsi_read(msm_host, REG_DSI_INTR_CTRL);
++	/* Latch failure before ack, so PP_DONE cannot miss an undispatched IRQ. */
++	if (isr & DSI_IRQ_ERROR) {
++		spin_lock(&msm_host->frame_lock);
++		msm_host->frame_failed = true;
++		dsi_frame_end_locked(msm_host, -EIO);
++		spin_unlock(&msm_host->frame_lock);
++	}
+ 	dsi_write(msm_host, REG_DSI_INTR_CTRL, isr);
+ 	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+ 
+@@ -1769,6 +1945,8 @@
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	/* Detach also synchronizes an outstanding subscriber before teardown. */
++	dsi_unregister_frame_transfer(host, dsi, msm_host->frame_epoch);
+ 	dsi_dev_detach(msm_host->pdev);
+ 
+ 	DBG("id=%d", msm_host->id);
+@@ -1796,6 +1974,8 @@
+ 	.attach = dsi_host_attach,
+ 	.detach = dsi_host_detach,
+ 	.transfer = dsi_host_transfer,
++	.register_frame_transfer = dsi_register_frame_transfer,
++	.unregister_frame_transfer = dsi_unregister_frame_transfer,
+ };
+ 
+ /*
+@@ -2088,6 +2268,7 @@
+ 	mutex_init(&msm_host->dev_mutex);
+ 	mutex_init(&msm_host->cmd_mutex);
+ 	spin_lock_init(&msm_host->intr_lock);
++	spin_lock_init(&msm_host->frame_lock);
+ 
+ 	/* setup workqueue */
+ 	msm_host->workqueue = alloc_ordered_workqueue("dsi_drm_work", 0);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -17,6 +17,7 @@
+ #include <drm/drm_file.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_managed.h>
+ 
+ #include "msm_drv.h"
+ #include "dpu_kms.h"
+@@ -215,9 +216,168 @@
+ 
+ 	/* DSC configuration */
+ 	struct drm_dsc_config *dsc;
++
++	/* All fields below are protected by enc_spinlock. */
++	struct msm_dsi_frame_token transfer_tokens[2];
++	unsigned long transfer_pending, transfer_deadline;
++	bool transfer_active, transfer_poisoned;
++	struct timer_list transfer_timer;
+ };
+ 
+ #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
++
++/*
++ * Independent from frame_busy_mask: that mask omits slave phys and its DONE
++ * event does not retain errors from other phys. Lock order is enc_spinlock ->
++ * DSI frame_lock -> client callback. Never take the DPU IRQ lock here.
++ */
++static struct msm_dsi *dpu_frame_dsi(struct dpu_encoder_virt *dpu_enc, unsigned int tile)
++{
++	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
++
++	if (tile >= dpu_enc->disp_info.num_of_h_tiles ||
++	    dpu_enc->disp_info.h_tile_instance[tile] >= ARRAY_SIZE(priv->kms->dsi))
++		return NULL;
++	return priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[tile]];
++}
++
++static void dpu_frame_end_locked(struct dpu_encoder_virt *dpu_enc, int status)
++{
++	struct msm_dsi *dsis[2];
++	unsigned int i;
++
++	lockdep_assert_held(&dpu_enc->enc_spinlock);
++	if (status && status != -ECANCELED)
++		dpu_enc->transfer_poisoned = true;
++	if (!dpu_enc->transfer_active)
++		return;
++	dpu_enc->transfer_active = false;
++	dpu_enc->transfer_pending = 0;
++	timer_delete(&dpu_enc->transfer_timer);
++	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++)
++		dsis[i] = dpu_frame_dsi(dpu_enc, i);
++	status = msm_dsi_frame_transfer_end(dsis, dpu_enc->transfer_tokens,
++			dpu_enc->disp_info.num_of_h_tiles, status);
++	if (status && status != -ECANCELED)
++		dpu_enc->transfer_poisoned = true;
++}
++
++static void dpu_frame_begin_locked(struct dpu_encoder_virt *dpu_enc)
++{
++	struct dpu_encoder_phys *phys;
++	unsigned int i;
++	int status = 0;
++
++	if (dpu_enc->disp_info.intf_type != INTF_DSI ||
++	    !dpu_enc->disp_info.is_cmd_mode)
++		return;
++	if (dpu_enc->transfer_active)
++		dpu_frame_end_locked(dpu_enc, -EOVERFLOW);
++
++	if (!dpu_enc->disp_info.num_of_h_tiles ||
++	    dpu_enc->disp_info.num_of_h_tiles > ARRAY_SIZE(dpu_enc->transfer_tokens)) {
++		dpu_enc->transfer_poisoned = true;
++		return;
++	}
++	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
++		struct msm_dsi *dsi = dpu_frame_dsi(dpu_enc, i);
++
++		if (!dsi)
++			status = -ENODEV;
++		dpu_enc->transfer_tokens[i] = msm_dsi_frame_transfer_begin(dsi);
++	}
++	dpu_enc->transfer_active = true;
++	dpu_enc->transfer_pending = 0;
++	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
++		phys = dpu_enc->phys_encs[i];
++		if (phys->enable_state != DPU_ENC_ENABLED ||
++		    phys->intf_mode != INTF_MODE_CMD || !phys->hw_pp ||
++		    !phys->irq[INTR_IDX_PINGPONG]) {
++			status = -EIO;
++			break;
++		}
++		/* Every physical encoder, including ENC_ROLE_SLAVE, is required. */
++		dpu_enc->transfer_pending |= BIT(i);
++	}
++	if (!dpu_enc->transfer_pending || dpu_enc->transfer_poisoned ||
++	    !dpu_enc->cur_master || !dpu_enc->cur_master->ops.trigger_start)
++		status = -EIO;
++	if (status) {
++		dpu_frame_end_locked(dpu_enc, status);
++		return;
++	}
++	dpu_enc->transfer_deadline = jiffies + msecs_to_jiffies(KICKOFF_TIMEOUT_MS);
++	mod_timer(&dpu_enc->transfer_timer, dpu_enc->transfer_deadline);
++}
++
++void dpu_encoder_frame_transfer_error(struct drm_encoder *drm_enc, int status)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
++	unsigned long flags;
++
++	spin_lock_irqsave(&dpu_enc->enc_spinlock, flags);
++	dpu_frame_end_locked(dpu_enc, status);
++	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, flags);
++}
++
++/* Called exclusively for an observed command-mode PP_DONE, not CTL_START. */
++void dpu_encoder_frame_transfer_done(struct drm_encoder *drm_enc,
++		struct dpu_encoder_phys *ready_phys)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
++	unsigned long flags;
++	unsigned int i;
++
++	spin_lock_irqsave(&dpu_enc->enc_spinlock, flags);
++	if (!dpu_enc->transfer_active)
++		goto out;
++	/* IRQ and watchdog may race; a late IRQ is still a timeout. */
++	if (time_after_eq(jiffies, dpu_enc->transfer_deadline)) {
++		dpu_frame_end_locked(dpu_enc, -ETIMEDOUT);
++		goto out;
++	}
++	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
++		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
++
++		if (dpu_core_irq_pending(phys->dpu_kms, phys->irq[INTR_IDX_UNDERRUN])) {
++			dpu_frame_end_locked(dpu_enc, -EIO);
++			goto out;
++		}
++	}
++	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
++		if (dpu_enc->phys_encs[i] == ready_phys &&
++		    atomic_read(&ready_phys->pending_kickoff_cnt) > 0) {
++			dpu_enc->transfer_pending &= ~BIT(i);
++			if (!dpu_enc->transfer_pending)
++				dpu_frame_end_locked(dpu_enc, 0);
++			break;
++		}
++	}
++ out:
++	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, flags);
++}
++
++static void dpu_frame_timeout(struct timer_list *timer)
++{
++	struct dpu_encoder_virt *dpu_enc = timer_container_of(dpu_enc, timer,
++							 transfer_timer);
++	unsigned long flags;
++
++	spin_lock_irqsave(&dpu_enc->enc_spinlock, flags);
++	/* A callback from an earlier mod_timer must not fail a newer transfer. */
++	if (dpu_enc->transfer_active &&
++	    time_after_eq(jiffies, dpu_enc->transfer_deadline))
++		dpu_frame_end_locked(dpu_enc, -ETIMEDOUT);
++	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, flags);
++}
++
++static void dpu_frame_cleanup(struct drm_device *dev, void *data)
++{
++	struct dpu_encoder_virt *dpu_enc = data;
++
++	timer_shutdown_sync(&dpu_enc->transfer_timer);
++}
++
+ 
+ static u32 dither_matrix[DITHER_MATRIX_SZ] = {
+ 	15, 7, 13, 5, 3, 11, 1, 9, 12, 4, 14, 6, 0, 8, 2, 10
+@@ -1388,7 +1548,7 @@
+ 	struct dpu_encoder_virt *dpu_enc = NULL;
+ 	struct drm_crtc *crtc;
+ 	struct drm_crtc_state *old_state = NULL;
+-	int i = 0;
++	int i = 0, ret;
+ 
+ 	dpu_enc = to_dpu_encoder_virt(drm_enc);
+ 	DPU_DEBUG_ENC(dpu_enc, "\n");
+@@ -1406,11 +1566,15 @@
+ 
+ 	mutex_lock(&dpu_enc->enc_lock);
+ 	dpu_enc->enabled = false;
++	dpu_encoder_frame_transfer_error(drm_enc, -ECANCELED);
++	timer_delete_sync(&dpu_enc->transfer_timer);
+ 
+ 	trace_dpu_enc_disable(DRMID(drm_enc));
+ 
+-	/* wait for idle */
+-	dpu_encoder_wait_for_tx_complete(drm_enc);
++	/* A cancelled subscription is reusable only after a clean hardware drain. */
++	ret = dpu_encoder_wait_for_tx_complete(drm_enc);
++	if (ret)
++		dpu_encoder_frame_transfer_error(drm_enc, ret);
+ 
+ 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_PRE_STOP);
+ 
+@@ -1430,6 +1594,11 @@
+ 
+ 	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_STOP);
+ 
++	/*
++	 * IRQ unregistration is not hardware quiescence. A transfer/drain error
++	 * remains poisoned until driver reinitialization; never recycle a late
++	 * untagged PP_DONE merely because the encoder was disabled.
++	 */
+ 	dpu_enc->connector = NULL;
+ 
+ 	DPU_DEBUG_ENC(dpu_enc, "encoder disabled\n");
+@@ -1569,6 +1738,9 @@
+ {
+ 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+ 	unsigned int i;
++
++	if (event & (DPU_ENCODER_FRAME_EVENT_ERROR | DPU_ENCODER_FRAME_EVENT_PANEL_DEAD))
++		dpu_encoder_frame_transfer_error(drm_enc, -EIO);
+ 
+ 	if (event & (DPU_ENCODER_FRAME_EVENT_DONE
+ 			| DPU_ENCODER_FRAME_EVENT_ERROR
+@@ -1794,6 +1966,7 @@
+ 
+ 	/* update pending counts and trigger kickoff ctl flush atomically */
+ 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
++	dpu_frame_begin_locked(dpu_enc);
+ 
+ 	/* don't perform flush/start operations for slave encoders */
+ 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+@@ -2729,6 +2902,7 @@
+ 		return;
+ 	}
+ 
++	dpu_encoder_frame_transfer_error(drm_enc, -ETIMEDOUT);
+ 	DPU_ERROR_ENC_RATELIMITED(dpu_enc, "frame done timeout\n");
+ 
+ 	if (atomic_inc_return(&dpu_enc->frame_done_timeout_cnt) == 1)
+@@ -2793,6 +2967,10 @@
+ 	dpu_enc->idle_timeout = IDLE_TIMEOUT;
+ 
+ 	memcpy(&dpu_enc->disp_info, disp_info, sizeof(*disp_info));
++	timer_setup(&dpu_enc->transfer_timer, dpu_frame_timeout, 0);
++	ret = drmm_add_action_or_reset(dev, dpu_frame_cleanup, dpu_enc);
++	if (ret)
++		return ERR_PTR(ret);
+ 
+ 	DPU_DEBUG_ENC(dpu_enc, "created\n");
+ 

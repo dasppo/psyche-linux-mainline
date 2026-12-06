@@ -33,6 +33,7 @@ PATCHES = (
     "0017-camss-sm8250-shared-clock-rates.patch",
     "0018-drm-msm-mdss-release-init-pins.patch",
     "0019-clk-qcom-dispcc-release-init-pins.patch",
+    "0020-drm-msm-dsi-report-frame-transfer.patch",
 )
 
 
