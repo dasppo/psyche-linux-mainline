@@ -6,8 +6,9 @@ Use a Linux host with GNU make, Python 3.11 or newer, an AArch64 GCC
 cross-toolchain (including its libc development files), `curl`, `xz`, `patch`,
 `bc`, `bison`, `flex`, libelf and OpenSSL development headers, `dtc`, and `kmod`.
 Run these commands from the repository root. Boot-tool integration tests also
-require GNU `cpio`, `mkbootimg`, `unpack_bootimg`, and Python bindings for libfdt;
-tests report a skip when those tools are unavailable:
+require GNU `cpio`, `mkbootimg`, `unpack_bootimg`, and Python bindings for libfdt.
+Panel event tests compile a small host C fixture with `cc`. Tests report a skip
+when their required tools are unavailable. `preflight` does not build the kernel:
 
 ```sh
 make preflight

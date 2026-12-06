@@ -23,7 +23,7 @@ KBUILD = $(MAKE) -C "$(KERNEL_SRC)" O="$(KBUILD_OUT)" ARCH=arm64 CROSS_COMPILE="
 
 help:
 	@printf '%s\n' 'Xiaomi 12X mainline Linux' \
-	  '  make preflight         Static safety checks and unit tests (no compilation)' \
+	  '  make preflight         Safety checks and unit tests (no kernel compilation)' \
 	  '  make stage-kernel      Verify/extract Linux and stage board sources' \
 	  '  make kernel-dtb        Build and audit the board device tree' \
 	  '  make kernel-bundle     Build and verify the ARM64 kernel bundle' \

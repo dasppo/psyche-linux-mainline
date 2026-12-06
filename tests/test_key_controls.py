@@ -224,7 +224,8 @@ class HardwareKeyContract(unittest.TestCase):
                 return "on"
 
         backlight = Backlight()
-        keyd["shutil"].which = lambda name: "/usr/bin/kscreen-doctor" if name == "kscreen-doctor" else None
+        keyd["shutil"] = mock.Mock(
+            which=lambda name: "/usr/bin/kscreen-doctor" if name == "kscreen-doctor" else None)
         keyd["find_wayland_session"] = lambda: session
         keyd["run_desktop_command"] = run_desktop_command
         config = keyd["parse_config"]("session_lock_enabled=0\n")
@@ -238,7 +239,7 @@ class HardwareKeyContract(unittest.TestCase):
     def test_disabled_session_lock_skips_loginctl(self):
         keyd = load_keyd()
         calls = []
-        keyd["shutil"].which = lambda name: "/usr/bin/loginctl"
+        keyd["shutil"] = mock.Mock(which=lambda name: "/usr/bin/loginctl")
         keyd["run_command"] = lambda line, **kwargs: calls.append(line) or True
         keyd["request_session_lock"](keyd["parse_config"]("session_lock_enabled=0\n"))
         self.assertEqual(calls, [])
