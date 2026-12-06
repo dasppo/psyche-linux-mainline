@@ -8,9 +8,11 @@ import sys
 from pathlib import Path
 
 DANGEROUS_WRITE_PATTERNS = (
-    r"\bfastboot\s+(flash|erase|format)\s+",
-    r"\bdd\b[^\n]*\bof=/dev/",
-    r"\bmkfs\.[^\n]*\s/dev/",
+    # fastboot takes global options (-s, -S, --slot) before its subcommand, and a
+    # quoted destination is still a destination.
+    r"\bfastboot\b[^\n;&|]*(?<![-\w])(flash|erase|format)(?![\w-])\s",
+    r"\bdd\b[^\n]*\bof=\s*['\"]?/dev/",
+    r"\bmkfs(?:\.[\w.-]+)?\b[^\n]*[\s'\"]/dev/",
 )
 
 REQUIRED_CONFIGS = [

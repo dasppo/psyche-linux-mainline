@@ -40,6 +40,32 @@ class OfflineWriteGuard(unittest.TestCase):
                 self.assertTrue(self.check_script(
                     "kernel/initramfs/init", f"dd if=image of={destination}\n"))
 
+    def test_device_writes_cannot_hide_behind_options_or_quotes(self):
+        cases = (
+            "fastboot -s 0000 flash boot image.img",
+            "fastboot --slot b erase misc",
+            "fastboot -S 65536 format userdata",
+            "dd if=image of='/dev/sda'",
+            'dd if=image of="/dev/block/by-name/boot"',
+            "mkfs -t ext4 /dev/sda1",
+            'mkfs.ext4 "/dev/sda1"',
+            "mkfs.f2fs /dev/sda1",
+        )
+        for script in ("tools/image.sh", "nura_pmaports/check"):
+            for command in cases:
+                with self.subTest(script=script, command=command):
+                    self.assertTrue(self.check_script(script, command + "\n"))
+
+    def test_read_only_flashes_and_image_outputs_are_not_reported(self):
+        for command in ("fastboot -s 0000 boot image.img",
+                        "fastboot getvar partition-size:boot",
+                        "fastboot reboot",
+                        "fastboot flash-size",
+                        "dd if=/dev/fb0 of=image.raw",
+                        "dd if=/dev/zero of=splash.raw bs=4096"):
+            with self.subTest(command=command):
+                self.assertEqual(self.check_script("tools/image.sh", command + "\n"), [])
+
     def test_framebuffer_write_does_not_hide_other_writes_on_the_same_line(self):
         cases = ("dd if=image of=/dev/fb0; dd if=image of=/dev/sda",
                  "dd if=image of=/dev/sda; dd if=image of=/dev/fb0",
