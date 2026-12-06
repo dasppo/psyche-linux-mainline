@@ -72,6 +72,25 @@ mkdir -p /dev/pts /mnt/userdata /newroot
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 ip link set lo up
 
+show_splash() {
+    [ -f /splash.raw ] && [ -e /dev/fb0 ] || return 0
+    stride=$(cat /sys/class/graphics/fb0/stride) || return 0
+    virtual=$(cat /sys/class/graphics/fb0/virtual_size) || return 0
+    height=${virtual#*,}
+    expected=$((stride * height))
+    [ "$(stat -c %s /splash.raw)" = "$expected" ] || return 0
+    saved=$(cat /proc/sys/kernel/printk)
+    echo '0 4 1 7' > /proc/sys/kernel/printk
+    if dd if=/splash.raw of=/dev/fb0 bs=4096 2>/dev/null; then
+        sleep 2
+        dd if=/dev/zero of=/dev/fb0 bs=4096 count=$(((expected + 4095) / 4096)) 2>/dev/null || true
+        echo '7 4 1 7' > /proc/sys/kernel/printk
+    else
+        echo "$saved" > /proc/sys/kernel/printk
+    fi
+}
+show_splash
+
 if grep -qw 'psyche.rescue=1' /proc/cmdline; then
     rescue_shell "psyche.rescue=1 requested"
 fi

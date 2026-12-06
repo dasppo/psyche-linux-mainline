@@ -86,5 +86,12 @@ install -m 0644 "$bundle/modules/lib/modules/$release/kernel/fs/f2fs/f2fs.ko" "$
 printf '%s\n' "$release" > "$staging/etc/psyche-kernel-release"
 sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1 > "$staging/etc/psyche-kernel-build-id"
 printf 'psyche-mainline %s\n' "$key" > "$output/known_hosts"
+if [[ -n "${PSYCHE_SPLASH_RAW:-}" ]]; then
+    [[ -f "$PSYCHE_SPLASH_RAW" && ! -L "$PSYCHE_SPLASH_RAW" ]] || {
+        echo '[FAIL] PSYCHE_SPLASH_RAW must be a regular file' >&2
+        exit 1
+    }
+    install -m 0644 "$PSYCHE_SPLASH_RAW" "$staging/splash.raw"
+fi
 (cd "$staging" && find . -print0 | LC_ALL=C sort -z | cpio --quiet --null -o -H newc --owner 0:0 --reproducible | gzip -n -9) > "$output/psyche-initramfs.cpio.gz"
 gzip -t "$output/psyche-initramfs.cpio.gz"
