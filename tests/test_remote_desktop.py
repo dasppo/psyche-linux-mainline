@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import os
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -11,6 +13,15 @@ REMOTE = ROOT / "nura_pmaports/rootfs/desktops/kde/remote-desktop"
 SERVER = REMOTE / "psyche-krdp-server"
 INFO = REMOTE / "psyche-remote-desktop-info"
 AUTOSTART = REMOTE / "psyche-krdp.desktop"
+
+
+def wait_for(predicate, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
 
 
 class RemoteDesktopContract(unittest.TestCase):
@@ -98,6 +109,63 @@ class RemoteDesktopContract(unittest.TestCase):
             self.assertIn("Windows RDP password: ", info)
             self.assertIn("RDP port: 3389", info)
             self.assertIn("TLS certificate SHA-256 fingerprint", info)
+
+    def test_stop_request_terminates_the_server_instead_of_restarting_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            stubs = base / "stubs"
+            stubs.mkdir()
+            (stubs / "winpr-hash3").write_text(
+                "#!/bin/sh\nprintf 'user:::sam\n'\n")
+            (stubs / "gdbus").write_text("#!/bin/sh\nexit 0\n")
+            (stubs / "krdpserver").write_text(
+                "#!/bin/sh\n"
+                "trap 'printf stopped > \"$PSYCHE_KRDP_TEST_STOP\"; exit 0' TERM\n"
+                "printf '%s' \"$$\" > \"$PSYCHE_KRDP_TEST_PID\"\n"
+                "while :; do sleep 1; done\n")
+            for name in ("winpr-hash3", "gdbus", "krdpserver"):
+                (stubs / name).chmod(0o755)
+            script = base / "server"
+            script.write_text(SERVER.read_text().replace(
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "PATH=" + str(stubs) + ":/usr/bin:/bin", 1))
+            script.chmod(0o755)
+            home = base / "home"
+            home.mkdir()
+            certificate = base / "certificate"
+            certificate.mkdir()
+            (certificate / "krdp.crt").write_text("test certificate\n")
+            (certificate / "krdp.key").write_text("test key\n")
+            environment = dict(
+                os.environ,
+                HOME=str(home),
+                XDG_CONFIG_HOME=str(base / "config"),
+                XDG_STATE_HOME=str(base / "state"),
+                PSYCHE_KRDP_CERT_DIR=str(certificate),
+                PSYCHE_KRDP_TEST_PID=str(base / "child.pid"),
+                PSYCHE_KRDP_TEST_STOP=str(base / "child.stop"),
+                PSYCHE_KRDP_TEST_LOG=str(base / "child.log"))
+            log = base / "state" / "psyche-krdp" / "server.log"
+            process = subprocess.Popen([str(script)], env=environment,
+                                       stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+            try:
+                self.assertTrue(wait_for(lambda: log.exists() and
+                                         "starting KRDP" in log.read_text()),
+                                "the server never started")
+                self.assertTrue(wait_for(lambda: (base / "child.pid").exists()))
+                pid = int((base / "child.pid").read_text())
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=15), 0)
+                self.assertTrue(wait_for(lambda: (base / "child.stop").exists()),
+                                "the server did not receive the stop request")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                self.assertNotIn("restarting in 3 seconds", log.read_text())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=15)
 
     def test_offline_assembly_prepares_the_schema_cache_before_preflight_returns(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()

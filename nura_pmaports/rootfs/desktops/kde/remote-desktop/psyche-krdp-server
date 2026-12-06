@@ -44,7 +44,24 @@ if ! command -v winpr-hash3 >/dev/null 2>&1; then
     exit 1
 fi
 sam_tmp=$sam_file.tmp.$$
-trap 'rm -f -- "$sam_tmp"' EXIT HUP INT TERM
+child=
+cleanup() {
+    rm -f -- "$sam_tmp"
+}
+# A stop request must reach krdpserver: removing the temporary SAM file and
+# then continuing the restart loop would leave the desktop sharing session
+# running after the service (or the session) has gone away.
+stop() {
+    trap '' HUP INT TERM
+    if [ -n "$child" ]; then
+        kill -TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+        child=
+    fi
+    exit 0
+}
+trap cleanup EXIT
+trap stop HUP INT TERM
 winpr-hash3 -u "$(cat "$username_file")" -p "$(cat "$password_file")" \
     -f sam -v 1 > "$sam_tmp"
 chmod 0600 "$sam_tmp"
@@ -70,16 +87,25 @@ unset XDG_ACTIVATION_TOKEN XDG_ACTIVATION_TOKEN_FILE
 while :; do
     printf '%s starting KRDP on %s:%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$address" "$port"
     rc=0
-    gdbus call --session --dest "$permission_store" \
+    if gdbus call --session --dest "$permission_store" \
         --object-path /org/freedesktop/impl/portal/PermissionStore \
         --method "$permission_store.SetPermission" \
-        kde-authorized true remote-desktop org.kde.krdp-server "['yes']" >/dev/null &&
+        kde-authorized true remote-desktop org.kde.krdp-server "['yes']" >/dev/null; then
         krdpserver --address "$address" --port "$port" \
             --desktopfile org.kde.krdp-server \
             --username "$rdp_user" --password "$(cat "$password_file")" \
             --certificate "$certificate_file" --certificate-key "$certificate_key_file" \
-            --quality "$quality" || rc=$?
+            --quality "$quality" &
+        child=$!
+        wait "$child" || rc=$?
+        child=
+    else
+        rc=1
+    fi
     printf '%s KRDP exited with status %d; restarting in 3 seconds\n' \
         "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$rc"
-    sleep 3
+    sleep 3 &
+    child=$!
+    wait "$child" || true
+    child=
 done
