@@ -102,7 +102,7 @@ class Host:
         self.lock = Lock()
         self.serial = self.sequence = 0
         self.subscription = self.pending = None
-        self.failed = self.raw_error = False
+        self.failed = self.poisoned = self.raw_error = False
         self.events = []
         self.callback = None
 
@@ -112,6 +112,7 @@ class Host:
                 return -22
             if self.subscription:
                 return -16
+            self.failed = False
             self.serial += 1
             self.subscription = (self.serial, epoch)
             return 0
@@ -139,16 +140,16 @@ class Host:
             return
         self.pending = None
         if status and status != -125:
-            self.failed = True
+            self.failed = self.poisoned = True
         self.events.append((token.epoch, token.sequence, status))
         if self.callback:
             self.callback()
 
     def error(self):
         with self.lock:
-            self.failed = True
-            if self.pending:
+            if self.subscription and self.pending:
                 self._end(self.pending, -5)
+            self.raw_error = False
 
 
 def finish(hosts, tokens, status=0):
@@ -162,7 +163,7 @@ def finish(hosts, tokens, status=0):
     for host in ordered:
         host.lock.acquire()
     try:
-        if not status and any(host.failed or host.raw_error for host in valid):
+        if not status and any(host.failed or host.poisoned or host.raw_error for host in valid):
             status = -5
         for host, token in zip(hosts, tokens):
             if host is None:
@@ -235,6 +236,57 @@ class Protocol(unittest.TestCase):
         for host in hosts:
             self.assertEqual(host.register(1), 0)
         return hosts, Transfer(hosts, phys)
+
+    def test_prepare_errors_before_registration_do_not_poison_first_frame(self):
+        host = Host()
+        host.raw_error = True
+        host.error()
+        host.error()
+        self.assertFalse(host.failed or host.poisoned or host.raw_error)
+        self.assertEqual(host.events, [])
+        self.assertEqual(host.register(1), 0)
+        transfer = Transfer([host], 1)
+        transfer.kickoff()
+        transfer.pp_done(0, now=1)
+        self.assertEqual(host.events, [(1, 1, 0)])
+
+    def test_registered_idle_errors_do_not_poison_normal_frames(self):
+        hosts, transfer = self.make(phys=1)
+        host = hosts[0]
+        for now in (0, 20):
+            host.error()
+            self.assertFalse(host.failed or host.poisoned)
+            transfer.kickoff(now=now)
+            transfer.pp_done(0, now=now + 1)
+        self.assertEqual(host.events, [(1, 1, 0), (1, 2, 0)])
+
+    def test_pending_error_stays_poisoned_across_subscription_replacement(self):
+        hosts, transfer = self.make(phys=1)
+        host = hosts[0]
+        transfer.kickoff()
+        host.error()
+        self.assertEqual(host.events, [(1, 1, -5)])
+        self.assertTrue(host.failed and host.poisoned)
+        transfer.disable()
+        self.assertFalse(transfer.poisoned)
+        host.unregister(1)
+        self.assertEqual(host.register(2), 0)
+        self.assertFalse(host.failed)
+        self.assertTrue(host.poisoned)
+        transfer.kickoff(now=90)
+        transfer.pp_done(0, now=91)
+        self.assertEqual(host.events, [(1, 1, -5), (2, 2, -5)])
+        self.assertTrue(transfer.poisoned)
+
+    def test_undispatched_live_error_still_blocks_first_frame(self):
+        hosts, transfer = self.make(phys=1)
+        host = hosts[0]
+        transfer.kickoff()
+        host.raw_error = True
+        self.assertFalse(host.failed or host.poisoned)
+        transfer.pp_done(0, now=1)
+        self.assertEqual(host.events, [(1, 1, -5)])
+        self.assertTrue(host.poisoned and transfer.poisoned)
 
     def test_no_kickoff_or_non_pixel_signals_cannot_succeed(self):
         hosts, transfer = self.make()
@@ -491,12 +543,44 @@ class SourceBinding(unittest.TestCase):
         self.assertLess(body.index("spin_lock_nested"), body.index("dsi_read"))
         self.assertLess(body.index("dsi_read"), body.index("dsi_frame_end_locked"))
         self.assertIn("msm_host->frame_failed", body)
+        self.assertIn("msm_host->frame_poisoned", body)
         self.assertIn("DSI_IRQ_ERROR", body)
         self.assertIn("DSI_MAX - 1", body)
         source = view(HOST)
         latch = source.index("Latch failure before ack")
-        self.assertLess(source.index("frame_failed = true", latch),
+        self.assertLess(source.index("dsi_frame_end_locked(msm_host, -EIO)", latch),
                         source.index("dsi_write(msm_host, REG_DSI_INTR_CTRL, isr)", latch))
+
+    def test_dsi_irq_only_latches_subscribed_pending_transfers(self):
+        source = view(HOST)
+        irq = (function(source, "dsi_host_irq") if KERNEL_SOURCE is not None
+               else source[source.index("Latch failure before ack"):])
+        gate = re.search(
+            r"if \((msm_host->frame_notify && msm_host->frame_pending)\)\s*"
+            r"dsi_frame_end_locked\(msm_host, -EIO\)", irq)[1]
+        for subscribed, pending in product((0, 1), repeat=2):
+            self.assertEqual(condition(gate, {
+                "msm_host->frame_notify": subscribed,
+                "msm_host->frame_pending": pending,
+            }), bool(subscribed and pending))
+        self.assertNotIn("frame_failed = true", irq)
+        self.assertLess(irq.index("spin_lock(&msm_host->frame_lock)"),
+                        irq.index(gate))
+        self.assertLess(irq.index("dsi_frame_end_locked(msm_host, -EIO)"),
+                        irq.index("spin_unlock(&msm_host->frame_lock)"))
+
+    def test_new_subscription_resets_ledger_without_clearing_failure_poison(self):
+        source = view(HOST)
+        register = function(source, "dsi_register_frame_transfer")
+        clear = register.index("msm_host->frame_failed = false")
+        self.assertLess(register.index("spin_lock_irqsave"), clear)
+        self.assertLess(clear, register.index("msm_host->frame_notify = notify"))
+        self.assertLess(clear, register.index("spin_unlock_irqrestore"))
+        self.assertNotIn("frame_poisoned = false", register)
+        end = function(source, "dsi_frame_end_locked")
+        self.assertLess(end.index("if (!msm_host->frame_pending)"),
+                        end.index("msm_host->frame_poisoned = true"))
+        self.assertIn("status && status != -ECANCELED", end)
 
     def test_aggregate_has_all_phys_gate_and_pp_only_success(self):
         source = view(DPU + "dpu_encoder.c")
