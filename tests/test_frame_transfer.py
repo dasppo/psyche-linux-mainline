@@ -612,6 +612,22 @@ class SourceBinding(unittest.TestCase):
         self.assertIn("ret = dpu_encoder_wait_for_tx_complete(drm_enc)", disable)
         self.assertIn("dpu_encoder_frame_transfer_error(drm_enc, ret)", disable)
 
+    def test_legacy_frame_done_timeout_cannot_poison_new_transfer(self):
+        source = view(DPU + "dpu_encoder.c")
+        self.assertNotRegex(source,
+                            r"dpu_encoder_frame_transfer_error\(drm_enc,\s*-ETIMEDOUT\)")
+        if KERNEL_SOURCE is not None:
+            legacy = function(source, "dpu_encoder_frame_done_timeout")
+            self.assertNotRegex(legacy, r"\b(?:dpu_encoder_frame_transfer_\w+|dpu_frame_\w+)")
+            self.assertIn("dpu_crtc_frame_event_cb", legacy)
+            original = (KERNEL_SOURCE / (DPU + "dpu_encoder.c")).read_text()
+            self.assertEqual(legacy, function(original, "dpu_encoder_frame_done_timeout"))
+        timeout = function(source, "dpu_frame_timeout")
+        self.assertRegex(timeout,
+                         r"(?s)if \(dpu_enc->transfer_active &&\s*"
+                         r"time_after_eq\(jiffies, dpu_enc->transfer_deadline\)\)\s*"
+                         r"dpu_frame_end_locked\(dpu_enc, -ETIMEDOUT\)")
+
     def test_full_irq_batch_and_new_pending_errors_are_checked(self):
         source = view(DPU + "dpu_hw_interrupts.c")
         snapshot = source.index("intr->save_irq_status[reg_idx] = irq_status")
