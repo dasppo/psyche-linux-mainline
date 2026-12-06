@@ -10,7 +10,7 @@ depend() {
 }
 
 start() {
-	local i rc=0 polkit_ready=0 sensor_core_ready=0 accel_ready=0
+	local i services accelerometer rc=0 polkit_ready=0 sensor_core_ready=0 accel_ready=0
 
 	ebegin "Initializing Qualcomm Sensor Core"
 	for i in $(seq 1 10); do
@@ -29,7 +29,8 @@ start() {
 	fi
 
 	for i in $(seq 1 30); do
-		if qrtr-lookup 2>/dev/null | awk '$1 == 400 { found = 1 } END { exit !found }'; then
+		if services=$(qrtr-lookup 2>/dev/null) &&
+			printf '%s\n' "$services" | awk '$1 == 400 { found = 1 } END { exit !found }'; then
 			sensor_core_ready=1
 			break
 		fi
@@ -47,11 +48,12 @@ start() {
 	rc-service iio-sensor-proxy start >/dev/null 2>&1 || rc=1
 
 	for i in $(seq 1 20); do
-		if gdbus call --system \
+		if accelerometer=$(gdbus call --system \
 			--dest net.hadess.SensorProxy \
 			--object-path /net/hadess/SensorProxy \
 			--method org.freedesktop.DBus.Properties.Get \
-			net.hadess.SensorProxy HasAccelerometer 2>/dev/null | grep -q true; then
+			net.hadess.SensorProxy HasAccelerometer 2>/dev/null) &&
+			[ "$accelerometer" = '(<true>,)' ]; then
 			accel_ready=1
 			break
 		fi
