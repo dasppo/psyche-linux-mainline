@@ -2,11 +2,15 @@
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
 
+# The module is importable both as ``tests.test_volume_osd`` (repository root on
+# sys.path) and as ``test_volume_osd`` (tests directory on sys.path).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_key_controls import load_keyd
 
 
@@ -156,6 +160,15 @@ class VolumeFeedbackTests(unittest.TestCase):
         self.assertEqual(self.calls, [
             ["/usr/bin/wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"],
             ["/usr/bin/wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+        ])
+        self.assertEqual(self.feedback, [(self.session, 55)])
+
+    def test_pipewire_decrease_uses_the_down_direction(self):
+        self.pipewire_audio()
+        self.assertTrue(self.volume.adjust(-1))
+        self.assertEqual(self.calls[0], [
+            "/usr/bin/wpctl", "set-volume", "-l", "1.0",
+            "@DEFAULT_AUDIO_SINK@", "5%-",
         ])
         self.assertEqual(self.feedback, [(self.session, 55)])
 
