@@ -45,12 +45,16 @@ rescue_shell() {
     exit 71
 }
 ROOTFS_IMG=/mnt/userdata/example.img
+# The initramfs refuses to hand off unless /etc/psyche-kernel-build-id is
+# non-empty, so the harness must model a real bundle id instead of letting an
+# unset variable compare "" against "".
+build_id=${BUILD_ID:?the initramfs always pins a non-empty bundle id}
 """
 
 
 class InitramfsHandoff(unittest.TestCase):
     def handoff(self, shell, fail_step="", probe_status=0, executor_status=0,
-                missing_executor=False, chroot_build_id=""):
+                missing_executor=False, build_id="bundle-1", chroot_build_id=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             switch_root = root / "switch_root"
@@ -61,15 +65,18 @@ class InitramfsHandoff(unittest.TestCase):
                 )
                 switch_root.chmod(0o755)
             log = root / "steps"
+            env = {**os.environ, "PATH": str(root), "HANDOFF_LOG": str(log),
+                   "SWITCH_ROOT": str(switch_root), "FAIL_STEP": fail_step,
+                   "PROBE_STATUS": str(probe_status), "EXECUTOR_STATUS": str(executor_status),
+                   "CHROOT_BUILD_ID": chroot_build_id if chroot_build_id is not None
+                   else (build_id or "")}
+            if build_id is not None:
+                env["BUILD_ID"] = build_id
             result = subprocess.run(
                 [*shell, "-c", HARNESS + HANDOFF], cwd=root,
-                env={**os.environ, "PATH": str(root), "HANDOFF_LOG": str(log),
-                     "SWITCH_ROOT": str(switch_root), "FAIL_STEP": fail_step,
-                     "PROBE_STATUS": str(probe_status), "EXECUTOR_STATUS": str(executor_status),
-                     "CHROOT_BUILD_ID": chroot_build_id},
-                capture_output=True, text=True, timeout=5,
+                env=env, capture_output=True, text=True, timeout=5,
             )
-            return result, log.read_text().splitlines()
+            return result, log.read_text().splitlines() if log.exists() else []
 
     def assert_rescue(self, shell, failure="", probe_status=0):
         result, steps = self.handoff(shell, failure, probe_status)
@@ -124,6 +131,7 @@ class InitramfsHandoff(unittest.TestCase):
                 release = 'chroot /newroot /bin/busybox test -d /lib/modules/'
                 self.assertLess(steps.index(PROBE), steps.index(release))
                 self.assertLess(steps.index(release), steps.index("setup_usb_rndis"))
+                self.assertIn("chroot /newroot /bin/busybox cat /etc/psyche-kernel-build-id", steps)
 
     def test_missing_kernel_modules_in_the_new_root_enters_rescue(self):
         for shell in SHELLS:
@@ -135,6 +143,31 @@ class InitramfsHandoff(unittest.TestCase):
                 self.assertIn("umount /mnt/userdata", steps)
                 self.assertNotIn(MOVE_USERDATA, steps)
                 self.assertNotIn(MOVE_DEV, steps)
+
+    def test_harness_refuses_to_hand_off_without_a_pinned_bundle_id(self):
+        # An unset build_id would make the rootfs comparison "" != "" and pass
+        # for any rootfs, so the fixture must fail loudly instead.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result, steps = self.handoff(shell, build_id=None)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("bundle id", result.stderr)
+                self.assertFalse(any(step.startswith("switch_root ") for step in steps), steps)
+
+    def test_stale_or_missing_rootfs_bundle_id_enters_rescue(self):
+        # "bundle-0" is an older image; "" is a rootfs whose build-id file is
+        # missing, which must not be mistaken for a match.
+        for shell in SHELLS:
+            for stale in ("bundle-0", ""):
+                with self.subTest(shell=shell, rootfs=stale):
+                    result, steps = self.handoff(shell, chroot_build_id=stale)
+                    self.assertEqual(result.returncode, 71, result.stderr)
+                    self.assertIn("chroot /newroot /bin/busybox cat /etc/psyche-kernel-build-id", steps)
+                    self.assertEqual(
+                        steps[-1], "rescue rootfs kernel release or bundle ID does not match")
+                    self.assertIn("umount /newroot", steps)
+                    self.assertNotIn(MOVE_USERDATA, steps)
+                    self.assertNotIn(MOVE_DEV, steps)
 
     def test_bundle_id_mismatch_enters_rescue(self):
         for shell in SHELLS:
