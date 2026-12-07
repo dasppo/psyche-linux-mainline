@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Validate and install hardware payloads staged at their runtime paths."""
 import argparse
+import os
 import shutil
 from pathlib import Path, PurePosixPath
 
@@ -28,15 +29,36 @@ TREES = tuple(PurePosixPath(path) for path in (*REQUIRED_DIRS, 'vendor/etc/senso
 ANCESTORS = {parent for path in (*map(PurePosixPath, FILES), *TREES) for parent in path.parents}
 
 
+def scan(source):
+    """List every entry below the hardware root without hiding scan failures.
+
+    Path.rglob silently drops a subtree whose directory cannot be read, so an
+    unreadable sensor directory could pass validation and produce an
+    incomplete overlay. Walk with os.scandir so the error surfaces.
+    """
+    entries = []
+    pending = [source]
+    while pending:
+        directory = pending.pop()
+        with os.scandir(directory) as listing:
+            children = sorted(listing, key=lambda child: child.name)
+        for child in children:
+            path = Path(child.path)
+            if child.is_symlink():
+                raise ValueError(f'Symlink not allowed in hardware root: {path.relative_to(source)}')
+            entries.append(path)
+            if child.is_dir(follow_symlinks=False):
+                pending.append(path)
+    return sorted(entries)
+
+
 def check(source):
     if source.is_symlink() or not source.is_dir():
         raise ValueError('Hardware root must be a directory, not a symlink')
-    entries = sorted(source.rglob('*'))
+    entries = scan(source)
     for entry in entries:
         rel = entry.relative_to(source)
         subtree = any(rel.is_relative_to(tree) for tree in TREES)
-        if entry.is_symlink():
-            raise ValueError(f'Symlink not allowed in hardware root: {rel}')
         if entry.is_dir() and (subtree or rel in ANCESTORS):
             continue
         if entry.is_file() and (str(rel) in FILES or (subtree and rel not in TREES)):
