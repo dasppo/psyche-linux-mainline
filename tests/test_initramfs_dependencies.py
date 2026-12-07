@@ -7,6 +7,7 @@ names. That exercises the seed, the transitive walk and the staged-tree
 verification instead of only matching source text.
 """
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -62,6 +63,27 @@ class StagedDependencies(unittest.TestCase):
         result = self.run_block()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("needs ELF interpreter", result.stderr)
+
+    def fake_sysroot(self):
+        library = self.root / "fake-lib"
+        library.mkdir()
+        needed = set()
+        for binary in ("/bin/true", "/bin/ls"):
+            listing = subprocess.run(["readelf", "-d", binary], capture_output=True,
+                                     text=True, check=True).stdout
+            needed |= set(re.findall(r"\(NEEDED\)\s+Shared library: \[(.+?)\]", listing))
+        for name in needed | {"ld-linux-x86-64.so.2", "libnss_files.so.2"}:
+            shutil.copy2(HOST_LIB / name, library / name)
+        return library
+
+    def test_library_for_another_architecture_is_rejected(self):
+        library = self.fake_sysroot()
+        patched = bytearray((library / "libc.so.6").read_bytes())
+        patched[18:20] = (0xB7).to_bytes(2, "little")
+        (library / "libc.so.6").write_bytes(bytes(patched))
+        result = self.run_block(gnu_lib=library)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libc.so.6 is built for AArch64", result.stderr)
 
     def test_missing_sysroot_library_is_rejected(self):
         empty = self.root / "empty-sysroot"

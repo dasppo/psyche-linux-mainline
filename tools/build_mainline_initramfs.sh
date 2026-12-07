@@ -51,7 +51,10 @@ done
 # from Dropbear alone would then leave /init unable to exec /bin/busybox.
 needed() { LC_ALL=C readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p'; }
 interpreter() { LC_ALL=C readelf -l "$1" | sed -n 's/.*interpreter: \(.*\)\]/\1/p'; }
+machine() { LC_ALL=C readelf -h "$1" | sed -n 's/^ *Machine: *//p'; }
 executables=("$staging/bin/busybox" "$staging/sbin/dropbear")
+expected_machine=$(machine "$staging/bin/busybox")
+[[ -n "$expected_machine" ]] || { echo '[FAIL] Cannot read the ELF machine of the staged busybox' >&2; exit 1; }
 queue=(ld-linux-aarch64.so.1 libnss_files.so.2)
 # Capture the dependency list before iterating: a `while read` fed by process
 # substitution cannot report that readelf failed, so an unreadable binary
@@ -69,6 +72,13 @@ for ((i=0; i<${#queue[@]}; i++)); do
     dest="$staging/usr/lib/aarch64-linux-gnu/$lib"
     [[ -f "$dest" ]] && continue
     install -m 0755 "$gnu_lib/$lib" "$dest"
+    # A library from a foreign architecture only fails on the device, after the
+    # bootloader has already been handed a ramdisk that cannot exec its init.
+    library_machine=$(machine "$dest")
+    [[ "$library_machine" == "$expected_machine" ]] || {
+        echo "[FAIL] $lib is built for ${library_machine:-an unreadable ELF machine}, but the initramfs runs $expected_machine" >&2
+        exit 1
+    }
     needed_libs=$(needed "$dest")
     while IFS= read -r extra; do
         [[ -n "$extra" ]] || continue
