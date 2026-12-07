@@ -34,6 +34,33 @@ REQUIRED_CONFIGS = [
 ]
 
 
+def logical_lines(text: str):
+    """Yield (first line number, command) with shell continuations joined.
+
+    A trailing backslash removes the newline before the shell tokenises, so the
+    physical split can hide a device write from a per-line search. Comment
+    lines are still comments after a continuation, exactly as in the shell, and
+    are dropped here.
+    """
+    start = None
+    parts = []
+    comment = False
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if start is None:
+            start = lineno
+            comment = line.lstrip().startswith("#")
+        stripped = line.rstrip()
+        continued = stripped.endswith("\\")
+        parts.append(stripped[:-1] if continued else stripped)
+        if not continued:
+            if not comment:
+                yield start, " ".join(parts)
+            start = None
+            parts = []
+    if start is not None and not comment:
+        yield start, " ".join(parts)
+
+
 def check_forbidden_writes(repo_root: Path) -> list[str]:
     errors = []
     compiled = [re.compile(pat, re.IGNORECASE) for pat in DANGEROUS_WRITE_PATTERNS]
@@ -53,10 +80,7 @@ def check_forbidden_writes(repo_root: Path) -> list[str]:
             text = f.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        for lineno, line in enumerate(text.splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                continue
+        for lineno, line in logical_lines(text):
             if f.relative_to(repo_root).as_posix() == "kernel/initramfs/init":
                 # The runtime splash writes the framebuffer. Remove only this
                 # exact destination, so other writes on the same line are checked.

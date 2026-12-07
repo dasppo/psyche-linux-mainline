@@ -56,6 +56,39 @@ class OfflineWriteGuard(unittest.TestCase):
                 with self.subTest(script=script, command=command):
                     self.assertTrue(self.check_script(script, command + "\n"))
 
+    def test_continued_commands_cannot_hide_a_device_write(self):
+        cases = (
+            "fastboot -s 0000 \\\n  flash boot image.img",
+            "fastboot \\\n  erase misc",
+            "dd if=image \\\n  of=/dev/sda",
+            "mkfs.ext4 \\\n  /dev/sda1",
+            "dd if=image of=/dev/fb0 \\\n  of=/dev/sda",
+        )
+        for command in cases:
+            with self.subTest(command=command):
+                self.assertTrue(self.check_script("tools/image.sh", command + "\n"))
+
+    def test_continuation_reports_the_first_physical_line(self):
+        errors = self.check_script(
+            "tools/image.sh", "#!/bin/sh\ntrue\nfastboot -s 0000 \\\n  flash boot image.img\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("tools/image.sh:3:", errors[0])
+
+    def test_comments_stay_comments_across_a_continuation(self):
+        errors = self.check_script(
+            "tools/image.sh",
+            "true\n# harmless \\\nfastboot flash boot image.img\n"
+            "# dd if=image \\\nof=/dev/sda\necho done\n")
+        self.assertEqual(errors, [])
+
+    def test_framebuffer_exception_survives_a_continuation(self):
+        errors = self.check_script(
+            "kernel/initramfs/init",
+            "dd if=/splash.raw \\\n  of=/dev/fb0 bs=4096\n"
+            "dd if=image \\\n  of=/dev/sda\n")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("kernel/initramfs/init:3:", errors[0])
+
     def test_read_only_flashes_and_image_outputs_are_not_reported(self):
         for command in ("fastboot -s 0000 boot image.img",
                         "fastboot getvar partition-size:boot",
