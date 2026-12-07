@@ -194,7 +194,7 @@ class DesktopProfiles(unittest.TestCase):
         self.assertIn('expected_manifest = desktop_profile.manifest', audit)
         self.assertIn('userspace.commit', assemble)
         self.assertIn('desktop-profile.json', assemble)
-        self.assertIn('DESKTOP ?= kde', makefile)
+        self.assertIn('DESKTOP ?= $(or $(PSYCHE_DESKTOP),kde)', makefile)
         self.assertIn('default: kde', workflow)
         for name in desktop_profile.PROFILES:
             self.assertIn(f'          - {name}', workflow)
