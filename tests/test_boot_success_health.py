@@ -45,6 +45,7 @@ class BootSuccessHealth(unittest.TestCase):
         (self.root / "sys/class/block/sdb1").symlink_to(partition)
         self.write("dev/sdb1", "synthetic boot")
         self.write("proc/42/comm", "test-desktop")
+        self.write("proc/42/stat", "42 (test-desktop) S 1 42 42 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n")
         self.addCleanup(patch.stopall)
         patch.object(health.os, "uname", return_value=SimpleNamespace(release="test-kernel")).start()
         patch.object(health.stat, "S_ISBLK", return_value=True).start()
@@ -111,6 +112,13 @@ class BootSuccessHealth(unittest.TestCase):
         self.write("proc/42/comm", "other-session")
         with self.assertRaises(RuntimeError):
             self.check()
+
+    def test_unreaped_desktop_is_rejected(self):
+        # A zombie keeps its /proc entry and comm name after the desktop exits.
+        self.write("proc/42/stat", "42 (test-desktop) Z 1 42 42 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0\n")
+        with self.assertRaises(RuntimeError):
+            self.check()
+        self.assertEqual(self.service.call_count, 4)
 
     def test_duplicate_boot_labels_are_rejected(self):
         self.write("sys/class/block/another/uevent", "PARTNAME=boot_b\n")

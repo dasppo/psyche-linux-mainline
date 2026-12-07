@@ -43,6 +43,20 @@ def read_config(path):
     return config
 
 
+def live_process(process):
+    """Report whether a /proc entry still belongs to a live task.
+
+    Field 3 of /proc/<pid>/stat is the task state. An exited desktop whose
+    parent has not reaped it keeps both its /proc entry and its comm name, so
+    the display manager could still look healthy after the session died.
+    """
+    try:
+        state = (process / "stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        return False
+    return state not in ("Z", "X", "x")
+
+
 def healthy_boot(config, root=Path("/")):
     def read(name):
         return (root / name).read_text().strip()
@@ -79,7 +93,8 @@ def healthy_boot(config, root=Path("/")):
     user_id = pwd.getpwnam(config["desktop_user"]).pw_uid
     for process in (root / "proc").glob("[0-9]*"):
         try:
-            if process.stat().st_uid == user_id and (process / "comm").read_text().strip() == config["desktop_process"]:
+            if (live_process(process) and process.stat().st_uid == user_id and
+                    (process / "comm").read_text().strip() == config["desktop_process"]):
                 break
         except (FileNotFoundError, ProcessLookupError):
             continue
