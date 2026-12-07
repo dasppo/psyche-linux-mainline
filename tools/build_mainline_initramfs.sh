@@ -55,7 +55,42 @@ machine() { LC_ALL=C readelf -h "$1" | sed -n 's/^ *Machine: *//p'; }
 executables=("$staging/bin/busybox" "$staging/sbin/dropbear")
 expected_machine=$(machine "$staging/bin/busybox")
 [[ -n "$expected_machine" ]] || { echo '[FAIL] Cannot read the ELF machine of the staged busybox' >&2; exit 1; }
-queue=(ld-linux-aarch64.so.1 libnss_files.so.2)
+# The loader name belongs to the sysroot's libc, not to this script: a sysroot
+# whose binaries ask for a different interpreter used to be staged under the
+# hard-coded name, leaving a dangling /lib/ld-linux-aarch64.so.1 behind and
+# failing only at the final closure check. Take the interpreter the binaries
+# themselves request and require them to agree on one.
+loader=
+for executable in "${executables[@]}"; do
+    candidate=$(interpreter "$executable")
+    [[ -n "$candidate" ]] || continue
+    if [[ -n "$loader" && "$candidate" != "$loader" ]]; then
+        echo "[FAIL] $executable asks for ELF interpreter $candidate, but $loader was chosen for ${executables[0]}" >&2
+        exit 1
+    fi
+    loader=$candidate
+done
+lib_subdir=${gnu_lib##*/}
+loader_name=
+if [[ -n "$loader" ]]; then
+    loader_name=${loader##*/}
+    sys_root=$(realpath -m -- "$sys")
+    sys_loader="$sys$loader"
+    [[ -f "$sys_loader" ]] || {
+        echo "[FAIL] the sysroot has no $loader to stage" >&2
+        exit 1
+    }
+    # A loader that is a symlink out of the sysroot would stage a file this
+    # build never inspected for architecture or content.
+    loader_real=$(realpath -e -- "$sys_loader")
+    [[ "$loader_real" == "$sys_root"/* ]] || {
+        echo "[FAIL] $loader resolves to $loader_real, which is outside $sys_root" >&2
+        exit 1
+    }
+    queue=("$loader_name" libnss_files.so.2)
+else
+    queue=()
+fi
 # Capture the dependency list before iterating: a `while read` fed by process
 # substitution cannot report that readelf failed, so an unreadable binary
 # would silently contribute no libraries at all.
@@ -68,10 +103,20 @@ for executable in "${executables[@]}"; do
 done
 for ((i=0; i<${#queue[@]}; i++)); do
     lib=${queue[i]}
-    [[ "$lib" =~ ^lib[a-zA-Z0-9_.+-]+$ || "$lib" == ld-linux-aarch64.so.1 ]] || exit 1
-    dest="$staging/usr/lib/aarch64-linux-gnu/$lib"
+    [[ "$lib" =~ ^lib[a-zA-Z0-9_.+-]+$ || "$lib" == "$loader_name" ]] || {
+        echo "[FAIL] Refusing to stage $lib: not a plain library name" >&2
+        exit 1
+    }
+    dest="$staging/usr/lib/$lib_subdir/$lib"
     [[ -f "$dest" ]] && continue
-    install -m 0755 "$gnu_lib/$lib" "$dest"
+    # The loader is staged from the path the binaries resolve, so a sysroot
+    # that keeps it outside usr/lib/aarch64-linux-gnu still produces a tree
+    # whose interpreter path is real.
+    if [[ -n "$loader_name" && "$lib" == "$loader_name" ]]; then
+        install -D -m 0755 "$sys_loader" "$dest"
+    else
+        install -D -m 0755 "$gnu_lib/$lib" "$dest"
+    fi
     # A library from a foreign architecture only fails on the device, after the
     # bootloader has already been handed a ramdisk that cannot exec its init.
     library_machine=$(machine "$dest")
@@ -85,7 +130,27 @@ for ((i=0; i<${#queue[@]}; i++)); do
         queue+=("$extra")
     done <<< "$needed_libs"
 done
-ln -s aarch64-linux-gnu/ld-linux-aarch64.so.1 "$staging/usr/lib/ld-linux-aarch64.so.1"
+if [[ -n "$loader_name" ]]; then
+    loader_dest="$staging/usr/lib/$lib_subdir/$loader_name"
+    [[ -f "$loader_dest" ]] || {
+        echo "[FAIL] $loader was staged but $loader_dest is missing" >&2
+        exit 1
+    }
+    # /lib is a symlink to usr/lib in this tree, so the loader becomes
+    # reachable at the path the kernel resolves without a second copy. Any
+    # other interpreter directory has to point at the staged file already.
+    case $loader in
+        "/lib/$loader_name")
+            ln -sfn "$lib_subdir/$loader_name" "$staging/usr/lib/$loader_name"
+            ;;
+        *)
+            if [[ "$(realpath -m -- "$staging$loader")" != "$(realpath -m -- "$loader_dest")" ]]; then
+                echo "[FAIL] $loader does not resolve to $loader_dest; the initramfs only provides /lib" >&2
+                exit 1
+            fi
+            ;;
+    esac
+fi
 
 # Verify the closure against the staged tree itself. The install loop above can
 # only fail on a missing sysroot library; this catches an interpreter or NEEDED

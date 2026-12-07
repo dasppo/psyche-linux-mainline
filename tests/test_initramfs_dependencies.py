@@ -21,9 +21,15 @@ END = 'install -m 0755 "$root/kernel/initramfs/init"'
 SNIPPET = BUILD.split(START, 1)[1].split(END, 1)[0]
 HOST_LIB = next((Path(p) for p in ("/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu")
                  if Path(p, "libc.so.6").exists()), None)
+HOST_LOADER = next((path for path in (Path("/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+                                      Path("/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"))
+                    if path.is_file()), None)
+SYSROOT_LOADER = "lib64/ld-linux-x86-64.so.2"
+LOADER_MARKER = b"\n# staged from the sysroot\n"
 
 
-@unittest.skipUnless(HOST_LIB and shutil.which("readelf"), "host readelf and libc are required")
+@unittest.skipUnless(HOST_LIB and HOST_LOADER and shutil.which("readelf"),
+                     "host readelf, libc and loader are required")
 class StagedDependencies(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -35,6 +41,12 @@ class StagedDependencies(unittest.TestCase):
         shutil.copy2("/bin/true", self.staging / "bin/busybox")
         shutil.copy2("/bin/ls", self.staging / "sbin/dropbear")
         (self.staging / "lib64").symlink_to("usr/lib/x86_64-linux-gnu")
+        # The builder now stages the loader from the path the binaries resolve
+        # rather than from the library directory, so the sysroot needs the
+        # interpreter path to exist. The marker keeps the two sources apart.
+        self.sysroot = self.root / "sysroot"
+        (self.sysroot / "lib64").mkdir(parents=True)
+        (self.sysroot / SYSROOT_LOADER).write_bytes(HOST_LOADER.read_bytes() + LOADER_MARKER)
 
     def run_block(self, gnu_lib=None):
         body = ("needed() {" + SNIPPET
@@ -44,6 +56,7 @@ class StagedDependencies(unittest.TestCase):
         script.write_text(
             "set -euo pipefail\n"
             f"staging={self.staging}\n"
+            f"sys={self.sysroot}\n"
             f"gnu_lib={gnu_lib or HOST_LIB}\n"
             f'work={self.staging / "work"}\n'
             + body
@@ -56,13 +69,38 @@ class StagedDependencies(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         libraries = self.staging / "usr/lib/x86_64-linux-gnu"
         self.assertTrue((libraries / "libc.so.6").is_file())
-        self.assertTrue((libraries / "ld-linux-x86-64.so.2").is_file())
+        staged = libraries / "ld-linux-x86-64.so.2"
+        self.assertTrue(staged.is_file())
+        self.assertTrue(staged.read_bytes().endswith(LOADER_MARKER),
+                        "the loader was not staged from the sysroot interpreter path")
 
-    def test_missing_loader_is_rejected(self):
+    def test_sysroot_without_the_requested_loader_is_rejected(self):
+        (self.sysroot / SYSROOT_LOADER).unlink()
+        result = self.run_block()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("has no /lib64/ld-linux-x86-64.so.2 to stage", result.stderr)
+
+    def test_loader_that_resolves_outside_the_sysroot_is_rejected(self):
+        (self.sysroot / SYSROOT_LOADER).unlink()
+        (self.sysroot / SYSROOT_LOADER).symlink_to("/bin/true")
+        result = self.run_block()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("which is outside", result.stderr)
+
+    def test_executables_must_agree_on_the_interpreter(self):
+        binary = self.staging / "sbin/dropbear"
+        patched = binary.read_bytes().replace(b"/lib64/ld-linux-x86-64.so.2",
+                                             b"/lib32/ld-linux-x86-64.so.2")
+        binary.write_bytes(patched)
+        result = self.run_block()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("asks for ELF interpreter /lib32/ld-linux-x86-64.so.2", result.stderr)
+
+    def test_loader_path_missing_from_the_staging_tree_is_rejected(self):
         (self.staging / "lib64").unlink()
         result = self.run_block()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("needs ELF interpreter", result.stderr)
+        self.assertIn("does not resolve to", result.stderr)
 
     def fake_sysroot(self):
         library = self.root / "fake-lib"
