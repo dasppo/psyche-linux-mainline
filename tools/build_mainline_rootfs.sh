@@ -387,6 +387,10 @@ FAKEROOTDONTTRYCHOWN=1 fakeroot env \
     DAEMON_HOME="$daemon_home" \
     DAEMON_SHELL="$daemon_shell" \
     bash -euo pipefail <<'EOF'
+# The heredoc runs under `set -u` with only the variables passed above, so
+# every path it needs has to be derived from ROOT_DIR here.
+overlays="$ROOT_DIR/nura_pmaports/rootfs"
+
 chown -R 0:0 "$ROOTFS"
 chmod 1777 "$ROOTFS/tmp"
 chmod 0755 "$ROOTFS/var/empty"
@@ -593,7 +597,7 @@ MODS
 
 install -D -m 0755 "$overlays/power/usr/local/sbin/psyche-charge-guard" \
     "$ROOTFS/usr/local/sbin/psyche-charge-guard"
-install -D -m 0755 "$root/tools/nfc_genl.py" "$ROOTFS/usr/local/sbin/psyche-nfc"
+install -D -m 0755 "$ROOT_DIR/tools/nfc_genl.py" "$ROOTFS/usr/local/sbin/psyche-nfc"
 
 install -D -m 0755 "$overlays/power/etc/init.d/psyche-charge-guard" \
     "$ROOTFS/etc/init.d/psyche-charge-guard"

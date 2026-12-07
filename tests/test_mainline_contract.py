@@ -236,5 +236,74 @@ class BundleManifest(unittest.TestCase):
             verify_manifest(self.root)
 
 
+
+class RootfsPackagingShell(unittest.TestCase):
+    """The packaging heredoc runs under `set -u` in an otherwise empty shell."""
+
+    SHELL_BUILTINS = {
+        "BASH", "BASH_SOURCE", "BASH_VERSION", "EUID", "HOME", "HOSTNAME", "IFS",
+        "LINENO", "OLDPWD", "PATH", "PPID", "PWD", "RANDOM", "REPLY", "SECONDS", "UID",
+    }
+
+    def packaging_heredoc(self):
+        script = (ROOT / "tools/build_mainline_rootfs.sh").read_text().splitlines()
+        start = next(i for i, line in enumerate(script)
+                     if line.strip().startswith("bash -euo pipefail <<'"))
+        end = next(i for i in range(start + 1, len(script)) if script[i].strip() == "EOF")
+        passed = set()
+        for line in script[:start]:
+            match = re.match(r'\s*([A-Z][A-Z0-9_]*)="\$', line)
+            if match:
+                passed.add(match.group(1))
+        return script[start + 1:end], passed
+
+    @staticmethod
+    def _strip_comments(line):
+        return line.split("#", 1)[0]
+
+    def references(self, body):
+        """Collect shell names a heredoc body expands, skipping literal heredocs."""
+        names = set()
+        literal = None
+        for line in body:
+            if literal is not None:
+                if line.strip() == literal:
+                    literal = None
+                continue
+            opener = re.search(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line)
+            if opener and "<<<" not in line:
+                literal = opener.group(2)
+                line = line[:opener.start()]
+            names.update(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)",
+                                    self._strip_comments(line)))
+        return names
+
+    def definitions(self, body):
+        names = set()
+        for line in body:
+            text = self._strip_comments(line)
+            names.update(re.findall(r"(?:^|[\s;(])(?:local\s+|export\s+|readonly\s+)?"
+                                    r"([A-Za-z_][A-Za-z0-9_]*)=", text))
+            names.update(re.findall(r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b", text))
+            reader = re.search(r"\bread\s+(?:-\w+\s+)*(.+)$", text)
+            if reader:
+                names.update(word for word in reader.group(1).split()
+                             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word))
+        return names
+
+    def test_packaging_heredoc_only_expands_names_it_is_given(self):
+        body, passed = self.packaging_heredoc()
+        expanded = self.references(body)
+        self.assertIn("ROOTFS", expanded)
+        unknown = expanded - passed - self.definitions(body) - self.SHELL_BUILTINS
+        self.assertEqual(sorted(unknown), [])
+
+    def test_packaging_heredoc_derives_overlay_paths_from_the_checkout(self):
+        body, _ = self.packaging_heredoc()
+        text = "\n".join(body)
+        self.assertIn('overlays="$ROOT_DIR/nura_pmaports/rootfs"', text)
+        self.assertNotIn("$root/", text)
+
+
 if __name__ == "__main__":
     unittest.main()
