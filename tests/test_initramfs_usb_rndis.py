@@ -87,6 +87,16 @@ class UsbRndisSetup(unittest.TestCase):
         self.assert_all(results, lambda result: self.assertIn("rc0=0", result.stdout))
         self.assertEqual((self.gadget() / "UDC").read_text().strip(), "a600000.dwc3")
 
+    def test_udc_holding_an_empty_string_is_bound_instead_of_being_skipped(self):
+        # configfs reports PAGE_SIZE from stat for text attributes, so an
+        # unbound UDC that was written with "" looks non-empty to `test -s`
+        # even though its content still says that no controller is bound.
+        self.make_function()
+        (self.gadget() / "UDC").write_text("\n")
+        results = self.run_setup()
+        self.assert_all(results, lambda result: self.assertIn("rc0=0", result.stdout))
+        self.assertEqual((self.gadget() / "UDC").read_text().strip(), "a600000.dwc3")
+
     def test_repeated_successful_calls_stay_successful(self):
         self.make_function()
         results = self.run_setup(calls=2)

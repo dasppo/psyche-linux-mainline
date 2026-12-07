@@ -48,7 +48,16 @@ setup_usb_rndis() {
             printf '02:12:42:00:00:01\n' > functions/rndis.usb0/dev_addr || exit 1
             printf '02:12:42:00:00:02\n' > functions/rndis.usb0/host_addr || exit 1
             [ -L configs/c.1/rndis.usb0 ] || ln -s functions/rndis.usb0 configs/c.1/ || exit 1
-            [ -s UDC ] || printf '%s\n' "${dev##*/}" > UDC || exit 1
+            # configfs text attributes report PAGE_SIZE from stat, so an unbound
+            # UDC reads as non-empty to `test -s`; test the content instead.
+            bound=""
+            if [ -e UDC ]; then
+                bound=$(cat UDC) || exit 1
+            fi
+            if [ -z "$bound" ]; then
+                printf '%s\n' "${dev##*/}" > UDC || exit 1
+                [ -n "$(cat UDC)" ] || exit 1
+            fi
         ) || return 1
         iface=$(cat "$gadget/functions/rndis.usb0/ifname") || return 1
     fi
