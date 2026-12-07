@@ -277,6 +277,43 @@ Server diagnostics are in `~/.local/state/psyche-krdp/server.log`. The portal
 requires `/usr/share/glib-2.0/schemas/gschemas.compiled`, generated during image
 assembly because cross-architecture APK installation skips package triggers.
 
+## USB Ethernet on the host
+
+[usb_ethernet_host.py](tools/usb_ethernet_host.py) generates udev rules for a
+Linux host that owns the USB Ethernet link. Supply each gadget personality's
+USB vendor ID, product ID, complete interface ancestor name, network driver
+and host IPv4 address with prefix. The interface ancestor includes the physical
+port, configuration and interface, for example `1-2.3:1.0`. Obtain these values
+from `udevadm info --attribute-walk --path=/sys/class/net/<interface>` on that
+host. The device and interface ancestors are separate entries in that output.
+
+The following values are synthetic examples; replace them with the identities,
+addresses and absolute iproute2 `ip` path for the intended host. Repeat
+`--device` for an initramfs gadget and a rootfs gadget when their identities,
+drivers or addresses differ:
+
+```sh
+python3 tools/usb_ethernet_host.py --ip-command /usr/sbin/ip \
+  --device 1234 abcd 1-2.3:1.0 cdc_ether 192.0.2.2/24 \
+  --device 4321 dcba 1-2.3:2.0 rndis_host 198.51.100.2/24 \
+  > usb-ethernet-host.rules
+```
+
+The generator only writes rules to stdout. It does not install rules, query a
+device or execute network commands. Each matching network-device `add` event
+sets `NM_UNMANAGED=1`, brings up the interface and replaces the requested host
+address. Other addresses are retained. The queued commands use udev's final
+interface name, so a changed Ethernet name or MAC does not require a new rule.
+Changing USB ports or interface descriptors requires updated selectors.
+
+Review the output before installing it as
+`/etc/udev/rules.d/99-usb-ethernet-host.rules`, lexically after the host's
+NetworkManager rules. Ensure later rules do not override `NM_UNMANAGED`.
+Installation and `udevadm control --reload-rules` require host administrator
+access. Reloading applies the rules to future `add` events; it does not
+reconfigure an already present interface. These rules configure the host IPv4
+link; SSH also requires a reachable peer address and a running server.
+
 ## Orderly reboot
 
 Run `/usr/local/sbin/reboot-bootloader bootloader` as root to request a
