@@ -337,8 +337,36 @@ class HardwareKeyContract(unittest.TestCase):
 
         # A failed grab must never close the descriptor of a healthy device.
         self.assertEqual(closed, [42])
-        self.assertIn((41, keyd["EVIOCSCLOCKID"],
-                       keyd["struct"].pack("iI", keyd["time"].CLOCK_BOOTTIME, 0)), grabs)
+        # Pinned to the UAPI rather than to the daemon's own encoder:
+        # EVIOCSCLOCKID is _IOW('E', 0xa0, int) = 0x400445a0 and evdev copies
+        # sizeof(unsigned int), so an 8-byte request is rejected with EINVAL and
+        # the key never gets grabbed.
+        self.assertIn((41, 0x400445A0,
+                       keyd["struct"].pack("i", keyd["time"].CLOCK_BOOTTIME)), grabs)
+        self.assertIn((41, 0x40044590, 1), grabs)
+
+    def test_grab_passes_the_clock_id_request_the_kernel_accepts(self):
+        keyd = load_keyd()
+        daemon = keyd["KeyDaemon"](keyd["parse_config"](""))
+        accepted = []
+
+        def ioctl(fd, request, argument):
+            # Mirror evdev: _IOW('E', 0xa0, int) copies sizeof(unsigned int),
+            # and any other request or size fails with EINVAL.
+            if request == 0x40044590:
+                return 0
+            if request != 0x400445A0 or len(argument) != 4:
+                raise OSError(22, "Invalid argument")
+            self.assertEqual(keyd["struct"].unpack("i", argument)[0],
+                             keyd["time"].CLOCK_BOOTTIME)
+            accepted.append(request)
+            return 0
+
+        with mock.patch.object(keyd["os"], "open", return_value=51), \
+                mock.patch.object(keyd["fcntl"], "ioctl", side_effect=ioctl), \
+                mock.patch.object(keyd["logging"], "error"):
+            self.assertEqual(daemon._grab(Path("/dev/input/event0"), "pm8941_pwrkey"), 51)
+        self.assertEqual(accepted, [0x400445A0])
 
     def test_kernel_timestamps_are_used_as_boottime(self):
         keyd = load_keyd()

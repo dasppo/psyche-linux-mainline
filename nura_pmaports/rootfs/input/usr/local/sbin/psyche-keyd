@@ -82,8 +82,9 @@ def _ioc(direction: int, kind: str, number: int, size: int) -> int:
 
 
 EVIOCGRAB = _ioc(1, "E", 0x90, struct.calcsize("i"))
-# struct input_clock_id { __s32 clockid; __u32 flags; }
-EVIOCSCLOCKID = _ioc(1, "E", 0xA0, struct.calcsize("iI"))
+# Both requests carry a single int; EVIOCSCLOCKID is _IOW('E', 0xa0, int) in
+# include/uapi/linux/input.h, and evdev only copies sizeof(unsigned int).
+EVIOCSCLOCKID = _ioc(1, "E", 0xA0, struct.calcsize("i"))
 
 
 def emit_hardware_key(code: int, value: int, path="/run/psyche-events/keys.sock") -> None:
@@ -821,7 +822,7 @@ class KeyDaemon:
             return None
         try:
             fcntl.ioctl(fd, EVIOCGRAB, 1)
-            fcntl.ioctl(fd, EVIOCSCLOCKID, struct.pack("iI", time.CLOCK_BOOTTIME, 0))
+            fcntl.ioctl(fd, EVIOCSCLOCKID, struct.pack("i", time.CLOCK_BOOTTIME))
         except OSError as error:
             os.close(fd)
             logging.error("cannot grab %s (%s): %s", path, name, error)
