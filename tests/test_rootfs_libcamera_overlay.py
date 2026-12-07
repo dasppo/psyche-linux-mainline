@@ -137,6 +137,24 @@ class LibcameraOverlaySnippet(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("contains symlink", result.stderr)
 
+    def test_plain_text_payload_is_rejected(self):
+        (self.overlay / "usr/lib/libcamera-base.so.0.7.1").write_bytes(b"# not an object\n")
+        result = self.run_snippet()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not AArch64", result.stderr)
+
+    def test_plain_text_executable_is_rejected(self):
+        (self.overlay / "usr/bin/qcam").write_bytes(b"a shell wrapper, not the binary\n")
+        result = self.run_snippet()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not AArch64", result.stderr)
+
+    def test_empty_signature_is_rejected(self):
+        (self.overlay / "usr/lib/libcamera/ipa/ipa_soft_simple.so.sign").write_bytes(b"")
+        result = self.run_snippet()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("signature is empty", result.stderr)
+
     def test_non_aarch64_elf_is_rejected(self):
         (self.overlay / "usr/lib/libcamera/ipa/ipa_soft_simple.so").write_bytes(X86_64_ELF)
         result = self.run_snippet()

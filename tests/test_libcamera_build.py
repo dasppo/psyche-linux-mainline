@@ -41,6 +41,8 @@ elif name == "meson":
         pass
     elif cmd == "install":
         destdir = Path(os.environ["DESTDIR"])
+        bad = os.environ.get("LIBCAMERA_TEST_BAD_PAYLOAD", "")
+        header = b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + b"\xb7\x00"
         for rel in (
             "usr/lib/libcamera.so.0.7.1",
             "usr/lib/libcamera-base.so.0.7.1",
@@ -52,7 +54,8 @@ elif name == "meson":
         ):
             target = destdir / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(b"\x7fELFsynthetic:" + rel.encode())
+            target.write_bytes(b"a saved page, not an object\n" if rel == bad
+                               else header + b"synthetic:" + rel.encode())
             target.chmod(0o755)
     else:
         raise SystemExit(f"Unexpected meson cmd: {cmd}")
@@ -140,6 +143,16 @@ class LibcameraBuildTests(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("Cannot list the staged tree", res.stderr)
+
+    def test_staged_payload_that_is_not_an_object_aborts_the_build(self):
+        res = subprocess.run(
+            ["bash", str(SCRIPT), str(self.source), str(self.output)],
+            env={**self.env, "LIBCAMERA_TEST_BAD_PAYLOAD": "usr/bin/qcam"},
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Staged runtime file is not an AArch64 ELF: usr/bin/qcam", res.stderr)
+        self.assertFalse((self.output / "rootfs-overlay/usr/bin/qcam").exists())
 
     def test_missing_signing_tool_aborts_before_compilation(self):
         isolated = self.root / "without-signing-tool"

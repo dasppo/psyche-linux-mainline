@@ -77,6 +77,15 @@ from pathlib import Path
 import sys
 
 overlay = Path(sys.argv[1]) / "usr"
+# Files the runtime loads as code. Checking them by name instead of by magic
+# keeps a stray text file (an HTML error page saved as libcamera.so, say) from
+# passing as "not an ELF, therefore not a foreign ELF".
+ELF_PAYLOADS = {
+    "lib/libcamera.so.0.7.1",
+    "lib/libcamera-base.so.0.7.1",
+    "lib/libcamera/ipa/ipa_soft_simple.so",
+    "bin/qcam",
+}
 # rglob() descends a symlinked directory but never reports it, so filter
 # after the walk instead of while collecting regular files.
 for path in sorted(overlay.rglob("*")):
@@ -84,9 +93,16 @@ for path in sorted(overlay.rglob("*")):
         raise SystemExit(f"libcamera overlay contains symlink: {path}")
     if not path.is_file():
         continue
+    rel = path.relative_to(overlay).as_posix()
     data = path.read_bytes()
-    if data[:4] == b"\x7fELF" and (len(data) < 20 or data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\xb7\x00"):
-        raise SystemExit(f"libcamera overlay ELF is not AArch64: {path}")
+    if rel.endswith(".sign"):
+        if not data:
+            raise SystemExit(f"libcamera overlay signature is empty: {path}")
+        continue
+    if rel not in ELF_PAYLOADS and ".so" not in Path(rel).name:
+        continue
+    if len(data) < 20 or data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\xb7\x00":
+        raise SystemExit(f"libcamera overlay file is not AArch64: {path}")
 PYLIBCAM
 fi
 if [[ -n $qcam_binary ]]; then

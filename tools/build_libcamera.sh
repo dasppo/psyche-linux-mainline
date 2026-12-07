@@ -6,6 +6,12 @@
 set -euo pipefail
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+# The overlay ships code for the phone, so a staged payload that is not an
+# AArch64 object (a stray text file, or a host build) must not reach it.
+require_elf() {
+    python3 -c 'import sys; d = open(sys.argv[1], "rb").read(20); sys.exit(0 if len(d) == 20 and d[:7] == b"\x7fELF\x02\x01\x01" and d[18:20] == b"\xb7\x00" else 1)' "$1" \
+        || fail "Staged runtime file is not an AArch64 ELF: $2"
+}
 [[ $# == 2 && -n $2 && ${2##*/} != . && ${2##*/} != .. && -n ${2##*/} ]] || {
     echo 'usage: build_libcamera.sh LIBCAMERA_SOURCE_DIRECTORY NEW_OUTPUT_DIRECTORY' >&2
     exit 2
@@ -97,6 +103,7 @@ runtime_paths=(
 for rel in "${runtime_paths[@]}"; do
     src="$work/stage/$rel"
     [[ -s $src ]] || fail "Missing staged runtime file: $rel"
+    [[ $rel == *.sign ]] || require_elf "$src" "$rel"
     install -D -m "$([[ $rel == *.sign ]] && echo 0644 || echo 0755)" "$src" "$overlay/$rel"
 done
 if [[ -d "$work/stage/usr/libexec/libcamera" ]]; then
