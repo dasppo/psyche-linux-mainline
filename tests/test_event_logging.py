@@ -293,6 +293,19 @@ class EventInstall(unittest.TestCase):
             with self.assertRaises(ValueError):
                 install(root)
 
+    def test_installer_refuses_symlinked_dependency_cache_directory(self):
+        from install_event_logging import install
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'rootfs'
+            outside = Path(tmp) / 'outside'
+            outside.mkdir()
+            (outside / 'deptree').write_text('keep')
+            (root / 'var/cache').mkdir(parents=True)
+            (root / 'var/cache/rc').symlink_to(outside)
+            with self.assertRaises(ValueError):
+                install(root)
+            self.assertEqual((outside / 'deptree').read_text(), 'keep')
+
     def test_installer_refuses_deptree_symlink(self):
         from install_event_logging import install
         with tempfile.TemporaryDirectory() as tmp:

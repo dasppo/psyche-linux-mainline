@@ -14,12 +14,14 @@ FILES = {
     'usr/local/bin/psyche-events': 0o755,
 }
 SERVICE_LINK = 'etc/runlevels/default/psyche-eventd'
+DEPTREE = 'var/cache/rc/deptree'
 
 
 def install(root):
     root = root.resolve()
     destinations = [root / path for path in FILES]
     destinations.append(root / SERVICE_LINK)
+    destinations.append(root / DEPTREE)
     for target in destinations:
         if not target.parent.resolve().is_relative_to(root):
             raise ValueError(f'destination escapes staged rootfs: {target}')
@@ -37,9 +39,10 @@ def install(root):
     elif link.exists():
         raise ValueError(f'expected a service symlink: {link}')
     link.symlink_to('/etc/init.d/psyche-eventd')
-    deptree = root / 'var/cache/rc/deptree'
-    if deptree.is_symlink():
-        raise ValueError(f'openrc dependency cache is a symlink: {deptree}')
+    # The dependency cache is removed so openrc recomputes it; the escape and
+    # symlink checks above cover every path component, so this unlink can only
+    # ever remove a file inside the staged rootfs.
+    deptree = root / DEPTREE
     if deptree.exists():
         deptree.unlink()
 
