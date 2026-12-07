@@ -236,7 +236,12 @@ grep -q '^rc_need=' "$conf" || printf 'rc_need="elogind"\n' >> "$conf"
 # GSettings through the compiled cache, and the KDE portal reads it during
 # D-Bus activation, so compile it for whichever profile ships schema XML.
 schema_dir="$rootfs/usr/share/glib-2.0/schemas"
-if compgen -G "$schema_dir/*.gschema.xml" >/dev/null; then
+# The build directory is a caller-supplied path, so it may contain glob
+# characters: `compgen -G` (or a bare `*` glob) would read a `[` in the path as
+# a bracket expression and silently skip the compile. find() receives the
+# directory literally and only its -name pattern is a glob.
+schema_xml=$(find "$schema_dir" -maxdepth 1 -type f -name '*.gschema.xml' -print -quit 2>/dev/null || true)
+if [ -n "$schema_xml" ]; then
     glib-compile-schemas --strict "$schema_dir"
     chmod 0644 "$schema_dir/gschemas.compiled"
 fi

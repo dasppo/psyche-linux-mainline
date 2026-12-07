@@ -276,6 +276,45 @@ class RemoteDesktopContract(unittest.TestCase):
         self.assertLess(audit.index("/usr/share/glib-2.0/schemas/gschemas.compiled"),
                         audit.index('if expected_manifest["display_manager"] == "sddm":'))
 
+    def test_schema_probe_survives_a_bracketed_build_directory(self):
+        # The build directory is caller-supplied, so it may contain `[` or `*`.
+        # `compgen -G "$schema_dir/*.gschema.xml"` (and a bare glob) reads such a
+        # character as pattern syntax and reports no match, which silently
+        # skipped the compile; probe the directory with find() instead.
+        build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
+        # Only the explanatory comment may name the old probe.
+        self.assertEqual([line for line in build.splitlines()
+                          if "compgen -G" in line and not line.lstrip().startswith("#")], [])
+        probes = [line for line in build.splitlines() if line.startswith("schema_xml=$(find ")]
+        self.assertEqual(len(probes), 1, "the schema probe moved or was duplicated")
+        with tempfile.TemporaryDirectory() as temporary:
+            schema_dir = Path(temporary) / "build[1]" / "usr/share/glib-2.0/schemas"
+            schema_dir.mkdir(parents=True)
+            schema = schema_dir / "org.psyche.test.gschema.xml"
+            schema.write_text("<schemas/>")
+            legacy = subprocess.run(
+                ["bash", "-c", 'compgen -G "$1/*.gschema.xml" >/dev/null', "probe", str(schema_dir)],
+                capture_output=True, text=True)
+            self.assertNotEqual(legacy.returncode, 0,
+                                "the legacy probe unexpectedly matches a bracketed path")
+            found = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\nschema_dir=$1\n" + probes[0] +
+                 '\n[ -n "$schema_xml" ]', "probe", str(schema_dir)],
+                capture_output=True, text=True)
+            self.assertEqual(found.returncode, 0, found.stderr)
+            # No schema XML and a missing directory both skip the compile quietly.
+            schema.unlink()
+            empty = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\nschema_dir=$1\n" + probes[0] +
+                 '\n[ -z "$schema_xml" ]', "probe", str(schema_dir)],
+                capture_output=True, text=True)
+            self.assertEqual(empty.returncode, 0, empty.stderr)
+            absent = subprocess.run(
+                ["bash", "-c", "set -euo pipefail\nschema_dir=$1\n" + probes[0] +
+                 '\n[ -z "$schema_xml" ]', "probe", str(schema_dir / "missing")],
+                capture_output=True, text=True)
+            self.assertEqual(absent.returncode, 0, absent.stderr)
+
     def test_unreadable_password_stops_before_the_sam_is_built(self):
         # `winpr-hash3 -p "$(cat password)"` keeps running when the read fails,
         # so a permission problem used to produce a SAM for an empty password.
