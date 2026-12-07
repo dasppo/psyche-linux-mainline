@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,6 +71,40 @@ class ReleaseManifest(unittest.TestCase):
             release_manifest.create(
                 self.bundle, self.boot, rootfs, self.profile,
                 "2" * 40, "userspace-source-id", self.output)
+
+    def test_create_rejects_an_output_that_is_the_boot_image(self):
+        original = self.boot.read_bytes()
+        with self.assertRaisesRegex(ValueError, "must not be the boot image"):
+            release_manifest.create(
+                self.bundle, self.boot, self.rootfs, self.profile,
+                "2" * 40, "userspace-source-id", self.boot)
+        self.assertEqual(self.boot.read_bytes(), original)
+
+    def test_create_rejects_an_output_that_aliases_the_rootfs_image(self):
+        alias = self.base / "compatibility.json"
+        alias.symlink_to(self.rootfs.name)
+        with self.assertRaisesRegex(ValueError, "must not be the rootfs image"):
+            release_manifest.create(
+                self.bundle, self.boot, self.rootfs, self.profile,
+                "2" * 40, "userspace-source-id", alias)
+        self.assertEqual(self.rootfs.read_bytes(), b"rootfs")
+        self.assertEqual(alias.read_bytes(), b"rootfs")
+
+    def test_create_keeps_the_previous_manifest_when_the_write_fails(self):
+        manifest = release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output)
+        previous = self.output.read_bytes()
+        self.assertIn(manifest["rootfs"]["desktop"], previous.decode())
+        with mock.patch.object(release_manifest.os, "replace",
+                               side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError):
+                release_manifest.create(
+                    self.bundle, self.boot, self.rootfs, self.profile,
+                    "2" * 40, "userspace-source-id", self.output)
+        self.assertEqual(self.output.read_bytes(), previous)
+        leftovers = [path.name for path in self.base.iterdir() if path.name.startswith(".")]
+        self.assertEqual(leftovers, [])
 
     def test_verify_rejects_a_manifest_that_points_outside_its_directory(self):
         manifest = release_manifest.create(

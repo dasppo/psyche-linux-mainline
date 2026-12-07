@@ -4,7 +4,9 @@
 import argparse
 import hashlib
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 from verify_kernel_bundle import verify_manifest
@@ -81,7 +83,41 @@ def artifact_path(base, name, label):
     return base / name
 
 
+def guard_output(output, artifacts):
+    """Refuse an output that would replace one of the hashed artifacts.
+
+    create() digests the boot image, the rootfs image and the desktop profile
+    before it writes the manifest, so writing over one of them would destroy the
+    artifact and record a digest of content that no longer exists.
+    """
+    require(output.name and output.name not in (".", ".."),
+            f"Manifest output needs a usable file name: {output}")
+    for label, path in artifacts:
+        require(output != path, f"Manifest output must not be the {label}: {output}")
+        if output.exists() and path.exists() and output.samefile(path):
+            raise ValueError(f"Manifest output must not be the {label}: {output}")
+
+
+def write_manifest(output, manifest):
+    """Replace the manifest atomically so a failed write keeps the old one."""
+    payload = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    handle, temporary = tempfile.mkstemp(
+        dir=output.parent, prefix=f".{output.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w") as file:
+            file.write(payload)
+            file.flush()
+            os.fsync(file.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, output)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
 def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id, output):
+    guard_output(output, (("boot image", boot), ("rootfs image", rootfs),
+                          ("desktop profile", desktop_profile)))
     require(bundle.is_dir(), f"Missing kernel bundle: {bundle}")
     bundle_id = verify_manifest(bundle)
     require(boot.is_file(), f"Missing boot image: {boot}")
@@ -131,7 +167,7 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
             "desktop_profile_file": profile_name,
         },
     }
-    output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    write_manifest(output, manifest)
     return manifest
 
 
