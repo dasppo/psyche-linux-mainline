@@ -40,9 +40,19 @@ def squash_pil(mdt_path: Path, out_path: Path) -> None:
         segments.append((p_offset, seg_data))
         total_size = max(total_size, p_offset + p_filesz)
 
+    # The .mdt carries the ELF header and the program headers, so it has to be
+    # the head of the squashed image; zero-filling that range produced an image
+    # no loader could parse even though the tool reported success.
     out_buf = bytearray(total_size)
-    for p_offset, seg_data in segments:
-        out_buf[p_offset : p_offset + len(seg_data)] = seg_data
+    out_buf[: len(mdt)] = mdt
+    end = len(mdt)
+    for p_offset, seg_data in sorted(segments):
+        if p_offset < end:
+            raise ValueError(
+                f"{out_path}: segment at {p_offset:#x} overlaps data ending at {end:#x}"
+            )
+        end = p_offset + len(seg_data)
+        out_buf[p_offset:end] = seg_data
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(out_buf)
