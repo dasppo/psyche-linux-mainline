@@ -353,5 +353,31 @@ class StagePatchStack(unittest.TestCase):
         self.assertEqual((self.source / SHARED).read_text(), "interrupted copy\n")
 
 
+class SyncFileSafety(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.source = self.directory / "source.bin"
+        self.source.write_bytes(b"staged\n")
+
+    def test_copy_updates_a_regular_destination(self):
+        destination = self.directory / "dest.bin"
+        destination.write_bytes(b"stale\n")
+        staging.sync_file(self.source, destination)
+        self.assertEqual(destination.read_bytes(), b"staged\n")
+
+    def test_symlinked_destination_is_refused(self):
+        outside = self.directory / "outside" / "target.bin"
+        outside.parent.mkdir()
+        outside.write_bytes(b"keep\n")
+        destination = self.directory / "dest.bin"
+        destination.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "refusing to stage through the symlink"):
+            staging.sync_file(self.source, destination)
+        self.assertEqual(outside.read_bytes(), b"keep\n")
+        self.assertTrue(destination.is_symlink())
+
+
 if __name__ == "__main__":
     unittest.main()

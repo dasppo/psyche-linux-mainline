@@ -18,6 +18,7 @@ import os
 import shutil
 import struct
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -284,35 +285,46 @@ def main() -> int:
         print("[FAIL] existing strings were modified", file=sys.stderr)
         return 1
 
-    os.umask(0o077)
-    args.dst.parent.mkdir(parents=True, exist_ok=True)
-    args.dst.write_bytes(result)
+    # Stage next to the destination and only swap it in after dtc accepts the
+    # result, so a rejected blob never replaces a usable DTB.
+    target = args.dst.resolve(strict=False) if args.dst.is_symlink() else args.dst
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, staging_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    staging = Path(staging_name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(result)
+        os.chmod(staging, 0o600)
 
-    probe = subprocess.run([args.dtc, "-qqq", "-I", "dtb", "-O", "dts", str(args.dst)],
-                           capture_output=True, text=True)
-    if probe.returncode != 0:
-        print(f"[FAIL] dtc rejects the result: {probe.stderr.strip()}", file=sys.stderr)
-        return 1
-    if "__symbols__" not in probe.stdout:
-        print("[FAIL] dtc does not report __symbols__", file=sys.stderr)
-        return 1
-    reported = []
-    for line in probe.stdout.splitlines():
-        if not line.startswith("/memreserve/"):
-            continue
-        fields = line.split()
-        if len(fields) < 3:
-            print(f"[FAIL] unparsable memreserve line: {line}", file=sys.stderr)
+        probe = subprocess.run([args.dtc, "-qqq", "-I", "dtb", "-O", "dts", str(staging)],
+                               capture_output=True, text=True)
+        if probe.returncode != 0:
+            print(f"[FAIL] dtc rejects the result: {probe.stderr.strip()}", file=sys.stderr)
             return 1
-        try:
-            reported.append((int(fields[1], 16), int(fields[2].rstrip(";"), 16)))
-        except ValueError:
-            print(f"[FAIL] unparsable memreserve line: {line}", file=sys.stderr)
+        if "__symbols__" not in probe.stdout:
+            print("[FAIL] dtc does not report __symbols__", file=sys.stderr)
             return 1
-    if reported != parsed["reservations"]:
-        print("[FAIL] dtc reads back a different reservation map: "
-              f"{parsed['reservations']} -> {reported}", file=sys.stderr)
-        return 1
+        reported = []
+        for line in probe.stdout.splitlines():
+            if not line.startswith("/memreserve/"):
+                continue
+            fields = line.split()
+            if len(fields) < 3:
+                print(f"[FAIL] unparsable memreserve line: {line}", file=sys.stderr)
+                return 1
+            try:
+                reported.append((int(fields[1], 16), int(fields[2].rstrip(";"), 16)))
+            except ValueError:
+                print(f"[FAIL] unparsable memreserve line: {line}", file=sys.stderr)
+                return 1
+        if reported != parsed["reservations"]:
+            print("[FAIL] dtc reads back a different reservation map: "
+                  f"{parsed['reservations']} -> {reported}", file=sys.stderr)
+            return 1
+        os.replace(staging, target)
+    finally:
+        if staging.exists():
+            staging.unlink()
 
     action = "existing /__symbols__ preserved" if already_present else "empty /__symbols__ added"
     print(f"[PASS] {action}: {args.src.name} -> {args.dst.name}")

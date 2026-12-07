@@ -322,6 +322,38 @@ class ValidateDtbo(DtcFixture):
         self.assertIn("requires --dtbo", result.stderr)
 
 
+@unittest.skipUnless(DTC, "dtc is required for FDT integration tests")
+class AtomicOutput(DtcFixture):
+    """A rejected blob must never replace the DTB a build will consume."""
+
+    def test_rejected_result_leaves_the_destination_untouched(self):
+        source = self.directory / "source.dtb"
+        source.write_bytes(self.dtb(BASE.replace("SYMBOLS", "")))
+        destination = self.directory / "board.dtb"
+        destination.write_bytes(b"previous-good-blob")
+        result = self.run_tool("add_symbols_node.py", "--in", source,
+                              "--out", destination, "--dtc", "false")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[FAIL]", result.stderr)
+        self.assertEqual(destination.read_bytes(), b"previous-good-blob")
+        self.assertEqual(sorted(p.name for p in self.directory.iterdir()),
+                         ["board.dtb", "source.dtb"])
+
+    def test_destination_symlink_is_followed_and_kept(self):
+        source = self.directory / "source.dtb"
+        source.write_bytes(self.dtb(BASE.replace("SYMBOLS", "")))
+        target = self.directory / "output" / "board.dtb"
+        target.parent.mkdir()
+        link = self.directory / "link.dtb"
+        link.symlink_to(target)
+        result = self.run_tool("add_symbols_node.py", "--in", source, "--out", link)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(link.is_symlink())
+        self.assertIn(b"__symbols__", target.read_bytes())
+        self.assertEqual(sorted(p.name for p in self.directory.iterdir()),
+                         ["link.dtb", "output", "source.dtb"])
+
+
 @unittest.skipUnless(DTC and HAS_LIBFDT, "dtc and python libfdt are required")
 class BoardIdentity(DtcFixture):
     """qcom,msm-id and qcom,board-id decide whether ABL ever reaches the kernel."""

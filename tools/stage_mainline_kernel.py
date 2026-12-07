@@ -38,6 +38,9 @@ PATCHES = (
 
 
 def sync_file(source, dest):
+    """Copy source over dest, refusing to follow a symlink out of the tree."""
+    if dest.is_symlink():
+        raise ValueError(f"refusing to stage through the symlink {dest}")
     if not dest.is_file() or not filecmp.cmp(source, dest, shallow=False):
         shutil.copy2(source, dest)
 
