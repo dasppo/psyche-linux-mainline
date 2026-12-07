@@ -47,7 +47,7 @@ require_file "$authorized_keys"
 require_file "$minirootfs_tgz"
 require_file "$slpi_ssc_apk"
 if [[ -n $libcamera_overlay ]]; then
-    [[ -d $libcamera_overlay/usr && ! -L $libcamera_overlay ]] || {
+    [[ -d $libcamera_overlay/usr && ! -L $libcamera_overlay && ! -L $libcamera_overlay/usr ]] || {
         printf '[FAIL] Missing libcamera overlay usr tree: %s\n' "$libcamera_overlay" >&2
         exit 1
     }
@@ -64,9 +64,13 @@ from pathlib import Path
 import sys
 
 overlay = Path(sys.argv[1]) / "usr"
-for path in sorted(p for p in overlay.rglob("*") if p.is_file()):
+# rglob() descends a symlinked directory but never reports it, so filter
+# after the walk instead of while collecting regular files.
+for path in sorted(overlay.rglob("*")):
     if path.is_symlink():
         raise SystemExit(f"libcamera overlay contains symlink: {path}")
+    if not path.is_file():
+        continue
     data = path.read_bytes()
     if data[:4] == b"\x7fELF" and (len(data) < 20 or data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\xb7\x00"):
         raise SystemExit(f"libcamera overlay ELF is not AArch64: {path}")
@@ -485,7 +489,11 @@ for group in wheel seat plugdev video audio input render; do
     fi
 done
 mkdir -p "$desktop_home" "$ROOTFS/var/lib/fastrpc" "$ROOTFS/var/lib/chrony" "$ROOTFS/var/log/chrony" "$ROOTFS/run/dbus"
-chown -R 1000:1000 "$ROOTFS/etc/psyche-krdp"
+if [ -d "$ROOTFS/etc/psyche-krdp" ]; then
+    # Only the KDE profile creates this directory; the other desktops must not
+    # fail the ownership stage over a path they never install.
+    chown -R 1000:1000 "$ROOTFS/etc/psyche-krdp"
+fi
 if [ -d "$ROOTFS/etc/skel" ]; then cp -a "$ROOTFS/etc/skel/." "$desktop_home/"; fi
 chown -R 1000:1000 "$desktop_home"
 chown 103:103 "$ROOTFS/var/lib/fastrpc"

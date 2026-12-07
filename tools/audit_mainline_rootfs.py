@@ -22,6 +22,33 @@ AUDIO_PACKAGES = {
 }
 
 
+def libcamera_overlay_files(libcamera_overlay):
+    """Return the regular files of a libcamera overlay.
+
+    A symlinked directory is invisible to ``rglob`` recursion and would drop
+    out of a ``p.is_file()`` filter, which once let an overlay with a linked
+    IPA directory verify an image that had no IPA module installed.
+    """
+    overlay = Path(libcamera_overlay)
+    usr = overlay / "usr"
+    if usr.is_symlink():
+        raise ValueError(f"libcamera overlay usr directory is a symlink: {usr}")
+    if not usr.is_dir():
+        raise ValueError(f"missing libcamera overlay usr directory: {usr}")
+    files = []
+    for path in sorted(usr.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"libcamera overlay contains symlink: {path}")
+        if path.is_file():
+            files.append(path)
+    return files
+
+
+def require_libcamera_ipas(expected_ipas):
+    require("ipa_soft_simple.so" in expected_ipas,
+            "libcamera overlay does not provide ipa_soft_simple.so")
+
+
 def audit(image, bundle, hardware):
     release = (bundle / "kernel.release").read_text().strip()
 
@@ -350,10 +377,12 @@ def audit(image, bundle, hardware):
     qcam_binary = os.environ.get("PSYCHE_QCAM_BINARY")
     libcamera_overlay = os.environ.get("PSYCHE_LIBCAMERA_OVERLAY")
     if libcamera_overlay:
-        overlay_usr = Path(libcamera_overlay) / "usr"
-        require(overlay_usr.is_dir(), "Missing libcamera overlay usr directory")
+        try:
+            overlay_files = libcamera_overlay_files(libcamera_overlay)
+        except ValueError as error:
+            raise SystemExit(f"[BLOCKER] {error}")
         expected_ipas = set()
-        for path in sorted(p for p in overlay_usr.rglob("*") if p.is_file()):
+        for path in overlay_files:
             rel = "/" + str(path.relative_to(Path(libcamera_overlay)))
             if rel == "/usr/bin/qcam" and qcam_binary:
                 continue
@@ -366,6 +395,7 @@ def audit(image, bundle, hardware):
             require(re.search(mode_expect, file_stat) and
                     re.search(rb"User:\s+0\s+Group:\s+0\b", file_stat),
                     f"libcamera overlay ownership or mode mismatch: {rel}")
+        require_libcamera_ipas(expected_ipas)
         require(set(names("/usr/lib/libcamera/ipa")) == expected_ipas,
                 "Unexpected or missing IPA modules alongside libcamera overlay")
     if qcam_binary:
