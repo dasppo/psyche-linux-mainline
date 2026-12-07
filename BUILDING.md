@@ -313,8 +313,12 @@ requires explicit disk, partition label and backup-directory arguments. Add
 --apply to write, or omit it to inspect the proposed operation.
 Create the backup parent directory first. After an interruption, reuse the
 same backup directory so the writer can validate and finish its journaled
-transition. The service retains unfinished metadata until confirmation succeeds
-and then archives it under the current boot identifier.
+transition. If a subsequent boot has decreased only the selected partition's
+retry count in both valid GPT copies, the writer first syncs that disk snapshot,
+then durably replaces the journal before setting the success bit. Other metadata
+changes are rejected, and a dry run leaves both the disk and journal unchanged. The service
+retains unfinished metadata until confirmation succeeds and then archives it
+under the current boot identifier.
 
 ## Hardware event log
 

@@ -6,10 +6,12 @@ Only bit 54 and the resulting GPT CRC fields change. The caller supplies a
 whole disk and must establish that the selected partition was actually booted.
 Regular files are supported for offline tests with an explicit sector size.
 
-The backup directory holds an immutable journal containing the complete original
-PMBR sector, both header sectors and both sector-rounded entry arrays. Reuse
-that directory after an interruption. Recovery requires an intact original or
-updated GPT copy and rejects changes outside the journaled transition.
+The backup directory holds a journal containing the complete original PMBR
+sector, both header sectors and both sector-rounded entry arrays. Reuse that
+directory after an interruption. Recovery requires an intact original or
+updated GPT copy and rejects changes outside the journaled transition. If the
+bootloader has only decreased the selected partition's retry count in both
+valid copies, the journal is durably rebased before starting a new transition.
 Recovery finishes an incomplete primary first when the backup is the only
 intact copy. Otherwise the backup is updated first. Each intact copy is synced
 before the other copy can change. The backup parent directory must exist.
@@ -37,6 +39,7 @@ HEADER = struct.Struct("<8sIIIIQQQQ16sQIII")
 SUCCESSFUL = 1 << 54
 ACTIVE = 1 << 50
 UNBOOTABLE = 1 << 55
+RETRY_MASK = 7 << 51
 BLKSSZGET = 0x1268
 BLKGETSIZE64 = 0x80001272 | (struct.calcsize("P") << 16)
 JOURNAL = "journal.json"
@@ -191,11 +194,12 @@ def read_snapshot(fd, geometry):
     return regions
 
 
-def updated_snapshot(before, attribute_offset, attributes):
+def rewritten_snapshot(before, attribute_offset, attributes):
+    """Write one partition's attributes into both GPT copies and fix both checksums."""
     after = dict(before)
     for prefix in ("primary", "backup"):
         table = bytearray(before[prefix + "_table"])
-        struct.pack_into("<Q", table, attribute_offset, attributes | SUCCESSFUL)
+        struct.pack_into("<Q", table, attribute_offset, attributes)
         header = bytearray(before[prefix + "_header"])
         count, entry_size = struct.unpack_from("<II", header, 80)
         struct.pack_into("<I", header, 88, zlib.crc32(table[:count * entry_size]))
@@ -205,6 +209,36 @@ def updated_snapshot(before, attribute_offset, attributes):
         after[prefix + "_table"] = bytes(table)
         after[prefix + "_header"] = bytes(header)
     return after
+
+
+def updated_snapshot(before, attribute_offset, attributes):
+    return rewritten_snapshot(before, attribute_offset, attributes | SUCCESSFUL)
+
+
+def adopted_retry_snapshot(before, current, attribute_offset):
+    """Rebuild the journal snapshot with the retry count the bootloader now reports.
+
+    The bootloader decrements the retry count of a slot it boots while the slot has
+    no success flag, so a journal that survived a power loss no longer matches the
+    disk. Return the snapshot expected after that decrement when the retry count is
+    the only difference, and None when anything else changed.
+    """
+    journal = [struct.unpack_from("<Q", before[prefix + "_table"], attribute_offset)[0]
+               for prefix in ("primary", "backup")]
+    live = [struct.unpack_from("<Q", current[prefix + "_table"], attribute_offset)[0]
+            for prefix in ("primary", "backup")]
+    if (journal[0] != journal[1] or live[0] != live[1] or
+            (journal[0] ^ live[0]) & ~RETRY_MASK or
+            (live[0] & RETRY_MASK) >= (journal[0] & RETRY_MASK)):
+        return None
+    return rewritten_snapshot(before, attribute_offset, live[0])
+
+
+def journal_content(geometry, label, snapshot):
+    journal = {"version": 1, "geometry": geometry, "label": label,
+               "regions": {name: base64.b64encode(snapshot[name]).decode("ascii")
+                           for name in REGIONS}}
+    return (json.dumps(journal, sort_keys=True) + "\n").encode("ascii")
 
 
 def read_transition(fd, before, after, offsets):
@@ -308,14 +342,18 @@ def load_journal(directory_fd):
         os.close(fd)
 
 
-def persist_journal(directory_fd, content):
+def persist_journal(directory_fd, content, previous=None):
     temporary = ".journal-" + secrets.token_hex(8)
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | OPEN_FLAGS,
                  0o600, dir_fd=directory_fd)
     try:
         write_all(fd, content)
         os.fsync(fd)
-        require(load_journal(directory_fd) is None, "Journal already exists")
+        current = load_journal(directory_fd)
+        if previous is None:
+            require(current is None, "Journal already exists")
+        else:
+            require(current is not None and current[1] == previous, "Journal changed")
         os.rename(temporary, JOURNAL, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
     finally:
         os.close(fd)
@@ -366,15 +404,13 @@ def mark_successful(disk: Path, label: str, backup_directory: Path,
         geometry = disk_geometry(fd, sector_size)
         directory_fd = open_backup_directory(backup_directory)
         loaded = load_journal(directory_fd) if directory_fd is not None else None
+        rebased = False
         if loaded is None:
             before = read_snapshot(fd, geometry)
             offsets, attribute_offset, attributes = validate_snapshot(before, geometry, label)
             if attributes & SUCCESSFUL:
                 return {"status": "already_successful"}
-            journal = {"version": 1, "geometry": geometry, "label": label,
-                       "regions": {name: base64.b64encode(before[name]).decode("ascii")
-                                   for name in REGIONS}}
-            content = (json.dumps(journal, sort_keys=True) + "\n").encode("ascii")
+            content = journal_content(geometry, label, before)
         else:
             journal, content = loaded
             require(journal.get("geometry") == geometry and journal.get("label") == label,
@@ -386,6 +422,20 @@ def mark_successful(disk: Path, label: str, backup_directory: Path,
                 raise ValueError("Invalid journal snapshot") from error
             offsets, attribute_offset, attributes = validate_snapshot(before, geometry, label)
             require(not attributes & SUCCESSFUL, "Journal does not describe a transition")
+            after = updated_snapshot(before, attribute_offset, attributes)
+            try:
+                # A partially written success transition must be recovered before
+                # considering a new bootloader update; either GPT header may be torn.
+                read_transition(fd, before, after, offsets)
+            except ValueError:
+                live = {name: read_exact(fd, len(before[name]), offsets[name])
+                        for name in REGIONS}
+                adopted = adopted_retry_snapshot(before, live, attribute_offset)
+                if adopted is None or adopted != live:
+                    raise
+                before, rebased = live, True
+                content = journal_content(geometry, label, before)
+                offsets, attribute_offset, attributes = validate_snapshot(before, geometry, label)
         after = updated_snapshot(before, attribute_offset, attributes)
         validate_snapshot(after, geometry, label)
         current = read_transition(fd, before, after, offsets)
@@ -395,13 +445,19 @@ def mark_successful(disk: Path, label: str, backup_directory: Path,
         if directory_fd is None:
             directory_fd = open_backup_directory(backup_directory, create=True)
             require(load_journal(directory_fd) is None, "Backup directory changed")
-        if loaded is None:
+        require(disk_geometry(fd, sector_size) == geometry, "Disk geometry changed")
+        # Persist the accepted disk snapshot before publishing a journal that
+        # relies on it. A rebase must not discard the old durable baseline
+        # while the lower retry count is still only in the disk cache.
+        # This also preserves the surviving copy before recovery writes.
+        os.fsync(fd)
+        current = read_transition(fd, before, after, offsets)
+        if rebased:
+            persist_journal(directory_fd, content, previous=loaded[1])
+        elif loaded is None:
             persist_journal(directory_fd, content)
         verify_journal(directory_fd, backup_directory, content)
         require(disk_geometry(fd, sector_size) == geometry, "Disk geometry changed")
-        # Cached complete bytes may follow a failed fsync on a previous attempt.
-        # Persist the surviving copy before any recovery write can endanger it.
-        os.fsync(fd)
         current = read_transition(fd, before, after, offsets)
         if current == after:
             validate_snapshot(current, geometry, label)

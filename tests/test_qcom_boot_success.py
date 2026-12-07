@@ -107,6 +107,21 @@ def valid_copy(image, sector, header_offset):
     return zlib.crc32(image[start:start + count * size]) == table_crc
 
 
+def adjust_retry_count(image, sector, selected=1, delta=-1, primary_only=False):
+    """Spend retry counts the way the bootloader does, then fix both checksums."""
+    result = bytearray(image)
+    headers = (sector,) if primary_only else (sector, len(image) - sector)
+    for header_offset in headers:
+        table_lba, count, size = struct.unpack_from("<QII", result, header_offset + 72)
+        attributes_offset = table_lba * sector + selected * size + 48
+        attributes = struct.unpack_from("<Q", result, attributes_offset)[0]
+        retry = (((attributes >> 51) & 7) + delta) & 7
+        struct.pack_into("<Q", result, attributes_offset,
+                         (attributes & ~(7 << 51)) | (retry << 51))
+    repair_crcs(result, sector)
+    return bytes(result)
+
+
 class BootSuccess(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -221,14 +236,19 @@ class BootSuccess(unittest.TestCase):
                 self.backup = self.base / ("failed-" + kind)
                 def fail(fd):
                     if self.is_disk(fd):
-                        self.fail("Disk sync occurred before backup durability")
+                        return self.fsync(fd)
                     mode = os.fstat(fd).st_mode
                     if ((kind == "file" and stat.S_ISREG(mode)) or
                             (kind == "directory" and stat.S_ISDIR(mode) and
                              (self.backup / "journal.json").exists())):
                         raise OSError(errno.EIO, "simulated sync failure")
                     return self.fsync(fd)
-                with mock.patch.object(boot_success.os, "fsync", side_effect=fail):
+                def guarded_write(fd, data, offset):
+                    if self.is_disk(fd):
+                        self.fail("Disk write occurred before backup durability")
+                    return self.pwrite(fd, data, offset)
+                with mock.patch.object(boot_success.os, "fsync", side_effect=fail), \
+                        mock.patch.object(boot_success.os, "pwrite", side_effect=guarded_write):
                     with self.assertRaises(OSError):
                         self.mark()
                 self.assertEqual(self.disk.read_bytes(), self.before)
@@ -576,6 +596,206 @@ class BootSuccess(unittest.TestCase):
             self.assertEqual(error.exception.code, 2)
             self.assertEqual(output.getvalue(), "")
             self.assertEqual(json.loads(errors.getvalue()), {"status": "error"})
+
+    def test_retry_count_decrement_after_interruption_is_adopted(self):
+        for sector in (512, 4096):
+            for delta in (-1, -5):
+                with self.subTest(sector=sector, delta=delta):
+                    self.sector = sector
+                    self.before = synthetic_disk(sector)
+                    self.backup = self.base / f"retry-{sector}-{delta}"
+                    self.disk.write_bytes(self.before)
+                    self.interrupted_after_journal()
+                    journal = (self.backup / "journal.json").read_bytes()
+                    # The next boot spends a retry before userspace can try again.
+                    spent = adjust_retry_count(self.before, sector, delta=delta)
+                    self.disk.write_bytes(spent)
+                    with mock.patch.object(boot_success.os, "pwrite",
+                                           side_effect=AssertionError("write")):
+                        self.assertEqual(self.mark(apply=False),
+                                         {"status": "would_mark_successful"})
+                    self.assertEqual((self.backup / "journal.json").read_bytes(), journal)
+                    self.assertEqual(self.disk.read_bytes(), spent)
+                    self.assertEqual(self.mark(), {"status": "marked_successful"})
+                    self.assertEqual(self.disk.read_bytes(), expected_success(spent, sector))
+                    self.assertNotEqual((self.backup / "journal.json").read_bytes(), journal)
+                    with mock.patch.object(boot_success.os, "pwrite",
+                                           side_effect=AssertionError("write")):
+                        self.assertEqual(self.mark(), {"status": "already_successful"})
+
+    def test_retry_rebase_refuses_any_other_change(self):
+        self.interrupted_after_journal()
+        journal = (self.backup / "journal.json").read_bytes()
+        spent = adjust_retry_count(self.before, self.sector)
+        changed_attributes = bytearray(spent)
+        for header in (self.sector, len(spent) - self.sector):
+            table = struct.unpack_from("<Q", spent, header + 72)[0] * self.sector
+            entry = table + 128 + 48
+            attributes = struct.unpack_from("<Q", spent, entry)[0]
+            struct.pack_into("<Q", changed_attributes, entry, attributes ^ (1 << 60))
+        repair_crcs(changed_attributes, self.sector)
+        header_change = bytearray(spent)
+        header_change[self.sector + 100] ^= 1
+        varied = {"attributes": bytes(changed_attributes),
+                  "one copy": adjust_retry_count(self.before, self.sector, primary_only=True),
+                  "header": bytes(header_change),
+                  "increase": adjust_retry_count(self.before, self.sector, delta=1),
+                  "other partition": adjust_retry_count(spent, self.sector, selected=0)}
+        for stale in ((self.sector,), (len(spent) - self.sector,),
+                      (self.sector, len(spent) - self.sector)):
+            invalid = bytearray(spent)
+            for header in stale:
+                invalid[header:header + self.sector] = self.before[header:header + self.sector]
+            varied[f"stale CRCs {stale}"] = bytes(invalid)
+        for name, change in varied.items():
+            with self.subTest(change=name):
+                self.assertNotEqual(change, self.before)
+                self.disk.write_bytes(change)
+                with mock.patch.object(boot_success.os, "pwrite",
+                                       side_effect=AssertionError("write")):
+                    with self.assertRaisesRegex(ValueError, "unrelated"):
+                        self.mark()
+                self.assertEqual(self.disk.read_bytes(), change)
+                self.assertEqual((self.backup / "journal.json").read_bytes(), journal)
+
+    def test_interruption_during_rebased_transition_recovers(self):
+        for sector in (512, 4096):
+            for stop in ("backup header", "primary table", "primary header"):
+                with self.subTest(sector=sector, stop=stop):
+                    self.sector = sector
+                    self.before = synthetic_disk(sector)
+                    self.backup = self.base / f"rebase-{sector}-{stop}"
+                    self.disk.write_bytes(self.before)
+                    self.interrupted_update("backup header")
+                    # The bootloader repairs the damaged copy from the surviving
+                    # old primary, then decrements the selected partition's count.
+                    spent = adjust_retry_count(self.before, sector)
+                    self.disk.write_bytes(spent)
+                    self.interrupted_update(stop)
+                    self.assertEqual(self.mark(), {"status": "marked_successful"})
+                    self.assertEqual(self.disk.read_bytes(), expected_success(spent, sector))
+
+    def test_repeated_bootloader_repair_and_retry_decrement_recovers(self):
+        for sector in (512, 4096):
+            with self.subTest(sector=sector):
+                self.sector = sector
+                self.before = synthetic_disk(sector)
+                self.backup = self.base / f"repeated-boot-{sector}"
+                self.disk.write_bytes(self.before)
+                spent = self.before
+                for _ in range(3):
+                    self.interrupted_update("backup header")
+                    # The old primary survives each interrupted backup update.
+                    # The next boot reconstructs both copies and spends a retry.
+                    spent = adjust_retry_count(spent, sector)
+                    self.disk.write_bytes(spent)
+                self.assertEqual(self.mark(), {"status": "marked_successful"})
+                self.assertEqual(self.disk.read_bytes(), expected_success(spent, sector))
+
+    def test_power_loss_after_rebase_keeps_a_durable_disk_baseline(self):
+        persist = boot_success.persist_journal
+        for sector in (512, 4096):
+            with self.subTest(sector=sector):
+                self.sector = sector
+                self.before = synthetic_disk(sector)
+                self.backup = self.base / f"power-loss-{sector}"
+                self.disk.write_bytes(self.before)
+                self.interrupted_after_journal()
+                durable = self.before
+                self.disk.write_bytes(adjust_retry_count(self.before, sector, delta=-2))
+
+                def sync(fd):
+                    nonlocal durable
+                    result = self.fsync(fd)
+                    if self.is_disk(fd):
+                        durable = self.disk.read_bytes()
+                    return result
+
+                def power_loss(*args, **kwargs):
+                    persist(*args, **kwargs)
+                    raise OSError(errno.EIO, "power loss after journal replacement")
+
+                with mock.patch.object(boot_success.os, "fsync", side_effect=sync), \
+                        mock.patch.object(boot_success, "persist_journal", side_effect=power_loss):
+                    with self.assertRaises(OSError):
+                        self.mark()
+                # Discard volatile disk bytes, then model the next boot spending
+                # another retry. Only a disk fsync may advance the durable image.
+                rebooted = adjust_retry_count(durable, sector)
+                self.disk.write_bytes(rebooted)
+                self.assertEqual(self.mark(), {"status": "marked_successful"})
+                self.assertEqual(self.disk.read_bytes(), expected_success(rebooted, sector))
+
+    def test_rebase_disk_sync_failure_preserves_the_previous_journal(self):
+        self.interrupted_after_journal()
+        journal = (self.backup / "journal.json").read_bytes()
+        spent = adjust_retry_count(self.before, self.sector)
+        self.disk.write_bytes(spent)
+
+        def fail(fd):
+            if self.is_disk(fd):
+                raise OSError(errno.EIO, "disk sync failure")
+            return self.fsync(fd)
+
+        with mock.patch.object(boot_success.os, "fsync", side_effect=fail):
+            with self.assertRaises(OSError):
+                self.mark()
+        self.assertEqual((self.backup / "journal.json").read_bytes(), journal)
+        self.assertEqual(self.disk.read_bytes(), spent)
+        self.assertEqual(self.mark(), {"status": "marked_successful"})
+
+    def test_journal_rebase_failures_never_write_disk_and_are_retryable(self):
+        rename = os.rename
+        for stage in ("write", "file sync", "rename", "directory sync"):
+            with self.subTest(stage=stage):
+                self.backup = self.base / ("durable-" + stage)
+                self.disk.write_bytes(self.before)
+                self.interrupted_after_journal()
+                spent = adjust_retry_count(self.before, self.sector)
+                self.disk.write_bytes(spent)
+                journal = (self.backup / "journal.json").read_bytes()
+                published = False
+                def fail_write(fd, data, offset):
+                    if self.is_disk(fd):
+                        self.fail("Disk write before journal is durable")
+                    if stage == "write":
+                        self.pwrite(fd, data[:17], offset)
+                        raise OSError(errno.EIO, "journal write failure")
+                    return self.pwrite(fd, data, offset)
+                def fail_sync(fd):
+                    mode = os.fstat(fd).st_mode
+                    if ((stage == "file sync" and stat.S_ISREG(mode) and not self.is_disk(fd)) or
+                            (stage == "directory sync" and published and stat.S_ISDIR(mode))):
+                        raise OSError(errno.EIO, "journal sync failure")
+                    return self.fsync(fd)
+                def fail_rename(*args, **kwargs):
+                    nonlocal published
+                    if stage == "rename":
+                        raise OSError(errno.EIO, "journal rename failure")
+                    rename(*args, **kwargs)
+                    published = True
+                with mock.patch.object(boot_success.os, "pwrite", side_effect=fail_write), \
+                        mock.patch.object(boot_success.os, "fsync", side_effect=fail_sync), \
+                        mock.patch.object(boot_success.os, "rename", side_effect=fail_rename):
+                    with self.assertRaises(OSError):
+                        self.mark()
+                self.assertEqual(self.disk.read_bytes(), spent)
+                if not published:
+                    self.assertEqual((self.backup / "journal.json").read_bytes(), journal)
+                self.assertEqual(sorted(path.name for path in self.backup.iterdir()),
+                                 ["journal.json"])
+                self.assertEqual(self.mark(), {"status": "marked_successful"})
+                self.assertEqual(self.disk.read_bytes(), expected_success(spent, self.sector))
+
+    def interrupted_after_journal(self):
+        def fail(fd, data, offset):
+            if self.is_disk(fd):
+                raise OSError(errno.EIO, "power loss")
+            return self.pwrite(fd, data, offset)
+        with mock.patch.object(boot_success.os, "pwrite", side_effect=fail):
+            with self.assertRaises(OSError):
+                self.mark()
+        self.assertEqual(self.disk.read_bytes(), self.before)
 
 
 if __name__ == "__main__":
