@@ -359,6 +359,7 @@ class VolumeFeedbackTests(unittest.TestCase):
         self.alsa_audio(set_ok=False)
         self.assertFalse(self.volume.adjust(1))
         self.assertEqual(self.feedback, [])
+        self.assertIsNone(self.volume.percent)
 
     def test_alsa_uses_reported_gain_instead_of_requested_gain(self):
         self.alsa_audio(reported=0)
@@ -368,8 +369,10 @@ class VolumeFeedbackTests(unittest.TestCase):
 
     def test_alsa_missing_readback_does_not_invent_a_percentage(self):
         self.alsa_audio(readable=False)
+        self.volume.percent = 42
         self.assertTrue(self.volume.adjust(1))
         self.assertEqual(self.feedback, [])
+        self.assertIsNone(self.volume.percent)
 
     def test_pipewire_failure_falls_back_and_reports_alsa_level(self):
         self.alsa_audio((10, 10))
