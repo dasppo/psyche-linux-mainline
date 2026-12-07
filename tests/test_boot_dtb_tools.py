@@ -316,6 +316,15 @@ class ValidateDtbo(DtcFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("not a usable overlay image", result.stdout)
 
+    def test_missing_input_files_are_reported_without_a_traceback(self):
+        absent = self.directory / "absent.bin"
+        for label in ("--dtb", "--dtbo", "--vendor-boot"):
+            with self.subTest(option=label):
+                result = self.run_tool("validate_board_boot.py", label, absent)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(f"{label} is not a file", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
     def test_strict_mode_requires_dtbo_argument(self):
         result = self.run_tool("validate_board_boot.py", "--dtb", self.base, "--require-dtbo")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

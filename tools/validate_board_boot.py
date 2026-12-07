@@ -283,6 +283,10 @@ def main() -> int:
         parser.error("--require-dtbo requires --dtbo")
     if not any((args.dtb, args.dtbo, args.vendor_boot)):
         parser.error("give at least one of --dtb/--dtbo/--vendor-boot")
+    for label, path in (("--dtb", args.dtb), ("--dtbo", args.dtbo),
+                        ("--vendor-boot", args.vendor_boot)):
+        if path is not None and not path.is_file():
+            parser.error(f"{label} is not a file: {path}")
 
     usable = True
     has_symbols = False
