@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import audit_mainline_rootfs
 import desktop_profile
 
 
@@ -138,6 +139,41 @@ class DesktopProfiles(unittest.TestCase):
         for setting in ("Autolock=false", "Lock=false", "LockOnResume=false",
                         "LockOnStart=false"):
             self.assertIn(setting, locker)
+
+    def powerdevil(self):
+        return (ROOT / "nura_pmaports/rootfs/desktops/kde/powerdevilrc").read_text()
+
+    def test_powerdevil_overlay_matches_its_own_expectation(self):
+        self.assertEqual(audit_mainline_rootfs.powerdevil_errors(self.powerdevil()), [])
+
+    def test_powerdevil_audit_checks_each_profile_instead_of_the_whole_file(self):
+        mutated = self.powerdevil().replace(
+            "[Battery][SuspendAndShutdown]\nAutoSuspendAction=0",
+            "[Battery][SuspendAndShutdown]\nAutoSuspendAction=1")
+        errors = audit_mainline_rootfs.powerdevil_errors(mutated)
+        self.assertIn("[Battery][SuspendAndShutdown] AutoSuspendAction=1 instead of 0", errors)
+        self.assertFalse(any("AC" in error for error in errors))
+
+    def test_powerdevil_audit_rejects_a_safe_value_in_the_wrong_profile(self):
+        lines = [line for line in self.powerdevil().splitlines()
+                 if line != ("AutoSuspendAction=0")]
+        errors = audit_mainline_rootfs.powerdevil_errors("\n".join(lines) + "\n")
+        for profile in ("AC", "Battery", "LowBattery"):
+            self.assertIn(f"[{profile}][SuspendAndShutdown] AutoSuspendAction must stay 0", errors)
+
+    def test_powerdevil_audit_uses_the_last_value_of_a_repeated_group(self):
+        mutated = self.powerdevil() + "\n[AC][Display]\nDimDisplayWhenIdle=true\n"
+        errors = audit_mainline_rootfs.powerdevil_errors(mutated)
+        self.assertIn("[AC][Display] DimDisplayWhenIdle=true instead of false", errors)
+
+    def test_powerdevil_audit_rejects_unknown_groups_and_settings(self):
+        mutated = self.powerdevil().replace(
+            "[LowBattery][Display]\n",
+            "[LowBattery][Display]\nUnknownSetting=1\n").replace(
+            "[AC][Display]", "[AC][Brightness]\nDimDisplayIdleTimeoutSec=0")
+        errors = audit_mainline_rootfs.powerdevil_errors(mutated)
+        self.assertIn("[LowBattery][Display] unexpected setting UnknownSetting", errors)
+        self.assertIn("unexpected group [AC][Brightness]", errors)
 
     def test_rootfs_and_workflow_use_profile_contract(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()

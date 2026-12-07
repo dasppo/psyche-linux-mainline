@@ -44,6 +44,65 @@ def libcamera_overlay_files(libcamera_overlay):
     return files
 
 
+POWERDEVILRC = "nura_pmaports/rootfs/desktops/kde/powerdevilrc"
+POWER_PROFILES = ("AC", "Battery", "LowBattery")
+POWERDEVIL_DISABLED = {
+    ("Display", "DimDisplayWhenIdle"): "false",
+    ("Display", "TurnOffDisplayWhenIdle"): "false",
+    ("SuspendAndShutdown", "AutoSuspendAction"): "0",
+    ("SuspendAndShutdown", "PowerButtonAction"): "0",
+}
+
+
+def parse_powerdevilrc(text):
+    """Parse KConfig profile groups into {(profile, group): {key: value}}."""
+    groups = {}
+    current = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        header = re.fullmatch(r"\[([^\[\]]+)\]\[([^\[\]]+)\]", line)
+        if header:
+            current = groups.setdefault((header.group(1), header.group(2)), {})
+            continue
+        if current is not None and "=" in line:
+            key, _, value = line.partition("=")
+            current[key.strip()] = value.strip()
+    return groups
+
+
+def powerdevil_errors(installed):
+    """Compare an installed KConfig file with the verified overlay.
+
+    The four disabled settings were once searched for anywhere in the file, so
+    a profile that re-enabled automatic suspend still passed as long as
+    another profile kept the safe value. Compare group by group instead.
+    """
+    expected = parse_powerdevilrc((ROOT / POWERDEVILRC).read_text(encoding="utf-8"))
+    actual = parse_powerdevilrc(installed)
+    errors = []
+    for (profile, group), expected_values in expected.items():
+        if (profile, group) not in actual:
+            errors.append(f"missing group [{profile}][{group}]")
+            continue
+        for key, value in expected_values.items():
+            if actual[(profile, group)].get(key) != value:
+                errors.append(f"[{profile}][{group}] {key}="
+                              f"{actual[(profile, group)].get(key, '<missing>')} instead of {value}")
+        for key in actual[(profile, group)]:
+            if key not in expected_values:
+                errors.append(f"[{profile}][{group}] unexpected setting {key}")
+    for profile, group in actual:
+        if (profile, group) not in expected:
+            errors.append(f"unexpected group [{profile}][{group}]")
+    for profile in POWER_PROFILES:
+        for (group, key), value in POWERDEVIL_DISABLED.items():
+            if actual.get((profile, group), {}).get(key) != value:
+                errors.append(f"[{profile}][{group}] {key} must stay {value}")
+    return errors
+
+
 def require_libcamera_ipas(expected_ipas):
     require("ipa_soft_simple.so" in expected_ipas,
             "libcamera overlay does not provide ipa_soft_simple.so")
@@ -202,16 +261,9 @@ def audit(image, bundle, hardware):
                 "KWin virtual-keyboard backend configuration is missing")
         read("stat", "/usr/bin/plasma-keyboard")
         read("stat", "/usr/bin/kscreen-doctor")
-        powerdevilrc = read("cat", "/etc/xdg/powerdevilrc")
-        for profile in (b"AC", b"Battery", b"LowBattery"):
-            require(f"[{profile.decode()}][Display]".encode() in powerdevilrc and
-                    f"[{profile.decode()}][SuspendAndShutdown]".encode() in powerdevilrc,
-                    f"KDE power profile is missing: {profile.decode()}")
-        require(b"DimDisplayWhenIdle=false" in powerdevilrc and
-                b"TurnOffDisplayWhenIdle=false" in powerdevilrc and
-                b"AutoSuspendAction=0" in powerdevilrc and
-                b"PowerButtonAction=0" in powerdevilrc,
-                "KDE automatic display/suspend policy is not disabled")
+        powerdevilrc = read("cat", "/etc/xdg/powerdevilrc").decode("utf-8", "replace")
+        errors = powerdevil_errors(powerdevilrc)
+        require(not errors, "KDE power management policy: " + "; ".join(errors))
         lockerrc = read("cat", "/etc/xdg/kscreenlockerrc")
         require(b"Autolock=false" in lockerrc and b"Lock=false" in lockerrc and
                 b"LockOnResume=false" in lockerrc and b"LockOnStart=false" in lockerrc,
