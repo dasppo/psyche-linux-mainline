@@ -191,11 +191,13 @@ mount --move /mnt/userdata /newroot/mnt/userdata 2>/dev/null ||
     rescue_shell "cannot move userdata into rootfs"
 mount --move /dev /newroot/dev 2>/dev/null ||
     rescue_shell "cannot move device filesystem into rootfs"
-umount /newroot/dev/pts 2>/dev/null || true
-umount /sys/fs/pstore 2>/dev/null || true
-umount /sys/kernel/config 2>/dev/null || true
-umount /sys 2>/dev/null || true
-umount /proc 2>/dev/null || true
+# A mount that survives the handoff leaves the rootfs looking at the initramfs
+# view of that path, and a configfs gadget still bound here blocks its own
+# setup, so name the mount instead of discarding every failure.
+for target in /newroot/dev/pts /sys/fs/pstore /sys/kernel/config /sys /proc; do
+    umount "$target" 2>/dev/null ||
+        echo "psyche: could not unmount $target before switch_root" >&2
+done
 
 echo "psyche: switching root to $ROOTFS_IMG"
 # switch_root must replace PID1. A failure after exec cannot return to rescue.

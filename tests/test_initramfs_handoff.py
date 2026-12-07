@@ -105,6 +105,16 @@ class InitramfsHandoff(unittest.TestCase):
                 self.assertIn("umount /newroot/dev/pts", steps)
                 self.assertNotIn("umount /dev", steps)
 
+    def test_failed_teardown_is_reported_before_the_handoff(self):
+        # Discarding every unmount failure hid a configfs gadget that was still
+        # bound when the rootfs set up its own.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result, steps = self.handoff(shell, fail_step="umount /sys/kernel/config")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("could not unmount /sys/kernel/config", result.stderr)
+                self.assertEqual(steps[-1], "switch_root /newroot /sbin/init")
+
     def test_init_mismatch_or_loader_failure_preserves_all_rescue_mounts(self):
         for shell in SHELLS:
             for status in (1, 126, 127):
