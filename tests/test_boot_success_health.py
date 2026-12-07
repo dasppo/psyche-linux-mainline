@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import struct
 import subprocess
 from types import SimpleNamespace
 import unittest
@@ -20,6 +21,11 @@ health = importlib.util.module_from_spec(spec)
 loader.exec_module(health)
 
 
+def note(name, value, kind):
+    return (struct.pack("<III", len(name), len(value), kind) + name +
+            b"\0" * (-len(name) % 4) + value + b"\0" * (-len(value) % 4))
+
+
 class BootSuccessHealth(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -27,6 +33,7 @@ class BootSuccessHealth(unittest.TestCase):
         self.root = Path(temporary.name)
         self.config = {
             "kernel_release": "test-kernel", "bundle_id": "a" * 64,
+            "kernel_gnu_build_id": "0123456789" * 4,
             "boot_sha256": hashlib.sha256(b"synthetic boot").hexdigest(),
             "rootfs_backing": "/images/desktop.img", "desktop_user": "desktop",
             "desktop_process": "test-desktop",
@@ -38,6 +45,8 @@ class BootSuccessHealth(unittest.TestCase):
         self.write("proc/sys/kernel/random/boot_id", "synthetic-boot")
         self.write("proc/self/mountinfo", f"1 0 {self.device} / / rw - ext4 /dev/loop0 rw\n")
         self.write("etc/psyche-kernel-build-id", self.config["bundle_id"])
+        self.notes = self.write("sys/kernel/notes", "")
+        self.notes.write_bytes(note(b"GNU\0", bytes.fromhex(self.config["kernel_gnu_build_id"]), 3))
         self.write("etc/psyche-desktop-profile.json", json.dumps({"service": "display-manager"}))
         self.write(f"sys/dev/block/{self.device}/loop/backing_file", self.config["rootfs_backing"])
         partition = self.write("sys/devices/disks/sdb/sdb1/uevent", "PARTNAME=boot_b\n").parent
@@ -84,6 +93,65 @@ class BootSuccessHealth(unittest.TestCase):
         self.config["kernel_release"] = "different-kernel"
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_same_release_with_different_running_kernel_is_rejected(self):
+        self.notes.write_bytes(note(b"GNU\0", b"\x98" * 20, 3))
+        with self.assertRaisesRegex(ValueError, "GNU build ID differs"):
+            self.check()
+        self.service.assert_not_called()
+
+    def test_build_id_lengths_and_unrelated_notes_are_supported(self):
+        for value in (b"\x12" * 16, b"\x34" * 20, b"\x56" * 31, b"\x78" * 32):
+            with self.subTest(length=len(value)):
+                self.config["kernel_gnu_build_id"] = value.hex()
+                self.notes.write_bytes(note(b"Linux\0", b"version", 0) +
+                                       note(b"GNU\0", value, 3) +
+                                       note(b"GNU\0", b"other kind", 1))
+                health.validate_config(self.config)
+                self.check()
+
+    def test_missing_malformed_or_ambiguous_notes_are_rejected(self):
+        identity = note(b"GNU\0", bytes.fromhex(self.config["kernel_gnu_build_id"]), 3)
+        other = note(b"GNU\0", b"\x98" * 20, 3)
+        cases = (b"", identity[:11], identity[:-1], identity + b"\0",
+                 struct.pack("<III", 0xFFFFFFFF, 20, 3) + b"GNU\0",
+                 struct.pack("<III", 4, 0xFFFFFFFF, 3) + b"GNU\0",
+                 note(b"GNU\0", b"", 3), note(b"Linux\0", b"version", 0),
+                 note(b"GNU", b"value", 3), note(b"GNU\0", b"value", 1),
+                 identity + other, other + identity, identity + identity)
+        for index, notes in enumerate(cases):
+            with self.subTest(case=index), self.assertRaises(ValueError):
+                self.notes.write_bytes(notes)
+                self.check()
+        self.notes.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.check()
+        self.service.assert_not_called()
+
+    def test_embedded_vdso_id_does_not_identify_the_running_kernel(self):
+        # The deployment's main-kernel ID must match the sole runtime GNU note;
+        # a different ID embedded in the raw Image is not a valid substitute.
+        self.config["kernel_gnu_build_id"] = "98" * 20
+        with self.assertRaisesRegex(ValueError, "GNU build ID differs"):
+            self.check()
+
+    def test_wrong_running_kernel_never_reaches_gpt_confirmation(self):
+        self.notes.write_bytes(note(b"GNU\0", b"\x98" * 20, 3))
+        healthy_boot = health.healthy_boot
+        arguments = ["psyche-boot-success", "--config", "unused", "--state-directory", "unused",
+                     "--wait-seconds", "0"]
+        with patch.object(health.sys, "argv", arguments), \
+                patch.object(health, "read_config", return_value=self.config), \
+                patch.object(health, "healthy_boot", side_effect=lambda config: healthy_boot(config, self.root)), \
+                patch.object(health, "confirm_boot") as confirm:
+            with self.assertRaisesRegex(RuntimeError, "health checks did not pass"):
+                health.main()
+        confirm.assert_not_called()
+
+    def test_malformed_build_id_configuration_is_rejected(self):
+        for value in (None, 42, [], "", "123", "ABCD", "00gg", " 0011", "0011\n"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                health.validate_config(dict(self.config, kernel_gnu_build_id=value))
 
     def test_changed_boot_rootfs_or_bundle_is_rejected(self):
         for name, replacement in (("boot_sha256", "b" * 64),

@@ -296,9 +296,19 @@ helper directly because its init has no service manager.
 The rootfs includes a B-slot confirmation service. Deployments supply a private
 JSON configuration using PSYCHE_BOOT_SUCCESS_CONFIG during assembly or install it
 as a root-owned file at /etc/psyche-boot-success.json with mode 0600. The required
-fields are kernel_release, bundle_id, boot_sha256, rootfs_backing,
-desktop_user and desktop_process. The boot checksum covers the complete
-installed boot partition, and the backing file identifies the deployed rootfs.
+fields are kernel_release, kernel_gnu_build_id, bundle_id, boot_sha256,
+rootfs_backing, desktop_user and desktop_process. The boot checksum covers the
+complete installed boot partition, and the backing file identifies the deployed
+rootfs.
+
+Set kernel_gnu_build_id to the lowercase hexadecimal GNU build ID from the
+trusted matching main vmlinux or its build metadata. The service requires exactly
+one matching GNU build-ID note in /sys/kernel/notes to identify the running
+kernel. The bundle_id identifies the bundle manifest and is a separate value.
+Do not learn the expected ID from the running system or select one of the GNU
+notes found by scanning a raw Image, which can also contain an embedded vDSO ID.
+Existing configurations must add this field before using the updated service;
+a missing or invalid ID prevents boot confirmation.
 
 The service waits for the configured kernel, rootfs, image, required OpenRC
 services and desktop process. Once these checks pass, it marks the B-slot GPT

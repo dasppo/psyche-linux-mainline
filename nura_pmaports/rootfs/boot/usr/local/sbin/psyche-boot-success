@@ -10,6 +10,7 @@ from pathlib import Path
 import pwd
 import re
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -28,8 +29,34 @@ def validate_config(config):
     for name in ("kernel_release", "rootfs_backing", "desktop_user", "desktop_process"):
         if not isinstance(config.get(name), str) or not config[name].strip():
             raise ValueError("A required boot configuration value is missing")
+    value = config.get("kernel_gnu_build_id")
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9a-f]{2})+", value):
+        raise ValueError("The configured kernel GNU build ID is invalid")
     if not config["rootfs_backing"].startswith("/"):
         raise ValueError("The configured rootfs backing file must be absolute")
+
+
+def kernel_build_id(notes):
+    """Read the single main-kernel GNU build ID from little-endian ELF notes."""
+    identities = []
+    offset = 0
+    while offset < len(notes):
+        if len(notes) - offset < 12:
+            raise ValueError("The running kernel notes are truncated")
+        name_size, value_size, kind = struct.unpack_from("<III", notes, offset)
+        name_start = offset + 12
+        value_start = name_start + ((name_size + 3) & ~3)
+        end = value_start + ((value_size + 3) & ~3)
+        if end > len(notes):
+            raise ValueError("The running kernel notes are truncated")
+        if kind == 3 and notes[name_start:name_start + name_size] == b"GNU\0":
+            if not value_size:
+                raise ValueError("The running kernel GNU build ID is empty")
+            identities.append(notes[value_start:value_start + value_size].hex())
+        offset = end
+    if len(identities) != 1:
+        raise ValueError("A single running kernel GNU build ID is required")
+    return identities[0]
 
 
 def read_config(path):
@@ -70,6 +97,8 @@ def healthy_boot(config, root=Path("/")):
         raise ValueError("A normal B-slot boot is required")
     if os.uname().release != config["kernel_release"]:
         raise ValueError("The running kernel differs from the configured boot")
+    if kernel_build_id((root / "sys/kernel/notes").read_bytes()) != config["kernel_gnu_build_id"]:
+        raise ValueError("The running kernel GNU build ID differs from the configured boot")
     if read("etc/psyche-kernel-build-id") != config["bundle_id"]:
         raise ValueError("The rootfs kernel bundle differs from the configured boot")
     device_number = root.stat().st_dev
