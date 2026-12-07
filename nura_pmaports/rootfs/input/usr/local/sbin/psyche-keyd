@@ -82,6 +82,8 @@ def _ioc(direction: int, kind: str, number: int, size: int) -> int:
 
 
 EVIOCGRAB = _ioc(1, "E", 0x90, struct.calcsize("i"))
+# struct input_clock_id { __s32 clockid; __u32 flags; }
+EVIOCSCLOCKID = _ioc(1, "E", 0xA0, struct.calcsize("iI"))
 
 
 def emit_hardware_key(code: int, value: int, path="/run/psyche-events/keys.sock") -> None:
@@ -798,18 +800,33 @@ class KeyDaemon:
             role = DEVICE_ROLES.get(name)
             if role is None:
                 continue
-            try:
-                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-                fcntl.ioctl(fd, EVIOCGRAB, 1)
-            except OSError as error:
-                try:
-                    os.close(fd)
-                except (UnboundLocalError, OSError):
-                    pass
-                logging.error("cannot grab %s (%s): %s", path, name, error)
+            fd = self._grab(path, name)
+            if fd is None:
                 continue
             self.devices[path] = InputDevice(path, name, role, fd)
             logging.info("grabbed %s (%s)", path, name)
+
+    def _grab(self, path: Path, name: str) -> int | None:
+        """Exclusively grab one device, closing only the descriptor it opened.
+
+        The clock is switched to CLOCK_BOOTTIME before the first read so the
+        kernel stamps every event on the same clock the key policy uses; the
+        default CLOCK_REALTIME stamps would otherwise turn a 0.3 s press into a
+        long press whenever the wall clock moved after boot.
+        """
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as error:
+            logging.error("cannot open %s (%s): %s", path, name, error)
+            return None
+        try:
+            fcntl.ioctl(fd, EVIOCGRAB, 1)
+            fcntl.ioctl(fd, EVIOCSCLOCKID, struct.pack("iI", time.CLOCK_BOOTTIME, 0))
+        except OSError as error:
+            os.close(fd)
+            logging.error("cannot grab %s (%s): %s", path, name, error)
+            return None
+        return fd
 
     def _drop(self, device: InputDevice) -> None:
         logging.warning("input device removed: %s", device.path)
@@ -844,17 +861,10 @@ class KeyDaemon:
             return []
         device.pending.extend(data)
         events: list[tuple[float, int, int, int]] = []
-        offset: float | None = None
         while len(device.pending) >= INPUT_EVENT.size:
             seconds, microseconds, event_type, code, value = INPUT_EVENT.unpack_from(
                 device.pending)
             del device.pending[:INPUT_EVENT.size]
-            if offset is None:
-                # input_event timestamps are CLOCK_REALTIME; key policy runs on
-                # CLOCK_BOOTTIME so resume gaps stay visible.  Reading the
-                # offset once per batch keeps press durations independent of how
-                # long a PipeWire or D-Bus call blocked this loop.
-                offset = time.clock_gettime(time.CLOCK_REALTIME) - boottime()
             if event_type == EV_SYN and code == SYN_DROPPED:
                 # The kernel dropped events: any press in progress has lost its
                 # release, and keeping the stale start time would turn it into
@@ -866,7 +876,9 @@ class KeyDaemon:
                 logging.warning("input queue overflow on %s; key state reset",
                                 device.path)
                 continue
-            events.append((seconds + microseconds / 1_000_000.0 - offset,
+            # The grabbed device is stamped on CLOCK_BOOTTIME (see _grab), so
+            # the kernel timestamp is already comparable to boottime().
+            events.append((seconds + microseconds / 1_000_000.0,
                            event_type, code, value))
         return events
 

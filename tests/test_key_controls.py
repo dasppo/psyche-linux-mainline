@@ -312,6 +312,47 @@ class HardwareKeyContract(unittest.TestCase):
         self.assertEqual([(kind, code, value) for _at, kind, code, value in events],
                          [(keyd["EV_KEY"], keyd["KEY_POWER"], 0)])
 
+    def test_grab_only_closes_the_descriptor_it_opened(self):
+        keyd = load_keyd()
+        daemon = keyd["KeyDaemon"](keyd["parse_config"](""))
+        opened = []
+        closed = []
+        grabs = []
+
+        def open_device(path, flags):
+            opened.append(path)
+            return 40 + len(opened)
+
+        def ioctl(fd, request, argument):
+            grabs.append((fd, request, argument))
+            if fd == 42:
+                raise OSError(16, "Device or resource busy")
+
+        with mock.patch.object(keyd["os"], "open", side_effect=open_device), \
+                mock.patch.object(keyd["os"], "close", side_effect=closed.append), \
+                mock.patch.object(keyd["fcntl"], "ioctl", side_effect=ioctl), \
+                mock.patch.object(keyd["logging"], "error"):
+            self.assertEqual(daemon._grab(Path("/dev/input/event0"), "first"), 41)
+            self.assertIsNone(daemon._grab(Path("/dev/input/event1"), "second"))
+
+        # A failed grab must never close the descriptor of a healthy device.
+        self.assertEqual(closed, [42])
+        self.assertIn((41, keyd["EVIOCSCLOCKID"],
+                       keyd["struct"].pack("iI", keyd["time"].CLOCK_BOOTTIME, 0)), grabs)
+
+    def test_kernel_timestamps_are_used_as_boottime(self):
+        keyd = load_keyd()
+        daemon = keyd["KeyDaemon"](keyd["parse_config"](""))
+        read_end, write_end = os.pipe()
+        device = keyd["InputDevice"](Path("/dev/input/event0"), "pm8941_pwrkey",
+                                     keyd["KEY_POWER"], read_end)
+        os.write(write_end, keyd["INPUT_EVENT"].pack(
+            1234, 500000, keyd["EV_KEY"], keyd["KEY_POWER"], 1))
+        events = daemon._read(device)
+        os.close(read_end)
+        os.close(write_end)
+        self.assertEqual(events, [(1234.5, keyd["EV_KEY"], keyd["KEY_POWER"], 1)])
+
     def test_closed_descriptor_is_dropped_before_any_read(self):
         keyd = load_keyd()
         daemon = keyd["KeyDaemon"](keyd["parse_config"](""))
