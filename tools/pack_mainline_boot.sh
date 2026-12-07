@@ -26,6 +26,32 @@ grep -Fq 'modprobe.blacklist=mhi_pci_generic' "$work/header"
 cmp "$work/board.dtb" "$work/unpacked/dtb"
 gzip -dc "$work/unpacked/kernel" | cmp "$bundle/Image" -
 cmp "$ramdisk" "$work/unpacked/ramdisk"
+# The kernel walks past a cpio trailer and unpacks any following archive, while
+# `cpio -i` stops at the first one. A second archive could therefore replace a
+# file the readback compares, so require exactly one archive and nothing but
+# padding after its trailer.
+python3 - "$work/unpacked/ramdisk" <<'NEWC'
+import gzip
+import sys
+
+stream = gzip.decompress(open(sys.argv[1], "rb").read())
+offset = 0
+while True:
+    header = stream[offset:offset + 110]
+    if len(header) != 110 or header[:6] != b"070701":
+        sys.exit("ramdisk is not a single newc archive")
+    fields = [int(header[6 + 8 * i:14 + 8 * i], 16) for i in range(13)]
+    name_size, file_size = fields[11], fields[6]
+    name = stream[offset + 110:offset + 110 + name_size - 1]
+    offset += 110 + name_size
+    offset += -offset % 4
+    offset += file_size
+    offset += -offset % 4
+    if name == b"TRAILER!!!":
+        break
+if offset > len(stream) or any(stream[offset:]):
+    sys.exit("ramdisk carries data after the cpio trailer")
+NEWC
 python3 "$root/tools/validate_board_boot.py" --dtb "$work/unpacked/dtb" --dtbo "$dtbo" --require-dtbo
 
 read_cpio() { gzip -dc "$work/unpacked/ramdisk" | cpio --quiet -i --to-stdout "$1"; }

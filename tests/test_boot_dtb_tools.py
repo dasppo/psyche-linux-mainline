@@ -502,6 +502,24 @@ class PackBoot(DtcFixture):
                     self.assertEqual((unpacked / "dtb").read_bytes(), self.base)
                 self.assertFalse(list(self.output.glob(".pack.*")))
 
+    def test_second_archive_is_rejected_before_publication(self):
+        # cpio -i in the readback stops at the first trailer; the kernel does
+        # not, so an appended archive could replace the init just compared.
+        extra = self.directory / "extra"
+        extra.mkdir()
+        (extra / "init").write_bytes(b"#!/bin/sh\nexit 0\n")
+        archive = subprocess.run(
+            ["cpio", "--null", "-o", "-H", "newc", "--owner=0:0"], cwd=extra,
+            input=b"init\0", capture_output=True, timeout=5,
+        )
+        self.assertEqual(archive.returncode, 0, archive.stderr)
+        self.ramdisk = gzip.compress(gzip.decompress(self.ramdisk) + archive.stdout, mtime=0)
+        (self.output / "psyche-initramfs.cpio.gz").write_bytes(self.ramdisk)
+        result = self.pack(False, self.container(self.dtb("/dts-v1/; / {};")))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("data after the cpio trailer", result.stderr)
+        self.assertFalse(self.boot.exists())
+
     def test_invalid_dtbo_never_publishes_a_boot_image(self):
         for overlay in (b"x", self.container(self.dtb("/dts-v1/; / {};"))):
             with self.subTest(size=len(overlay)):
