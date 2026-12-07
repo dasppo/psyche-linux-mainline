@@ -167,6 +167,62 @@ class RemoteDesktopContract(unittest.TestCase):
                     process.kill()
                     process.wait(timeout=15)
 
+    def test_restart_loop_keeps_the_log_bounded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            stubs = base / "stubs"
+            stubs.mkdir()
+            (stubs / "winpr-hash3").write_text(
+                "#!/bin/sh\nprintf 'user:::sam\n'\n")
+            (stubs / "gdbus").write_text("#!/bin/sh\nexit 0\n")
+            (stubs / "krdpserver").write_text(
+                "#!/bin/sh\n"
+                "printf 'iteration\\n' >> \"$PSYCHE_KRDP_TEST_COUNT\"\n"
+                "i=0\n"
+                "while [ \"$i\" -lt 200 ]; do\n"
+                "  printf '%s\\n' '0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000'\n"
+                "  i=$((i + 1))\n"
+                "done\n"
+                "exit 1\n")
+            for name in ("winpr-hash3", "gdbus", "krdpserver"):
+                (stubs / name).chmod(0o755)
+            script = base / "server"
+            script.write_text(SERVER.read_text().replace(
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "PATH=" + str(stubs) + ":/usr/bin:/bin", 1))
+            script.chmod(0o755)
+            home = base / "home"
+            home.mkdir()
+            certificate = base / "certificate"
+            certificate.mkdir()
+            (certificate / "krdp.crt").write_text("test certificate\n")
+            (certificate / "krdp.key").write_text("test key\n")
+            count = base / "iterations"
+            environment = dict(
+                os.environ,
+                HOME=str(home),
+                XDG_CONFIG_HOME=str(base / "config"),
+                XDG_STATE_HOME=str(base / "state"),
+                PSYCHE_KRDP_CERT_DIR=str(certificate),
+                PSYCHE_KRDP_LOG_LIMIT="2000",
+                PSYCHE_KRDP_TEST_COUNT=str(count))
+            log = base / "state" / "psyche-krdp" / "server.log"
+            process = subprocess.Popen([str(script)], env=environment,
+                                       stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+            try:
+                self.assertTrue(wait_for(lambda: count.exists() and
+                                         len(count.read_text().splitlines()) >= 2),
+                                "the server did not restart after a failure")
+                self.assertGreater(log.stat().st_size, 20000)
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=15), 0)
+                self.assertLess(log.stat().st_size, 24000)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=15)
+
     def test_offline_assembly_prepares_the_schema_cache_before_preflight_returns(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         compile_step = 'glib-compile-schemas --strict "$schema_dir"'

@@ -12,6 +12,7 @@ certificate_dir=${PSYCHE_KRDP_CERT_DIR:-/etc/psyche-krdp}
 address=${PSYCHE_KRDP_ADDRESS:-0.0.0.0}
 port=${PSYCHE_KRDP_PORT:-3389}
 quality=${PSYCHE_KRDP_QUALITY:-60}
+log_limit=${PSYCHE_KRDP_LOG_LIMIT:-1048576}
 
 username_file=$config_dir/username
 password_file=$config_dir/password
@@ -67,9 +68,15 @@ winpr-hash3 -u "$(cat "$username_file")" -p "$(cat "$password_file")" \
 chmod 0600 "$sam_tmp"
 mv -f -- "$sam_tmp" "$sam_file"
 
-if [ -f "$log_file" ] && [ "$(wc -c < "$log_file")" -gt 1048576 ]; then
-    : > "$log_file"
-fi
+# krdpserver runs inside a restart loop and this script owns its output, so
+# bound the log on every pass; a server that exits immediately would otherwise
+# append two lines every three seconds for as long as the session lives.
+trim_log() {
+    if [ -f "$log_file" ] && [ "$(wc -c < "$log_file")" -gt "$log_limit" ]; then
+        : > "$log_file"
+    fi
+}
+trim_log
 exec 9>"$lock_file"
 flock -n 9 || exit 0
 exec >>"$log_file" 2>&1
@@ -85,6 +92,7 @@ export PSYCHE_KRDP_SAM_FILE
 permission_store=org.freedesktop.impl.portal.PermissionStore
 unset XDG_ACTIVATION_TOKEN XDG_ACTIVATION_TOKEN_FILE
 while :; do
+    trim_log
     printf '%s starting KRDP on %s:%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$address" "$port"
     rc=0
     if gdbus call --session --dest "$permission_store" \
