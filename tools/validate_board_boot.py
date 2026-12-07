@@ -53,9 +53,16 @@ def children_of(tree: "libfdt.Fdt", node: int) -> list[tuple[str, int]]:
 
 
 def u32s(value: bytes | None) -> tuple[int, ...]:
+    """Decode a big-endian cell array, rejecting stray bytes.
+
+    Silently dropping a trailing partial cell used to turn a malformed
+    qcom,board-id into a shorter array that still satisfied the checks.
+    """
     if not value:
         return ()
-    return tuple(v for (v,) in struct.iter_unpack(">I", value[: len(value) // 4 * 4]))
+    if len(value) % 4:
+        raise ValueError(f"{len(value)}-byte cell property is not a whole number of cells")
+    return tuple(v for (v,) in struct.iter_unpack(">I", value))
 
 
 def checked_fdt(data: bytes) -> "libfdt.Fdt":
@@ -123,24 +130,32 @@ def check_dtb(path: Path) -> tuple[bool, bool]:
     print(f"  /chosen     : {'present' if info['chosen'] else 'ABSENT'}")
     print(f"  memory node : {info['memory_nodes'] or 'ABSENT'}")
 
-    if len(info["msm_id"]) >= 2:
-        if (info["msm_id"][0], info["msm_id"][1]) != (EXPECT_MSM_PLATFORM, EXPECT_MSM_SOCREV):
-            print(f"  [WARN] qcom,msm-id does not match the expected SoC "
-                  f"({EXPECT_MSM_PLATFORM:#x} {EXPECT_MSM_SOCREV:#x})")
-    else:
-        print("  [BLOCKER] qcom,msm-id missing or not two cells; "
-              "DeviceTreeCompatible() rejects such a blob")
+    if len(info["msm_id"]) != 2:
+        print("  [BLOCKER] qcom,msm-id is not exactly two cells "
+              f"({len(info['msm_id'])} cells); DeviceTreeCompatible() pairs platform "
+              "and SoC revision and rejects anything else")
+        usable = False
+    elif info["msm_id"] != (EXPECT_MSM_PLATFORM, EXPECT_MSM_SOCREV):
+        print(f"  [BLOCKER] qcom,msm-id "
+              f"{tuple(hex(x) for x in info['msm_id'])} != "
+              f"{tuple(hex(x) for x in (EXPECT_MSM_PLATFORM, EXPECT_MSM_SOCREV))}; "
+              "DeviceTreeCompatible() drops the blob and the bootloader halts")
         usable = False
 
-    if info["board_id"]:
-        if info["board_id"][0] & 0xFF != EXPECT_BOARD_VARIANT:
-            print(f"  [BLOCKER] qcom,board-id variant byte "
-                  f"{info['board_id'][0] & 0xFF:#x} != platform type "
-                  f"{EXPECT_BOARD_VARIANT:#x}; platform_dt_absolute_match() rejects it")
-            usable = False
-    else:
-        print("  [BLOCKER] qcom,board-id missing")
+    if len(info["board_id"]) != 2:
+        print("  [BLOCKER] qcom,board-id is not exactly two cells "
+              f"({len(info['board_id'])} cells); the bootloader compares "
+              "board type and platform type as one pair")
         usable = False
+    elif info["board_id"][0] & 0xFF != EXPECT_BOARD_VARIANT:
+        print(f"  [BLOCKER] qcom,board-id variant byte "
+              f"{info['board_id'][0] & 0xFF:#x} != platform type "
+              f"{EXPECT_BOARD_VARIANT:#x}; platform_dt_absolute_match() rejects it")
+        usable = False
+    elif info["board_id"][0] >> 8:
+        print(f"  [WARN] qcom,board-id board type byte is "
+              f"{(info['board_id'][0] >> 8) & 0xFF:#x}; it must match the SMEM board "
+              "type or the blob is skipped")
 
     if not info["chosen"]:
         print("  [BLOCKER] /chosen missing: UpdateDeviceTree() returns EFI_NOT_FOUND")
@@ -229,7 +244,11 @@ def check_vendor_boot(path: Path) -> None:
         if size < 40 or offset + size > start + dtb_size:
             print(f"  [WARN] malformed FDT at blob {index}")
             return
-        info = describe_dtb_bytes(data[offset:offset + size])
+        try:
+            info = describe_dtb_bytes(data[offset:offset + size])
+        except (libfdt.FdtException, ValueError) as error:
+            print(f"  [WARN] blob {index}: unreadable identifiers: {error}")
+            return
         print(f"    blob {index}: {size} bytes msm-id="
               f"{tuple(hex(x) for x in info['msm_id'])} board-id="
               f"{tuple(hex(x) for x in info['board_id'])} "

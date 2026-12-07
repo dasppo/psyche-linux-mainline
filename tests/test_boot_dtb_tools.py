@@ -322,6 +322,68 @@ class ValidateDtbo(DtcFixture):
         self.assertIn("requires --dtbo", result.stderr)
 
 
+@unittest.skipUnless(DTC and HAS_LIBFDT, "dtc and python libfdt are required")
+class BoardIdentity(DtcFixture):
+    """qcom,msm-id and qcom,board-id decide whether ABL ever reaches the kernel."""
+
+    PARTIAL = [0x00, 0x00, 0x00, 0x30, 0x00, 0x00]
+
+    def board(self, msm_id="<0x164 0x20001>", board_id="<0x30 0>"):
+        path = self.directory / "board.dtb"
+        path.write_bytes(self.dtb(BASE.replace("SYMBOLS", "").replace(
+            "qcom,msm-id = <0x164 0x20001>;", f"qcom,msm-id = {msm_id};").replace(
+            "qcom,board-id = <0x30 0>;", f"qcom,board-id = {board_id};")))
+        return self.run_tool("validate_board_boot.py", "--dtb", path)
+
+    def test_platform_identity_is_accepted(self):
+        result = self.board()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("[BLOCKER]", result.stdout)
+
+    def test_foreign_soc_is_a_blocker(self):
+        for msm_id in ("<0x165 0x20001>", "<0x164 0x20000>"):
+            with self.subTest(msm_id=msm_id):
+                result = self.board(msm_id=msm_id)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("[BLOCKER] qcom,msm-id", result.stdout)
+
+    def test_identifier_cell_counts_must_be_exact(self):
+        for msm_id, board_id in (("<0x164 0x20001 0x0>", "<0x30 0>"),
+                                 ("<0x164 0x20001>", "<0x30 0 0>"),
+                                 ("<0x164>", "<0x30 0>"),
+                                 ("<0x164 0x20001>", "<0x30>")):
+            with self.subTest(msm_id=msm_id, board_id=board_id):
+                result = self.board(msm_id=msm_id, board_id=board_id)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("not exactly two cells", result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_partial_cell_property_is_rejected(self):
+        result = self.board(board_id="[" + " ".join(f"{byte:02x}" for byte in self.PARTIAL) + "]")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("not a whole number of cells", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_vendor_boot_reports_an_unreadable_blob_without_crashing(self):
+        blob = self.dtb("/dts-v1/; / { qcom,msm-id = <0x164 0x20001>; "
+                        "qcom,board-id = [" +
+                        " ".join(f"{byte:02x}" for byte in self.PARTIAL) +
+                        "]; __symbols__ {}; };")
+        page = 4096
+        header = bytearray(page)
+        header[0:8] = b"VNDRBOOT"
+        struct.pack_into("<5I", header, 8, 3, page, 0x10000, 0x20000, 0)
+        struct.pack_into("<I", header, 2096, 2112)
+        struct.pack_into("<I", header, 2100, len(blob))
+        struct.pack_into("<Q", header, 2104, 0x30000)
+        path = self.directory / "vendor_boot.img"
+        path.write_bytes(bytes(header) + blob)
+        result = self.run_tool("validate_board_boot.py", "--vendor-boot", path)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[WARN] blob 0", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+
 PACK_TOOLS = ("bash", "gzip", "cpio", "mkbootimg", "unpack_bootimg")
 
 
