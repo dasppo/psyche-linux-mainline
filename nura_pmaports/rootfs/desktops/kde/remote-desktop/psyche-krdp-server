@@ -13,6 +13,13 @@ address=${PSYCHE_KRDP_ADDRESS:-0.0.0.0}
 port=${PSYCHE_KRDP_PORT:-3389}
 quality=${PSYCHE_KRDP_QUALITY:-60}
 log_limit=${PSYCHE_KRDP_LOG_LIMIT:-1048576}
+stop_grace=${PSYCHE_KRDP_STOP_GRACE:-10}
+# Grace in 0.1 s ticks; anything that is not a plain number of seconds keeps
+# the default instead of turning into an arithmetic error under `set -e`.
+case $stop_grace in
+    ''|*[!0-9]*) stop_ticks=100 ;;
+    *) stop_ticks=$((stop_grace * 10)) ;;
+esac
 
 username_file=$config_dir/username
 password_file=$config_dir/password
@@ -62,7 +69,26 @@ stop() {
     trap '' HUP INT TERM
     if [ -n "$child" ]; then
         kill -TERM "$child" 2>/dev/null || true
+        # krdpserver supervises its own sessions and can ignore TERM. Waiting
+        # for it without a bound would keep this wrapper, and the instance
+        # lock, alive forever while every further stop request is ignored, so
+        # a watchdog polls until the server is reaped and escalates to KILL
+        # once the grace period is over. It exits on its own as soon as the
+        # server goes away, so a cooperative stop does not wait out the grace.
+        (
+            exec 9>&-
+            waited=0
+            while [ "$waited" -lt "$stop_ticks" ] && kill -0 "$child" 2>/dev/null; do
+                sleep 0.1
+                waited=$((waited + 1))
+            done
+            if kill -0 "$child" 2>/dev/null; then
+                kill -KILL "$child" 2>/dev/null || true
+            fi
+        ) &
+        watchdog=$!
         wait "$child" 2>/dev/null || true
+        wait "$watchdog" 2>/dev/null || true
         child=
     fi
     exit 0

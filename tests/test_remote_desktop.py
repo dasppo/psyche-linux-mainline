@@ -38,6 +38,14 @@ def stage_server(base, stubs, extra_env=None):
     return script, environment
 
 
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def wait_for(predicate, timeout=15.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -391,6 +399,48 @@ class RemoteDesktopContract(unittest.TestCase):
                         os.kill(int(pid_file.read_text()), signal.SIGKILL)
                     except (ProcessLookupError, ValueError):
                         pass
+
+    def test_stop_is_bounded_when_the_server_ignores_term(self):
+        # krdpserver can ignore TERM; the wrapper must still exit, or the
+        # session keeps a desktop sharing process and a held instance lock.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            stubs = base / "stubs"
+            stubs.mkdir()
+            pid_file = base / "child.pid"
+            (stubs / "winpr-hash3").write_text(
+                "#!/bin/sh\nprintf 'user:::sam\\n'\n")
+            (stubs / "gdbus").write_text("#!/bin/sh\nexit 0\n")
+            (stubs / "krdpserver").write_text(
+                "#!/bin/sh\n"
+                "trap '' TERM\n"
+                "printf '%s' \"$$\" > \"$PSYCHE_KRDP_TEST_PID\"\n"
+                "while :; do sleep 1; done\n")
+            for name in ("winpr-hash3", "gdbus", "krdpserver"):
+                (stubs / name).chmod(0o755)
+            script, environment = stage_server(
+                base, stubs, {"PSYCHE_KRDP_STOP_GRACE": "1",
+                              "PSYCHE_KRDP_TEST_PID": str(pid_file)})
+            process = subprocess.Popen([str(script)], env=environment,
+                                       stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+            pid = None
+            try:
+                self.assertTrue(wait_for(lambda: pid_file.exists() and
+                                         pid_file.read_text().strip() != ""),
+                                "the server never started")
+                pid = int(pid_file.read_text())
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=15), 0,
+                                 "the wrapper blocked on a server that ignores TERM")
+                self.assertTrue(wait_for(lambda: not _alive(pid), timeout=10),
+                                "the server survived the stop request")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=15)
+                if pid is not None and _alive(pid):
+                    os.kill(pid, signal.SIGKILL)
 
 
 if __name__ == "__main__":
