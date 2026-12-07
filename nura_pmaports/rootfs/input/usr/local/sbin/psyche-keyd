@@ -968,6 +968,24 @@ class KeyDaemon:
         else:
             self._volume_event(code, value, now)
 
+    def _power_input_pending(self) -> bool:
+        """Report input already waiting on a power device.
+
+        A volume command can block the loop past the long-press threshold while
+        the matching power release sits unread in the kernel queue. Firing the
+        timer then relabels a short press as long and runs the poweroff command.
+        """
+        for device in self.devices.values():
+            if device.role != KEY_POWER:
+                continue
+            try:
+                poller = select.poll()
+                poller.register(device.fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+                return bool(poller.poll(0))
+            except OSError:
+                return False
+        return False
+
     def _run_timers(self, now: float) -> None:
         expired = self.mode_gesture.expire(now)
         if expired == "volume":
@@ -977,7 +995,10 @@ class KeyDaemon:
             logging.info("mode switch power confirmation window expired")
         if (self.power_started is not None and not self.power_long_sent and
                 now - self.power_started >= self.threshold):
-            self._long_power()
+            # Defer to the queued event: its kernel timestamp is the real hold
+            # time, so a blocked command cannot manufacture a long press.
+            if not self._power_input_pending():
+                self._long_power()
         for code, deadline in list(self.volume_repeat_at.items()):
             if now >= deadline:
                 direction = 1 if code == KEY_VOLUMEUP else -1

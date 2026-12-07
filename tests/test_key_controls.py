@@ -291,6 +291,58 @@ class HardwareKeyContract(unittest.TestCase):
         os.close(write_end)
         self.assertEqual(actions, ["/run/long", "display"])
 
+    def test_queued_power_release_blocks_the_long_press_timer(self):
+        keyd = load_keyd()
+        daemon = keyd["KeyDaemon"](keyd["parse_config"](
+            "power_long_command=/run/long\n"))
+        actions = []
+        keyd["run_command"] = lambda line, **kwargs: actions.append(line) or True
+        keyd["toggle_display"] = lambda config, backlight=None: actions.append("display")
+        power_read, power_write = os.pipe()
+        power = keyd["InputDevice"](Path("/dev/input/event0"), "pm8941_pwrkey",
+                                    keyd["KEY_POWER"], power_read)
+        volume_read, volume_write = os.pipe()
+        volume = keyd["InputDevice"](Path("/dev/input/event1"), "GPIO Buttons",
+                                     keyd["KEY_VOLUMEUP"], volume_read)
+        daemon.devices[power.path] = power
+        daemon.devices[volume.path] = volume
+        calls = []
+
+        def adjust(direction):
+            # A blocking PipeWire call: the power release reaches the kernel
+            # queue during it, after the threshold has already passed.
+            calls.append(direction)
+            if len(calls) == 1:
+                os.write(power_write, keyd["INPUT_EVENT"].pack(
+                    0, 300000, keyd["EV_KEY"], keyd["KEY_POWER"], 0))
+            return True
+
+        daemon.volume.adjust = adjust
+
+        os.write(power_write, keyd["INPUT_EVENT"].pack(
+            0, 0, keyd["EV_KEY"], keyd["KEY_POWER"], 1))
+        for item in daemon._read(power):
+            daemon._handle(power, item)
+        os.write(volume_write, keyd["INPUT_EVENT"].pack(
+            0, 0, keyd["EV_KEY"], keyd["KEY_VOLUMEUP"], 1))
+        for item in daemon._read(volume):
+            daemon._handle(volume, item)
+        daemon.volume_repeat_at.clear()
+
+        # 2.5 s of wall clock with a 2.0 s threshold, yet the release is queued.
+        daemon._run_timers(2.5)
+        self.assertEqual(actions, [])
+        self.assertFalse(daemon.power_long_sent)
+        self.assertEqual(calls, [1])
+
+        for item in daemon._read(power):
+            daemon._handle(power, item)
+        os.close(power_read)
+        os.close(power_write)
+        os.close(volume_read)
+        os.close(volume_write)
+        self.assertEqual(actions, ["display"])
+
     def test_syn_dropped_forgets_a_press_in_progress(self):
         keyd = load_keyd()
         daemon = keyd["KeyDaemon"](keyd["parse_config"](""))
