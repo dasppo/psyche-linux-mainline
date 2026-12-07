@@ -61,6 +61,26 @@ def load_json(path):
     return json.loads(path.read_text())
 
 
+def plain_name(path):
+    name = path.name
+    require(name and name not in (".", ".."), f"Artifact has no usable file name: {path}")
+    return name
+
+
+def sibling(path, output, label):
+    """The manifest records names, and verify() resolves them next to itself."""
+    require(path.parent == output.parent,
+            f"{label} must be stored next to the manifest: {path.parent}")
+    return plain_name(path)
+
+
+def artifact_path(base, name, label):
+    require(isinstance(name, str) and name, f"Missing {label} file name")
+    require(Path(name).name == name and name not in (".", ".."),
+            f"{label} file name must be a plain name: {name}")
+    return base / name
+
+
 def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id, output):
     require(bundle.is_dir(), f"Missing kernel bundle: {bundle}")
     bundle_id = verify_manifest(bundle)
@@ -75,6 +95,11 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
     require(release, "Kernel release must not be empty")
     desktop = load_json(desktop_profile)
     require(desktop.get("schema") == SCHEMA and desktop.get("desktop"), "Invalid desktop profile")
+    boot_name = sibling(boot, output, "Boot image")
+    rootfs_name = sibling(rootfs, output, "Rootfs image")
+    profile_name = sibling(desktop_profile, output, "Desktop profile")
+    require(len({boot_name, rootfs_name, profile_name}) == 3,
+            "Boot image, rootfs image and desktop profile must have distinct names")
     manifest = {
         "schema": SCHEMA,
         "device": DEVICE,
@@ -88,7 +113,7 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
             "dtb_sha256": file_digest(bundle / DTB),
         },
         "boot": {
-            "file": boot.name,
+            "file": boot_name,
             "sha256": file_digest(boot),
             "initramfs_source_id": source_id(INITRAMFS_SOURCES),
             "packer_source_id": source_id(PACKER_SOURCES),
@@ -96,14 +121,14 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
         },
         "rootfs": {
             "distro": "alpine-nura",
-            "file": rootfs.name,
+            "file": rootfs_name,
             "desktop": desktop["desktop"],
             "userspace_commit": userspace_commit.strip() or None,
             "userspace_source_id": userspace_id.strip(),
             "image_sha256": file_digest(rootfs),
             "module_abi": release,
             "desktop_profile_sha256": file_digest(desktop_profile),
-            "desktop_profile_file": desktop_profile.name,
+            "desktop_profile_file": profile_name,
         },
     }
     output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -126,9 +151,11 @@ def verify(manifest_path, bundle=None):
             "Invalid userspace commit")
     require(boot["cmdline"] == canonical_cmdline(), "Boot cmdline differs from the canonical file")
 
-    boot_path = base / boot["file"]
-    rootfs_path = base / rootfs["file"]
-    profile_path = base / rootfs["desktop_profile_file"]
+    boot_path = artifact_path(base, boot["file"], "Boot image")
+    rootfs_path = artifact_path(base, rootfs["file"], "Rootfs image")
+    profile_path = artifact_path(base, rootfs["desktop_profile_file"], "Desktop profile")
+    require(len({boot_path.name, rootfs_path.name, profile_path.name}) == 3,
+            "Boot image, rootfs image and desktop profile must have distinct names")
     require(file_digest(boot_path) == boot["sha256"], "Boot image hash mismatch")
     require(file_digest(rootfs_path) == rootfs["image_sha256"], "Rootfs image hash mismatch")
     require(file_digest(profile_path) == rootfs["desktop_profile_sha256"],

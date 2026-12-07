@@ -53,6 +53,45 @@ class ReleaseManifest(unittest.TestCase):
         self.assertEqual(manifest["kernel"]["bundle_id"],
                          release_manifest.file_digest(self.bundle / "SHA256SUMS"))
 
+    def test_create_rejects_an_artifact_outside_the_manifest_directory(self):
+        nested = self.base / "artifacts"
+        nested.mkdir()
+        boot = nested / self.boot.name
+        boot.write_bytes(self.boot.read_bytes())
+        with self.assertRaisesRegex(ValueError, "must be stored next to the manifest"):
+            release_manifest.create(
+                self.bundle, boot, self.rootfs, self.profile,
+                "2" * 40, "userspace-source-id", self.output)
+
+    def test_create_rejects_artifacts_that_would_share_a_name(self):
+        rootfs = self.base / self.boot.name
+        rootfs.write_bytes(self.rootfs.read_bytes())
+        with self.assertRaisesRegex(ValueError, "must have distinct names"):
+            release_manifest.create(
+                self.bundle, self.boot, rootfs, self.profile,
+                "2" * 40, "userspace-source-id", self.output)
+
+    def test_verify_rejects_a_manifest_that_points_outside_its_directory(self):
+        manifest = release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output)
+        outside = self.base.parent / self.boot.name
+        outside.write_bytes(self.boot.read_bytes())
+        self.addCleanup(outside.unlink)
+        manifest["boot"]["file"] = f"../{self.boot.name}"
+        self.output.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "must be a plain name"):
+            release_manifest.verify(self.output, self.bundle)
+
+    def test_verify_rejects_a_manifest_with_duplicate_artifact_names(self):
+        manifest = release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output)
+        manifest["rootfs"]["file"] = self.boot.name
+        self.output.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "must have distinct names"):
+            release_manifest.verify(self.output, self.bundle)
+
     def test_verify_rejects_tampered_rootfs(self):
         release_manifest.create(
             self.bundle, self.boot, self.rootfs, self.profile,
