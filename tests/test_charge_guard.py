@@ -354,6 +354,98 @@ class ChargeGuardTests(unittest.TestCase):
         self.assertEqual(self.modes_written(), ["inhibit-charge"])
         self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
 
+    def test_failed_mode_read_never_adopts_external_inhibition(self):
+        for malformed in (False, True):
+            for restart in (False, True):
+                with self.subTest(malformed=malformed, restart=restart):
+                    self.guard = self.module.ChargeGuard(self.root, state=self.state)
+                    self.set_mode("inhibit-charge")
+                    self.sample(voltage=4460000)
+                    self.writes.clear()
+                    reads = 0
+
+                    def fail_selected_mode(path, *args, **kwargs):
+                        nonlocal reads
+                        if path == self.control:
+                            reads += 1
+                            if reads == 2:
+                                if malformed:
+                                    return "[auto] [inhibit-charge]\n"
+                                raise OSError(errno.EIO, "simulated mode read failure")
+                        return self.raw_read(path, *args, **kwargs)
+
+                    with patch.object(Path, "read_text", fail_selected_mode):
+                        self.guard.poll()
+                    self.assertEqual(self.guard.requested_inhibition, set())
+                    self.assertFalse(self.state.exists())
+                    if restart:
+                        self.guard = self.module.ChargeGuard(self.root, state=self.state)
+                    self.sample()
+                    self.guard.poll()
+                    self.assertEqual(self.modes_written(), ["inhibit-charge"])
+                    self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+                    self.assertEqual(self.guard.requested_inhibition, set())
+
+    def test_unknown_initial_auto_is_inhibited_without_ownership(self):
+        for malformed in (False, True):
+            for restart in (False, True):
+                with self.subTest(malformed=malformed, restart=restart):
+                    self.guard = self.module.ChargeGuard(self.root, state=self.state)
+                    self.set_mode("auto")
+                    self.sample()
+                    self.writes.clear()
+                    reads = 0
+
+                    def fail_selected_mode(path, *args, **kwargs):
+                        nonlocal reads
+                        if path == self.control:
+                            reads += 1
+                            if reads == 2:
+                                if malformed:
+                                    return "[auto] [inhibit-charge]\n"
+                                raise OSError(errno.EIO, "simulated mode read failure")
+                        return self.raw_read(path, *args, **kwargs)
+
+                    with patch.object(Path, "read_text", fail_selected_mode):
+                        self.guard.poll()
+                    self.assertEqual(self.guard.requested_inhibition, set())
+                    self.assertFalse(self.state.exists())
+                    if restart:
+                        self.guard = self.module.ChargeGuard(self.root, state=self.state)
+                    self.guard.poll()
+                    self.assertEqual(self.modes_written(), ["inhibit-charge"])
+                    self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+                    self.assertEqual(self.guard.requested_inhibition, set())
+
+    def test_failed_mode_read_preserves_existing_ownership(self):
+        for malformed in (False, True):
+            with self.subTest(malformed=malformed):
+                self.guard = self.module.ChargeGuard(self.root, state=self.state)
+                self.set_mode("auto")
+                self.writes.clear()
+                self.sample(voltage=4460000)
+                self.guard.poll()
+                reads = 0
+
+                def fail_selected_mode(path, *args, **kwargs):
+                    nonlocal reads
+                    if path == self.control:
+                        reads += 1
+                        if reads == 2:
+                            if malformed:
+                                return "[auto] [inhibit-charge]\n"
+                            raise OSError(errno.EIO, "simulated mode read failure")
+                    return self.raw_read(path, *args, **kwargs)
+
+                with patch.object(Path, "read_text", fail_selected_mode):
+                    self.guard.poll()
+                self.assertEqual(self.guard.requested_inhibition, {self.control})
+                self.guard = self.module.ChargeGuard(self.root, state=self.state)
+                self.sample()
+                self.guard.poll()
+                self.assertEqual(self.modes_written(), ["inhibit-charge", "inhibit-charge", "auto"])
+                self.assertEqual(self.state.read_text(), "")
+
     def test_ambiguous_charge_state_is_inhibited(self):
         for text in ("auto inhibit-charge", "[auto] [inhibit-charge]"):
             with self.subTest(text=text):

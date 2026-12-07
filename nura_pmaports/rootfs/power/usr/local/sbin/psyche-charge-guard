@@ -207,7 +207,9 @@ class ChargeGuard:
                     # Record the attempt before writing: a write that fails can
                     # still leave the controller inhibited, and forgetting it
                     # here would keep charging disabled for ever.
-                    if control not in self.requested_inhibition:
+                    # Unknown state may already be inhibited by another writer.
+                    # Keep that inhibition unowned while still requesting it.
+                    if current is not None and control not in self.requested_inhibition:
                         self.requested_inhibition.add(control)
                         self._save_state()
                     set_behaviour(control, "inhibit-charge")
