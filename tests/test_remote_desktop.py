@@ -15,6 +15,29 @@ INFO = REMOTE / "psyche-remote-desktop-info"
 AUTOSTART = REMOTE / "psyche-krdp.desktop"
 
 
+def stage_server(base, stubs, extra_env=None):
+    """Copy the server next to a stub PATH and a throwaway configuration."""
+    script = base / "server"
+    script.write_text(SERVER.read_text().replace(
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH=" + str(stubs) + ":/usr/bin:/bin", 1))
+    script.chmod(0o755)
+    home = base / "home"
+    home.mkdir()
+    certificate = base / "certificate"
+    certificate.mkdir()
+    (certificate / "krdp.crt").write_text("test certificate\n")
+    (certificate / "krdp.key").write_text("test key\n")
+    environment = dict(
+        os.environ,
+        HOME=str(home),
+        XDG_CONFIG_HOME=str(base / "config"),
+        XDG_STATE_HOME=str(base / "state"),
+        PSYCHE_KRDP_CERT_DIR=str(certificate))
+    environment.update(extra_env or {})
+    return script, environment
+
+
 def wait_for(predicate, timeout=15.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -214,7 +237,15 @@ class RemoteDesktopContract(unittest.TestCase):
                 self.assertTrue(wait_for(lambda: count.exists() and
                                          len(count.read_text().splitlines()) >= 2),
                                 "the server did not restart after a failure")
-                self.assertGreater(log.stat().st_size, 20000)
+                # The stub writes the whole iteration after announcing it, so
+                # a single sample can land before the output is complete: track
+                # the peak instead of racing the child.
+                peak = 0
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and peak <= 20000:
+                    peak = max(peak, log.stat().st_size)
+                    time.sleep(0.02)
+                self.assertGreater(peak, 20000)
                 process.send_signal(signal.SIGTERM)
                 self.assertEqual(process.wait(timeout=15), 0)
                 self.assertLess(log.stat().st_size, 24000)
@@ -231,6 +262,76 @@ class RemoteDesktopContract(unittest.TestCase):
         self.assertIn('chmod 0644 "$schema_dir/gschemas.compiled"', build)
         audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
         self.assertIn("/usr/share/glib-2.0/schemas/gschemas.compiled", audit)
+
+    def test_unreadable_password_stops_before_the_sam_is_built(self):
+        # `winpr-hash3 -p "$(cat password)"` keeps running when the read fails,
+        # so a permission problem used to produce a SAM for an empty password.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            stubs = base / "stubs"
+            stubs.mkdir()
+            marker = base / "hashed"
+            (stubs / "winpr-hash3").write_text(
+                "#!/bin/sh\nprintf 'ran\\n' >> " + str(marker) + "\nprintf 'user:::sam\\n'\n")
+            (stubs / "gdbus").write_text("#!/bin/sh\nexit 0\n")
+            (stubs / "krdpserver").write_text("#!/bin/sh\nexit 1\n")
+            # `cat` fails only for the password; everything else stays real.
+            (stubs / "cat").write_text(
+                "#!/bin/sh\ncase $1 in\n  */password) exit 1 ;;\nesac\nexec /bin/cat \"$@\"\n")
+            for name in ("winpr-hash3", "gdbus", "krdpserver", "cat"):
+                (stubs / name).chmod(0o755)
+            script, environment = stage_server(base, stubs)
+            result = subprocess.run([str(script)], env=environment,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(marker.exists(), "the SAM was built from an unreadable password")
+            self.assertFalse((base / "config" / "psyche-krdp" / "sam").exists())
+
+    def test_restarted_server_keeps_the_password_the_sam_was_built_from(self):
+        # The SAM is generated once; re-reading the file on every restart would
+        # hand the next server a password that SAM was never generated from.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            stubs = base / "stubs"
+            stubs.mkdir()
+            passwords = base / "passwords"
+            (stubs / "winpr-hash3").write_text(
+                "#!/bin/sh\nprintf 'user:::sam\\n'\n")
+            (stubs / "gdbus").write_text("#!/bin/sh\nexit 0\n")
+            (stubs / "krdpserver").write_text(
+                "#!/bin/sh\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = --password ]; then printf '%s\\n' \"$2\" >> " + str(passwords) + "; fi\n"
+                "  shift\n"
+                "done\n"
+                "exit 1\n")
+            for name in ("winpr-hash3", "gdbus", "krdpserver"):
+                (stubs / name).chmod(0o755)
+            script, environment = stage_server(base, stubs)
+            config = base / "config" / "psyche-krdp"
+            config.mkdir(parents=True)
+            (config / "username").write_text("psyche-remote\n")
+            (config / "password").write_text("first-secret\n")
+            process = subprocess.Popen([str(script)], env=environment,
+                                       stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+            try:
+                self.assertTrue(wait_for(lambda: passwords.exists() and
+                                         len(passwords.read_text().split()) >= 1),
+                                "the server never started")
+                (config / "password").write_text("second-secret\n")
+                self.assertTrue(wait_for(lambda: len(passwords.read_text().split()) >= 2,
+                                         timeout=20),
+                                "the server did not restart")
+            finally:
+                process.send_signal(signal.SIGTERM)
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=15)
+            used = passwords.read_text().split()
+            self.assertEqual(used[:2], ["first-secret", "first-secret"])
 
 
 if __name__ == "__main__":

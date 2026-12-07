@@ -63,8 +63,18 @@ stop() {
 }
 trap cleanup EXIT
 trap stop HUP INT TERM
-winpr-hash3 -u "$(cat "$username_file")" -p "$(cat "$password_file")" \
-    -f sam -v 1 > "$sam_tmp"
+# Read the credentials once into shell variables. A `cat` inside a command
+# substitution cannot fail the command that contains it, so an unreadable
+# password file would quietly build a SAM for an empty password, and every
+# restart would re-read the file, giving the next server a password the SAM on
+# disk was never generated from.
+rdp_user=$(cat "$username_file")
+rdp_secret=$(cat "$password_file")
+if [ -z "$rdp_user" ] || [ -z "$rdp_secret" ]; then
+    printf 'KRDP credentials in %s are empty\n' "$config_dir" >&2
+    exit 1
+fi
+winpr-hash3 -u "$rdp_user" -p "$rdp_secret" -f sam -v 1 > "$sam_tmp"
 chmod 0600 "$sam_tmp"
 mv -f -- "$sam_tmp" "$sam_file"
 
@@ -81,7 +91,6 @@ exec 9>"$lock_file"
 flock -n 9 || exit 0
 exec >>"$log_file" 2>&1
 
-rdp_user=$(cat "$username_file")
 rdp_compat_shim=/usr/local/lib/psyche-krdp/rdp-compat.so
 if [ -r "$rdp_compat_shim" ]; then
     LD_PRELOAD=$rdp_compat_shim
@@ -101,7 +110,7 @@ while :; do
         kde-authorized true remote-desktop org.kde.krdp-server "['yes']" >/dev/null; then
         krdpserver --address "$address" --port "$port" \
             --desktopfile org.kde.krdp-server \
-            --username "$rdp_user" --password "$(cat "$password_file")" \
+            --username "$rdp_user" --password "$rdp_secret" \
             --certificate "$certificate_file" --certificate-key "$certificate_key_file" \
             --quality "$quality" &
         child=$!
