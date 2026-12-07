@@ -232,13 +232,17 @@ conf="$rootfs/etc/conf.d/$desktop_service"
 touch "$conf"
 grep -q '^rc_need=' "$conf" || printf 'rc_need="elogind"\n' >> "$conf"
 
+# apk --no-scripts skips GLib's trigger. Every GTK-based profile resolves
+# GSettings through the compiled cache, and the KDE portal reads it during
+# D-Bus activation, so compile it for whichever profile ships schema XML.
+schema_dir="$rootfs/usr/share/glib-2.0/schemas"
+if compgen -G "$schema_dir/*.gschema.xml" >/dev/null; then
+    glib-compile-schemas --strict "$schema_dir"
+    chmod 0644 "$schema_dir/gschemas.compiled"
+fi
+
 case "$desktop_display_manager" in
     sddm)
-        # apk --no-scripts skips GLib's trigger. The portal reads this cache
-        # during D-Bus activation in the Plasma user's session.
-        schema_dir="$rootfs/usr/share/glib-2.0/schemas"
-        glib-compile-schemas --strict "$schema_dir"
-        chmod 0644 "$schema_dir/gschemas.compiled"
         # kde and plasma-mobile run the same plasma-workspace/KWin session; the
         # session file only selects the shell startplasma-wayland loads. Both
         # profiles therefore share these verified KWin, PowerDevil,
@@ -338,7 +342,8 @@ if [[ -n $libcamera_overlay ]]; then
     # Drop stock IPA modules whose signing key differs from the overlaid libcamera.
     rm -f -- "$rootfs"/usr/lib/libcamera/ipa/ipa*.so*
     # A process substitution would hide a failed find and install nothing.
-    listing=$(mktemp)
+    # Keep the listing under $work so the EXIT trap removes it on any failure.
+    listing="$work/libcamera-overlay.list"
     if ! find "$libcamera_overlay/usr" -type f -print0 > "$listing"; then
         printf '[FAIL] Cannot list the libcamera overlay: %s\n' "$libcamera_overlay/usr" >&2
         exit 1

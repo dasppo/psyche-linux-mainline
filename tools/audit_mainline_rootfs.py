@@ -221,6 +221,10 @@ def audit(image, bundle, hardware):
     require(f"service={expected_manifest['service']}" in desktop_config, "Desktop service mismatch")
     require(expected_manifest["service"] in names("/etc/runlevels/default"), "Desktop display manager is not enabled")
     require(expected_manifest["service"] in names("/etc/init.d"), "Desktop display manager init script is missing")
+    schema_cache = "/usr/share/glib-2.0/schemas/gschemas.compiled"
+    require(read("cat", schema_cache).startswith(b"GVariant") and
+            re.search(rb"Mode:\s+0644\b", read("stat", schema_cache)),
+            "The desktop needs a readable compiled GSettings cache")
     default_services = names("/etc/runlevels/default")
     require({"polkit", "psyche-sensor-init"} <= default_services,
             "Sensor bootstrap is not enabled before the desktop")
@@ -279,10 +283,6 @@ def audit(image, bundle, hardware):
                 "KDE DSI-1 automatic rotation policy is not Always")
         require({"krdp", "xdg-desktop-portal-kde", "gsettings-desktop-schemas"} <= packages,
                 "KRDP portal packages are missing")
-        schema_cache = "/usr/share/glib-2.0/schemas/gschemas.compiled"
-        require(read("cat", schema_cache).startswith(b"GVariant") and
-                re.search(rb"Mode:\s+0644\b", read("stat", schema_cache)),
-                "The desktop portal needs a readable compiled GSettings cache")
         for path in ("/usr/bin/krdpserver",
                      "/usr/bin/gdbus",
                      "/usr/bin/winpr-hash3",

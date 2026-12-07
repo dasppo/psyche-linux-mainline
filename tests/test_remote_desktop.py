@@ -267,9 +267,14 @@ class RemoteDesktopContract(unittest.TestCase):
         compile_step = 'glib-compile-schemas --strict "$schema_dir"'
         self.assertIn('schema_dir="$rootfs/usr/share/glib-2.0/schemas"', build)
         self.assertLess(build.index(compile_step), build.index("if (( preflight )); then"))
+        # GNOME and Xfce resolve GSettings through the same cache, so the
+        # compile step cannot live inside the SDDM-only branch.
+        self.assertLess(build.index(compile_step), build.index('case "$desktop_display_manager" in'))
         self.assertIn('chmod 0644 "$schema_dir/gschemas.compiled"', build)
         audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
         self.assertIn("/usr/share/glib-2.0/schemas/gschemas.compiled", audit)
+        self.assertLess(audit.index("/usr/share/glib-2.0/schemas/gschemas.compiled"),
+                        audit.index('if expected_manifest["display_manager"] == "sddm":'))
 
     def test_unreadable_password_stops_before_the_sam_is_built(self):
         # `winpr-hash3 -p "$(cat password)"` keeps running when the read fails,
