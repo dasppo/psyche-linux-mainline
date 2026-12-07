@@ -80,7 +80,11 @@ def artifact_path(base, name, label):
     require(isinstance(name, str) and name, f"Missing {label} file name")
     require(Path(name).name == name and name not in (".", ".."),
             f"{label} file name must be a plain name: {name}")
-    return base / name
+    path = base / name
+    # A plain name still lets a symlink point anywhere: file_digest() would then
+    # hash a host file the release directory does not actually contain.
+    require(not path.is_symlink(), f"{label} must not be a symbolic link: {path}")
+    return path
 
 
 def guard_output(output, artifacts):

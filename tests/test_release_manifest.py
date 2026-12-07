@@ -202,5 +202,18 @@ class ReleaseManifest(unittest.TestCase):
                 "2" * 40, "userspace-source-id", self.output)
 
 
+    def test_verify_rejects_a_symlinked_artifact(self):
+        """A plain name is not enough: the link target must live in the release."""
+        release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output)
+        outside = self.base.parent / f"moved-{self.base.name}-{self.boot.name}"
+        outside.write_bytes(self.boot.read_bytes())
+        self.addCleanup(outside.unlink)
+        self.boot.unlink()
+        self.boot.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "must not be a symbolic link"):
+            release_manifest.verify(self.output, self.bundle)
+
 if __name__ == "__main__":
     unittest.main()
