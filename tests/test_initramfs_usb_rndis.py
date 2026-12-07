@@ -140,6 +140,21 @@ class UsbRndisSetup(unittest.TestCase):
         self.assertFalse((self.gadget() / "idVendor").exists())
         self.assertFalse(os.path.lexists(self.gadget() / "configs/c.1/rndis.usb0"))
 
+    def test_reused_interface_is_bound_before_the_setup_reports_success(self):
+        # A bind that failed after registering the net device leaves usb0 and a
+        # matching dev_addr behind while the UDC is still empty; reusing that
+        # interface without binding it left the rescue shell without USB.
+        self.make_function()
+        (self.gadget() / "functions/rndis.usb0/dev_addr").write_text("02:12:42:00:00:01\n")
+        (self.gadget() / "UDC").write_text("")
+        netdev = self.net / "usb0"
+        netdev.mkdir()
+        (netdev / "address").write_text("02:12:42:00:00:01\n")
+        results = self.run_setup()
+        self.assert_all(results, lambda result: self.assertIn("rc0=0", result.stdout))
+        self.assertEqual((self.gadget() / "UDC").read_text().strip(), "a600000.dwc3")
+        self.assertFalse((self.gadget() / "idVendor").exists())
+
     def test_failure_does_not_leave_the_shell_in_the_gadget_directory(self):
         self.make_function()
         (self.gadget() / "functions/rndis.usb0/dev_addr").mkdir()

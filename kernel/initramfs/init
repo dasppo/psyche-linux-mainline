@@ -47,6 +47,15 @@ setup_usb_rndis() {
         fi
     fi
 
+    if [ -n "$iface" ] && [ -z "$(cat "$gadget/UDC" 2>/dev/null)" ]; then
+        # A bind that failed after the net device was registered leaves the
+        # interface and its matching MAC behind with no controller attached, so
+        # reuse must still prove the gadget is bound. Re-binding touches only
+        # the UDC; the function attributes stay locked while refcnt is held.
+        printf '%s\n' "${dev##*/}" > "$gadget/UDC" || return 1
+        [ -n "$(cat "$gadget/UDC")" ] || return 1
+    fi
+
     if [ -z "$iface" ]; then
         mkdir -p "$gadget" || return 1
         # Create the gadget in a subshell: a partial attempt must not leave the
