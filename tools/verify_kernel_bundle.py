@@ -28,6 +28,35 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def vermagic(config, release):
+    """Rebuild the ABI string the kernel stamps into every module.
+
+    include/linux/vermagic.h emits release, SMP, the preemption flavour,
+    mod_unload, modversions and the arch token (asm/vermagic.h: aarch64).
+    Comparing only the release let a module built with a different
+    preemption or modversions setting pass as long as the version matched.
+    """
+    tokens = [release]
+    if config.get("CONFIG_SMP") == "y":
+        tokens.append("SMP")
+    if config.get("CONFIG_PREEMPT_RT") == "y":
+        tokens.append("preempt_rt")
+    elif config.get("CONFIG_PREEMPT_BUILD") == "y":
+        tokens.append("preempt")
+    if config.get("CONFIG_MODULE_UNLOAD") == "y":
+        tokens.append("mod_unload")
+    if config.get("CONFIG_MODVERSIONS") == "y":
+        tokens.append("modversions")
+    tokens.append("aarch64")
+    return " ".join(tokens)
+
+
+def check_module_abi(name, magic, expected):
+    """Reject a module whose full ABI string differs from the bundle config."""
+    if magic != expected:
+        raise ValueError(f"Module ABI mismatch: {name}: {magic!r} != {expected!r}")
+
+
 def digest(content):
     return hashlib.sha256(content).hexdigest()
 
@@ -78,10 +107,11 @@ def audit(bundle, extra_config=None):
     require({path.name for path in base.iterdir()} == {release}, "Expected one installed module release")
     modules = base / release
     require((modules / "modules.dep").stat().st_size > 0, "Missing module dependency index")
+    expected_abi = vermagic(config, release)
     for name in MODULES:
         path = modules / "kernel" / name
-        magic = subprocess.check_output(["modinfo", "-F", "vermagic", path], text=True).split()
-        require(magic and magic[0] == release, f"Module ABI mismatch: {name}")
+        magic = subprocess.check_output(["modinfo", "-F", "vermagic", path], text=True).strip()
+        check_module_abi(name, magic, expected_abi)
     deps = subprocess.check_output(["modinfo", "-F", "depends", modules / "kernel" / F2FS], text=True).strip()
     require(not deps, f"Initramfs F2FS must not require extra modules: {deps}")
     print(f"[PASS] Kernel bundle {release}: compiled Board ABI, {len(MODULES)} module checks, ID {build_id}")

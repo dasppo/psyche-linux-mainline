@@ -53,10 +53,15 @@ needed() { LC_ALL=C readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p
 interpreter() { LC_ALL=C readelf -l "$1" | sed -n 's/.*interpreter: \(.*\)\]/\1/p'; }
 executables=("$staging/bin/busybox" "$staging/sbin/dropbear")
 queue=(ld-linux-aarch64.so.1 libnss_files.so.2)
+# Capture the dependency list before iterating: a `while read` fed by process
+# substitution cannot report that readelf failed, so an unreadable binary
+# would silently contribute no libraries at all.
 for executable in "${executables[@]}"; do
+    needed_libs=$(needed "$executable")
     while IFS= read -r lib; do
+        [[ -n "$lib" ]] || continue
         queue+=("$lib")
-    done < <(needed "$executable")
+    done <<< "$needed_libs"
 done
 for ((i=0; i<${#queue[@]}; i++)); do
     lib=${queue[i]}
@@ -64,9 +69,11 @@ for ((i=0; i<${#queue[@]}; i++)); do
     dest="$staging/usr/lib/aarch64-linux-gnu/$lib"
     [[ -f "$dest" ]] && continue
     install -m 0755 "$gnu_lib/$lib" "$dest"
+    needed_libs=$(needed "$dest")
     while IFS= read -r extra; do
+        [[ -n "$extra" ]] || continue
         queue+=("$extra")
-    done < <(needed "$dest")
+    done <<< "$needed_libs"
 done
 ln -s aarch64-linux-gnu/ld-linux-aarch64.so.1 "$staging/usr/lib/ld-linux-aarch64.so.1"
 
@@ -79,12 +86,14 @@ for executable in "${executables[@]}"; do
         echo "[FAIL] $executable needs ELF interpreter $loader, which is not staged" >&2
         exit 1
     fi
+    needed_libs=$(needed "$executable")
     while IFS= read -r lib; do
+        [[ -n "$lib" ]] || continue
         [[ -e "$staging/usr/lib/aarch64-linux-gnu/$lib" ]] || {
             echo "[FAIL] $executable needs $lib, which is not staged" >&2
             exit 1
         }
-    done < <(needed "$executable")
+    done <<< "$needed_libs"
 done
 install -m 0755 "$root/kernel/initramfs/init" "$staging/init"
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$staging/etc/passwd"
