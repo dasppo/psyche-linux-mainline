@@ -272,8 +272,16 @@ class RemoteDesktopContract(unittest.TestCase):
         self.assertLess(build.index(compile_step), build.index('case "$desktop_display_manager" in'))
         self.assertIn('chmod 0644 "$schema_dir/gschemas.compiled"', build)
         audit = (ROOT / "tools/audit_mainline_rootfs.py").read_text()
-        self.assertIn("/usr/share/glib-2.0/schemas/gschemas.compiled", audit)
-        self.assertLess(audit.index("/usr/share/glib-2.0/schemas/gschemas.compiled"),
+        self.assertIn('schema_dir = "/usr/share/glib-2.0/schemas"', audit)
+        self.assertIn('schema_cache = f"{schema_dir}/gschemas.compiled"', audit)
+        self.assertLess(audit.index('schema_cache = f"{schema_dir}/gschemas.compiled"'),
+                        audit.index('if expected_manifest["display_manager"] == "sddm":'))
+        # The build compiles the cache only for a profile that ships schema XML,
+        # so the read-back must derive the same condition from the image instead
+        # of failing a schema-free profile for a file the build never created.
+        self.assertIn('read("stat", schema_dir, allow_missing=True)', audit)
+        self.assertIn('if any(name.endswith(".gschema.xml") for name in schema_entries):', audit)
+        self.assertLess(audit.index('if any(name.endswith(".gschema.xml") for name in schema_entries):'),
                         audit.index('if expected_manifest["display_manager"] == "sddm":'))
 
     def test_schema_probe_survives_a_bracketed_build_directory(self):

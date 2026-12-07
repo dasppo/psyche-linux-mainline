@@ -221,10 +221,19 @@ def audit(image, bundle, hardware):
     require(f"service={expected_manifest['service']}" in desktop_config, "Desktop service mismatch")
     require(expected_manifest["service"] in names("/etc/runlevels/default"), "Desktop display manager is not enabled")
     require(expected_manifest["service"] in names("/etc/init.d"), "Desktop display manager init script is missing")
-    schema_cache = "/usr/share/glib-2.0/schemas/gschemas.compiled"
-    require(read("cat", schema_cache).startswith(b"GVariant") and
-            re.search(rb"Mode:\s+0644\b", read("stat", schema_cache)),
-            "The desktop needs a readable compiled GSettings cache")
+    # build_mainline_rootfs.sh compiles the cache only when the profile ships
+    # schema XML, so a profile without any XML must not be failed for a file the
+    # build was never asked to create. The check proves presence and readability
+    # only: the gvdb header carries no length field at a fixed offset, so a
+    # truncated cache is not detected here.
+    schema_dir = "/usr/share/glib-2.0/schemas"
+    schema_dir_stat = read("stat", schema_dir, allow_missing=True)
+    schema_entries = names(schema_dir) if schema_dir_stat is not None else set()
+    if any(name.endswith(".gschema.xml") for name in schema_entries):
+        schema_cache = f"{schema_dir}/gschemas.compiled"
+        require(read("cat", schema_cache).startswith(b"GVariant") and
+                re.search(rb"Mode:\s+0644\b", read("stat", schema_cache)),
+                "The desktop needs a readable compiled GSettings cache")
     default_services = names("/etc/runlevels/default")
     require({"polkit", "psyche-sensor-init"} <= default_services,
             "Sensor bootstrap is not enabled before the desktop")
