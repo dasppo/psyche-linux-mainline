@@ -63,10 +63,17 @@ class LibcameraOverlayCopy(unittest.TestCase):
             path.write_bytes(content)
 
     def run_copy(self, path=None):
+        self.work = self.root / "work"
+        self.work.mkdir(exist_ok=True)
+        self.scratch = self.root / "scratch"
+        self.scratch.mkdir(exist_ok=True)
         script = self.root / "copy.sh"
-        script.write_text(copy_snippet())
+        # Model the builder's own trap: $work is deleted however the script exits.
+        script.write_text('work="' + str(self.work) + '"\ntrap \'rm -rf -- "$work"\' EXIT\n'
+                          + copy_snippet())
         environment = {**os.environ, "libcamera_overlay": str(self.overlay),
-                       "rootfs": str(self.rootfs), "PATH": path or os.environ["PATH"]}
+                       "rootfs": str(self.rootfs), "TMPDIR": str(self.scratch),
+                       "PATH": path or os.environ["PATH"]}
         return subprocess.run(["bash", "-euo", "pipefail", str(script)],
                               env=environment, capture_output=True, text=True, check=False)
 
@@ -81,6 +88,16 @@ class LibcameraOverlayCopy(unittest.TestCase):
             (self.rootfs / "usr/lib/libcamera/ipa/ipa_soft_simple.so.sign").stat().st_mode & 0o777,
             0o644)
         self.assertFalse((self.rootfs / "usr/lib/libcamera/ipa/ipa_stock.so").exists())
+
+    def test_failed_copy_leaves_no_listing_behind(self):
+        stub = self.root / "stub"
+        stub.mkdir()
+        (stub / "install").write_text("#!/bin/sh\nexit 1\n")
+        (stub / "install").chmod(0o755)
+        result = self.run_copy(path=f"{stub}:{os.environ['PATH']}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.work.exists())
+        self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_failed_overlay_listing_aborts_instead_of_installing_nothing(self):
         stub = self.root / "stub"
