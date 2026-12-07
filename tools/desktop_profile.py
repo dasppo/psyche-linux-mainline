@@ -3,6 +3,7 @@
 """Validate and describe the supported desktop rootfs profiles."""
 import argparse
 import json
+import os
 import re
 from pathlib import Path
 
@@ -142,6 +143,15 @@ def services(name):
     return _lines(PROFILE_ROOT / name / "services.txt")
 
 
+def write_document(output, document):
+    """Write the document without following a symlink at the output path."""
+    if output.is_symlink():
+        raise ValueError(f"Manifest output must not be a symlink: {output}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(output, flags, 0o644), "w") as file:
+        file.write(document)
+
+
 def manifest(name):
     profile = validate(name)
     return {
@@ -192,7 +202,8 @@ def main():
                 parser.error("manifest requires OUTPUT")
             output = Path(args.argument)
             output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(json.dumps(manifest(args.desktop), indent=2, sort_keys=True) + "\n")
+            write_document(output,
+                           json.dumps(manifest(args.desktop), indent=2, sort_keys=True) + "\n")
             print(output)
     except (OSError, ValueError) as error:
         parser.exit(1, f"[FAIL] {error}\n")

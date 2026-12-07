@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,38 @@ class DesktopProfiles(unittest.TestCase):
                 self.assertIn(manager, manifest["services"])
                 self.assertGreater(int(manifest["rootfs_size"].removesuffix("M")), 2560)
         self.assertIn("plasma-keyboard", desktop_profile.packages("kde"))
+
+    def test_manifest_write_refuses_a_symlinked_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "outside.json"
+            target.write_text("keep\n")
+            link = Path(temporary) / "etc/psyche-desktop-profile.json"
+            link.parent.mkdir()
+            link.symlink_to(target)
+            with self.assertRaises(ValueError):
+                desktop_profile.write_document(link, "clobbered\n")
+            self.assertEqual(target.read_text(), "keep\n")
+
+    def test_manifest_write_replaces_a_regular_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "profile.json"
+            output.write_text("stale\n")
+            desktop_profile.write_document(output, "fresh\n")
+            self.assertEqual(output.read_text(), "fresh\n")
+
+    def test_manifest_cli_fails_on_a_symlinked_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "outside.json"
+            target.write_text("keep\n")
+            link = Path(temporary) / "psyche-desktop-profile.json"
+            link.symlink_to(target)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools/desktop_profile.py"),
+                 "manifest", "kde", str(link)],
+                capture_output=True, text=True, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must not be a symlink", result.stderr)
+            self.assertEqual(target.read_text(), "keep\n")
 
     def test_manifest_is_deterministic_json(self):
         with tempfile.TemporaryDirectory() as temporary:

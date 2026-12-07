@@ -43,6 +43,19 @@ else
 fi
 
 require_file() { [[ -s "$1" ]] || { printf '[FAIL] Missing input: %s\n' "$1" >&2; exit 1; }; }
+# Refuse a staging destination whose real parent is outside the staging tree,
+# for example when a tarball or overlay entry is a symlink to a host directory.
+stage_inside() {
+    python3 - "$rootfs" "$1" <<'PYSTAGE'
+import os
+import sys
+
+root = os.path.realpath(sys.argv[1])
+parent = os.path.realpath(os.path.dirname(sys.argv[2]))
+if os.path.commonpath([root, parent]) != root:
+    sys.exit(f"Staging path escapes {root}: {sys.argv[2]}")
+PYSTAGE
+}
 require_file "$authorized_keys"
 require_file "$minirootfs_tgz"
 require_file "$slpi_ssc_apk"
@@ -134,6 +147,7 @@ mkdir -p "$rootfs"/vendor/etc "$rootfs"/mnt/vendor/persist
 chmod 1777 "$rootfs/tmp"
 chmod 0755 "$rootfs/var/empty"
 
+stage_inside "$rootfs/etc/resolv.conf"
 rm -f -- "$rootfs/etc/resolv.conf"
 printf '# Managed by NetworkManager at runtime.\n' > "$rootfs/etc/resolv.conf"
 install -m 0644 "$overlays/apk-repositories" "$rootfs/etc/apk/repositories"
@@ -187,6 +201,7 @@ configure_slpi_userspace "$rootfs" "$overlays/slpi"
 
 # Record the selected desktop and configure an autologin session. The display
 # manager owns seat allocation and the session's lifecycle.
+stage_inside "$rootfs/etc/psyche-desktop-profile.json"
 python3 "$root/tools/desktop_profile.py" manifest "$desktop" \
     "$rootfs/etc/psyche-desktop-profile.json" >/dev/null
 cat > "$rootfs/etc/psyche-desktop.conf" <<DESKTOPCONF
@@ -196,6 +211,7 @@ display_manager=$desktop_display_manager
 service=$desktop_service
 DESKTOPCONF
 install -d -m 0755 "$rootfs/etc/conf.d"
+stage_inside "$rootfs/etc/conf.d/$desktop_service"
 conf="$rootfs/etc/conf.d/$desktop_service"
 touch "$conf"
 grep -q '^rc_need=' "$conf" || printf 'rc_need="elogind"\n' >> "$conf"
@@ -373,6 +389,7 @@ install -D -m 0644 "$root/nura_pmaports/audio/52-psyche-speaker-format.conf" \
 
 # Point FastRPC at the board's writable sensor registry.
 install -d -m 0755 "$rootfs/etc/conf.d"
+stage_inside "$rootfs/etc/conf.d/hexagonrpcd-sdsp"
 cat > "$rootfs/etc/conf.d/hexagonrpcd-sdsp" <<'HEXCONF'
 hexagonrpcd_fw_dir="/usr/share/qcom/sm8250/xiaomi/psyche"
 HEXCONF
