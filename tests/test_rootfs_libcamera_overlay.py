@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Exercise the libcamera overlay checks used by the rootfs build and audit."""
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,65 @@ def overlay_snippet():
     marker = "<<'PYLIBCAM'\n"
     start = text.index(marker) + len(marker)
     return text[start:text.index("\nPYLIBCAM\n", start) + 1]
+
+
+def copy_snippet():
+    """Return the overlay copy loop embedded in the rootfs build script."""
+    text = BUILD.read_text()
+    start = text.index("if [[ -n $libcamera_overlay ]]; then\n    # Drop stock IPA modules")
+    return text[start:text.index("\nfi\n", start) + len("\nfi\n")]
+
+
+class LibcameraOverlayCopy(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.overlay = self.root / "overlay"
+        self.rootfs = self.root / "rootfs"
+        ipa = self.rootfs / "usr/lib/libcamera/ipa"
+        ipa.mkdir(parents=True)
+        (ipa / "ipa_stock.so").write_bytes(b"stock")
+        (ipa / "ipa_other.so.sign").write_bytes(b"stock-signature")
+        self.files = {
+            "usr/lib/libcamera.so.0.7.1": AARCH64_ELF,
+            "usr/lib/libcamera/ipa/ipa_soft_simple.so": AARCH64_ELF,
+            "usr/lib/libcamera/ipa/ipa_soft_simple.so.sign": b"signature\n",
+        }
+        for rel, content in self.files.items():
+            path = self.overlay / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+    def run_copy(self, path=None):
+        script = self.root / "copy.sh"
+        script.write_text(copy_snippet())
+        environment = {**os.environ, "libcamera_overlay": str(self.overlay),
+                       "rootfs": str(self.rootfs), "PATH": path or os.environ["PATH"]}
+        return subprocess.run(["bash", "-euo", "pipefail", str(script)],
+                              env=environment, capture_output=True, text=True, check=False)
+
+    def test_copies_overlay_files_with_signature_permissions(self):
+        result = self.run_copy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for rel, content in self.files.items():
+            staged = self.rootfs / rel
+            self.assertEqual(staged.read_bytes(), content)
+        self.assertEqual((self.rootfs / "usr/lib/libcamera.so.0.7.1").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(
+            (self.rootfs / "usr/lib/libcamera/ipa/ipa_soft_simple.so.sign").stat().st_mode & 0o777,
+            0o644)
+        self.assertFalse((self.rootfs / "usr/lib/libcamera/ipa/ipa_stock.so").exists())
+
+    def test_failed_overlay_listing_aborts_instead_of_installing_nothing(self):
+        stub = self.root / "stub"
+        stub.mkdir()
+        (stub / "find").write_text("#!/bin/sh\nexit 1\n")
+        (stub / "find").chmod(0o755)
+        result = self.run_copy(path=f"{stub}:{os.environ['PATH']}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot list the libcamera overlay", result.stderr)
+        self.assertFalse((self.rootfs / "usr/lib/libcamera.so.0.7.1").exists())
 
 
 class LibcameraOverlaySnippet(unittest.TestCase):

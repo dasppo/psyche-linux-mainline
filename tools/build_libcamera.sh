@@ -60,11 +60,16 @@ meson compile -C "$work/meson"
 DESTDIR="$work/stage" meson install --no-rebuild -C "$work/meson"
 
 # Strip ELF binaries before signing IPAs so signatures match final bytes on disk.
+staged=$(mktemp)
+if ! find "$work/stage/usr" -type f -print0 > "$staged"; then
+    fail "Cannot list the staged tree: $work/stage/usr"
+fi
 while IFS= read -r -d '' file; do
     if python3 -c 'import sys; sys.exit(0 if open(sys.argv[1], "rb").read(4) == b"\x7fELF" else 1)' "$file"; then
         "$strip_bin" "$file"
     fi
-done < <(find "$work/stage/usr" -type f -print0)
+done < "$staged"
+rm -f -- "$staged"
 
 ipa_key=$(find "$work/meson" -type f -name '*ipa-priv-key.pem' | head -n 1)
 [[ -n $ipa_key && -s $ipa_key ]] || fail 'Missing IPA signing key in meson build.'
@@ -95,10 +100,15 @@ for rel in "${runtime_paths[@]}"; do
     install -D -m "$([[ $rel == *.sign ]] && echo 0644 || echo 0755)" "$src" "$overlay/$rel"
 done
 if [[ -d "$work/stage/usr/libexec/libcamera" ]]; then
+    libexec=$(mktemp)
+    if ! find "$work/stage/usr/libexec/libcamera" -type f -print0 > "$libexec"; then
+        fail "Cannot list the staged libcamera helpers: $work/stage/usr/libexec/libcamera"
+    fi
     while IFS= read -r -d '' file; do
         rel=${file#"$work/stage/"}
         [[ -e "$overlay/$rel" ]] || install -D -m 0755 "$file" "$overlay/$rel"
-    done < <(find "$work/stage/usr/libexec/libcamera" -type f -print0)
+    done < "$libexec"
+    rm -f -- "$libexec"
 fi
 
 python3 - "$overlay" "$work/build-metadata.json" "$compiler_version" "$compiler_target" <<'PY'

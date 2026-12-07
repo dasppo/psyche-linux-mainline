@@ -128,6 +128,19 @@ class LibcameraBuildTests(unittest.TestCase):
             hashlib.sha256((overlay / "usr/lib/libcamera.so.0.7.1").read_bytes()).hexdigest(),
         )
 
+    def test_failed_staged_listing_aborts_the_build(self):
+        stub = self.root / "stub"
+        stub.mkdir()
+        (stub / "find").write_text("#!/bin/sh\nexit 1\n")
+        (stub / "find").chmod(0o755)
+        res = subprocess.run(
+            ["bash", str(SCRIPT), str(self.source), str(self.output)],
+            env={**self.env, "PATH": f"{stub}:{self.env['PATH']}"},
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Cannot list the staged tree", res.stderr)
+
     def test_missing_signing_tool_aborts_before_compilation(self):
         isolated = self.root / "without-signing-tool"
         isolated.mkdir()

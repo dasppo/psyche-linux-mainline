@@ -305,10 +305,17 @@ install -D -m 0755 "$overlays/camera/usr/local/bin/qcam" \
 if [[ -n $libcamera_overlay ]]; then
     # Drop stock IPA modules whose signing key differs from the overlaid libcamera.
     rm -f -- "$rootfs"/usr/lib/libcamera/ipa/ipa*.so*
+    # A process substitution would hide a failed find and install nothing.
+    listing=$(mktemp)
+    if ! find "$libcamera_overlay/usr" -type f -print0 > "$listing"; then
+        printf '[FAIL] Cannot list the libcamera overlay: %s\n' "$libcamera_overlay/usr" >&2
+        exit 1
+    fi
     while IFS= read -r -d '' file; do
         rel=${file#"$libcamera_overlay/"}
         install -D -m "$([[ $rel == *.sign ]] && echo 0644 || echo 0755)" "$file" "$rootfs/$rel"
-    done < <(find "$libcamera_overlay/usr" -type f -print0)
+    done < "$listing"
+    rm -f -- "$listing"
 fi
 if [[ -n $qcam_binary ]]; then
     install -m 0755 "$qcam_binary" "$rootfs/usr/bin/qcam"
