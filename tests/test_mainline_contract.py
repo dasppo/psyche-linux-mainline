@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -163,6 +165,45 @@ class MainlineContract(unittest.TestCase):
         self.assertIn("rdp-compat-shim.c", rootfs)
         for name in ("build_mainline_initramfs", "pack_mainline_boot"):
             self.assertNotIn("CROSS_COMPILE", (ROOT / f"tools/{name}.sh").read_text())
+
+
+class MakeInvocation(unittest.TestCase):
+    """Dry-run the public entry points to pin their argument plumbing."""
+
+    def dry_run(self, target, **variables):
+        env = dict(os.environ)
+        # Recursive make would try to build the kernel; keep the dry run offline.
+        env.pop("MAKEFLAGS", None)
+        command = ["make", "-n", target, "MAKE=:"]
+        command += [f"{name}={value}" for name, value in variables.items()]
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
+                                check=False, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_desktop_defaults_to_kde(self):
+        self.assertIn('DESKTOP="kde" bash tools/assemble_mainline.sh',
+                      self.dry_run("assemble", BUNDLE="/tmp/bundle", ASSEMBLY_OUTPUT="/tmp/out"))
+
+    def test_psyche_desktop_alias_is_honoured(self):
+        self.assertIn('DESKTOP="xfce" bash tools/assemble_mainline.sh',
+                      self.dry_run("assemble", PSYCHE_DESKTOP="xfce",
+                                   BUNDLE="/tmp/bundle", ASSEMBLY_OUTPUT="/tmp/out"))
+        self.assertIn('DESKTOP="gnome" bash tools/assemble_mainline.sh',
+                      self.dry_run("assemble", DESKTOP="gnome", PSYCHE_DESKTOP="xfce",
+                                   BUNDLE="/tmp/bundle", ASSEMBLY_OUTPUT="/tmp/out"))
+
+    def test_relative_build_paths_are_anchored_to_the_checkout(self):
+        output = self.dry_run("kernel-bundle", MAKE=":", KBUILD_OUT="rel/kbuild", BUNDLE="rel/bundle")
+        self.assertIn(f'O="{ROOT}/rel/kbuild"', output)
+        self.assertIn(f'INSTALL_MOD_PATH="{ROOT}/rel/bundle/modules"', output)
+
+    def test_release_verify_only_passes_a_bundle_when_one_is_named(self):
+        self.assertIn('release_manifest.py verify "/tmp/manifest.json"',
+                      self.dry_run("release-verify", MANIFEST="/tmp/manifest.json", BUNDLE=""))
+        self.assertNotIn("--bundle", self.dry_run("release-verify", MANIFEST="/tmp/manifest.json", BUNDLE=""))
+        self.assertIn('release_manifest.py verify "/tmp/manifest.json" --bundle "/tmp/bundle"',
+                      self.dry_run("release-verify", MANIFEST="/tmp/manifest.json", BUNDLE="/tmp/bundle"))
 
 
 class BundleManifest(unittest.TestCase):

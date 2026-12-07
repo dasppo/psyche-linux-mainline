@@ -5,9 +5,14 @@ SHELL := /bin/bash
 SOURCE_CACHE ?= $(CURDIR)/out/sources
 KERNEL_SRC := $(SOURCE_CACHE)/linux-7.2-mainline
 KBUILD_OUT ?= $(CURDIR)/out/mainline-kbuild
+# Kbuild resolves O= against the kernel source tree, so a relative override
+# would write outside this checkout. Normalize before it reaches -C.
+override KBUILD_OUT := $(abspath $(KBUILD_OUT))
 BUNDLE ?= $(CURDIR)/out/psyche-kernel
 ASSEMBLY_OUTPUT ?=
-DESKTOP ?= kde
+# PSYCHE_DESKTOP is the name the assembly scripts read; honour it here too so
+# `PSYCHE_DESKTOP=xfce make assemble` does not silently build the default.
+DESKTOP ?= $(or $(PSYCHE_DESKTOP),kde)
 MANIFEST ?=
 CROSS_COMPILE ?= aarch64-linux-gnu-
 PYTHON ?= python3
@@ -70,7 +75,7 @@ kernel-dtb: kernel-config
 kernel-bundle: kernel-dtb
 	+$(KBUILD) Image modules
 	@mkdir -- "$(BUNDLE)"
-	+$(KBUILD) INSTALL_MOD_PATH="$(BUNDLE)/modules" INSTALL_MOD_STRIP=1 modules_install
+	+$(KBUILD) INSTALL_MOD_PATH="$(abspath $(BUNDLE))/modules" INSTALL_MOD_STRIP=1 modules_install
 	@bash tools/export_kernel_bundle.sh "$(KBUILD_OUT)" "$(BUNDLE)" "$${GITHUB_SHA:-$$(git rev-parse HEAD)}" "$(CROSS_COMPILE)gcc"
 	@if [[ -n "$(EXTRA_FRAGMENT)" ]]; then \
 	  $(PYTHON) tools/verify_kernel_bundle.py --extra-config "$(abspath $(EXTRA_FRAGMENT))" "$(BUNDLE)"; \
@@ -96,8 +101,4 @@ assemble:
 
 release-verify:
 	@test -n "$(MANIFEST)"
-	@if [[ -n "$(BUNDLE)" ]]; then \
-	  $(PYTHON) tools/release_manifest.py verify "$(MANIFEST)" --bundle "$(BUNDLE)"; \
-	else \
-	  $(PYTHON) tools/release_manifest.py verify "$(MANIFEST)"; \
-	fi
+	@$(PYTHON) tools/release_manifest.py verify "$(MANIFEST)"$(if $(BUNDLE), --bundle "$(BUNDLE)")
