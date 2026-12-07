@@ -438,6 +438,46 @@ class ChargeGuardTests(unittest.TestCase):
         self.assertEqual(self.state.read_text(), "")
         self.assertEqual(self.module.read_behaviour(self.control), "auto")
 
+    def test_failed_state_write_is_retried_on_the_next_poll(self):
+        self.sample(voltage=4460000)
+        real_replace = self.module.os.replace
+
+        def failing_replace(source, destination):
+            if destination == self.state:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_replace(source, destination)
+
+        with patch.object(self.module.os, "replace", failing_replace):
+            self.guard.poll()
+        self.assertIn(self.control, self.guard.requested_inhibition)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+
+        self.guard.poll()
+        self.assertEqual(self.state.read_text(), self.control.as_posix() + "\n")
+
+    def test_removed_inhibition_is_persisted_after_a_failed_write(self):
+        self.state.write_text(self.control.as_posix() + "\n")
+        self.set_mode("inhibit-charge")
+        guard = self.module.ChargeGuard(self.root, state=self.state)
+        real_replace = self.module.os.replace
+        failures = []
+
+        def failing_replace(source, destination):
+            if destination == self.state and not failures:
+                failures.append(destination)
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_replace(source, destination)
+
+        with patch.object(self.module.os, "replace", failing_replace):
+            guard.poll()
+        self.assertNotIn(self.control, guard.requested_inhibition)
+        self.assertEqual(self.modes_written(), ["auto"])
+        self.assertEqual(self.state.read_text(), self.control.as_posix() + "\n")
+
+        guard.poll()
+        self.assertEqual(self.state.read_text(), "")
+
     def test_external_force_discharge_is_preserved_on_recovery(self):
         self.sample(voltage=4460000)
         self.guard.poll()

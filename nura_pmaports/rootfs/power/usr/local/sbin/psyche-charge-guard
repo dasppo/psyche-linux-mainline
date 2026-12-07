@@ -114,6 +114,7 @@ class ChargeGuard:
         # starts from "auto" again anyway.
         self.state = state
         self.requested_inhibition = set()
+        self._persisted = set()
         self._load_state()
 
     def _load_state(self):
@@ -125,8 +126,15 @@ class ChargeGuard:
             path = Path(line.strip())
             if line.strip() and path.name == "charge_behaviour":
                 self.requested_inhibition.add(path)
+        self._persisted = set(self.requested_inhibition)
 
     def _save_state(self):
+        """Persist the inhibition set, remembering only what reached the disk.
+
+        A failed write leaves the in-memory set ahead of the state file, so the
+        next poll rewrites it (see _sync_state) instead of silently keeping an
+        inhibition nobody will ever release after a restart.
+        """
         temporary = self.state.with_name(self.state.name + ".tmp")
         try:
             temporary.write_text(
@@ -136,6 +144,12 @@ class ChargeGuard:
             os.replace(temporary, self.state)
         except OSError as error:
             LOG.error("Could not record the charge inhibition state (%s)", error)
+            return
+        self._persisted = set(self.requested_inhibition)
+
+    def _sync_state(self):
+        if self.requested_inhibition != self._persisted:
+            self._save_state()
 
     def _prune_state(self, controls):
         before = set(self.requested_inhibition)
@@ -144,6 +158,7 @@ class ChargeGuard:
             self._save_state()
 
     def poll(self):
+        self._sync_state()
         try:
             supplies = sorted(self.supplies.iterdir())
         except OSError as error:
