@@ -103,6 +103,43 @@ class UsbRndisSetup(unittest.TestCase):
         self.assert_all(results, lambda result: self.assertIn("rc0=0", result.stdout))
         self.assert_all(results, lambda result: self.assertIn("rc1=0", result.stdout))
 
+    def test_interface_of_another_name_is_not_reused(self):
+        # Another gadget can create rndis0 with the same MAC prefix; accepting
+        # any usb*/rndis* name skipped this gadget and left the boot without
+        # USB networking.
+        self.make_function()
+        (self.gadget() / "functions/rndis.usb0/dev_addr").write_text("02:12:42:00:00:01\n")
+        netdev = self.net / "rndis0"
+        netdev.mkdir()
+        (netdev / "address").write_text("02:12:42:00:00:01\n")
+        results = self.run_setup()
+        self.assert_all(results, lambda result: self.assertIn("rc0=0", result.stdout))
+        self.assertTrue((self.gadget() / "configs/c.1/rndis.usb0").is_symlink())
+        self.assertEqual((self.gadget() / "UDC").read_text().strip(), "a600000.dwc3")
+
+    def test_interface_with_another_mac_is_not_reused(self):
+        self.make_function()
+        (self.gadget() / "functions/rndis.usb0/dev_addr").write_text("02:12:42:00:00:01\n")
+        netdev = self.net / "usb0"
+        netdev.mkdir()
+        (netdev / "address").write_text("02:12:42:00:00:99\n")
+        results = self.run_setup()
+        self.assert_all(results, lambda result: self.assertIn("rc0=0", result.stdout))
+        self.assertTrue((self.gadget() / "configs/c.1/rndis.usb0").is_symlink())
+        self.assertEqual((self.gadget() / "UDC").read_text().strip(), "a600000.dwc3")
+
+    def test_interface_of_this_gadget_is_reused(self):
+        self.make_function()
+        (self.gadget() / "functions/rndis.usb0/dev_addr").write_text("02:12:42:00:00:01\n")
+        (self.gadget() / "UDC").write_text("a600000.dwc3\n")
+        netdev = self.net / "usb0"
+        netdev.mkdir()
+        (netdev / "address").write_text("02:12:42:00:00:01\n")
+        results = self.run_setup()
+        self.assert_all(results, lambda result: self.assertIn("rc0=0", result.stdout))
+        self.assertFalse((self.gadget() / "idVendor").exists())
+        self.assertFalse(os.path.lexists(self.gadget() / "configs/c.1/rndis.usb0"))
+
     def test_failure_does_not_leave_the_shell_in_the_gadget_directory(self):
         self.make_function()
         (self.gadget() / "functions/rndis.usb0/dev_addr").mkdir()

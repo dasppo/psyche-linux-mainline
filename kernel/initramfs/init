@@ -25,16 +25,29 @@ setup_usb_rndis() {
         sleep 1
     done
 
+    gadget=/sys/kernel/config/usb_gadget/psyche
     iface=""
-    for net in /sys/class/net/usb* /sys/class/net/rndis*; do
-        if [ -e "$net" ]; then
-            iface=${net##*/}
-            break
+    # Reuse an interface only when this gadget created it. Another usb*/rndis*
+    # name - a second gadget or a driver-created rndis0 - would make the boot
+    # skip its own gadget and lose USB networking, so compare the name and MAC
+    # the gadget attributes report against the live net device.
+    our_ifname=""
+    our_mac=""
+    if [ -e "$gadget/functions/rndis.usb0/ifname" ]; then
+        our_ifname=$(cat "$gadget/functions/rndis.usb0/ifname") || our_ifname=""
+    fi
+    if [ -e "$gadget/functions/rndis.usb0/dev_addr" ]; then
+        our_mac=$(cat "$gadget/functions/rndis.usb0/dev_addr") || our_mac=""
+    fi
+    if [ -n "$our_ifname" ] && [ -n "$our_mac" ] &&
+        [ -e "/sys/class/net/$our_ifname/address" ]; then
+        live_mac=$(cat "/sys/class/net/$our_ifname/address") || live_mac=""
+        if [ "$live_mac" = "$our_mac" ]; then
+            iface=$our_ifname
         fi
-    done
+    fi
 
     if [ -z "$iface" ]; then
-        gadget=/sys/kernel/config/usb_gadget/psyche
         mkdir -p "$gadget" || return 1
         # Create the gadget in a subshell: a partial attempt must not leave the
         # rescue shell in the gadget directory, and a retry must not trip over
