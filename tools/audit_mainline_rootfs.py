@@ -108,6 +108,35 @@ def require_libcamera_ipas(expected_ipas):
             "libcamera overlay does not provide ipa_soft_simple.so")
 
 
+def special_mode_matches(output, mode, owner=None):
+    """Read only unique stat metadata lines, never a symlink's target text."""
+    lines = output.splitlines()
+    headers = [line for line in lines if line.startswith(b"Inode:")]
+    owners = [line for line in lines if line.startswith(b"User:")]
+    if len(headers) != 1 or not lines or headers[0] != lines[0] or len(owners) != 1:
+        return False
+    # debugfs 1.47 prints 04755/02755; older output may omit the leading 0.
+    header = re.fullmatch(rb"Inode:\s+[0-9]+\s+Type:\s+regular\s+Mode:\s+0?" +
+                          mode.encode() + rb"\s+Flags:\s+0x[0-9a-fA-F]+", headers[0])
+    ownership = re.fullmatch(rb"User:\s+([0-9]+)\s+Group:\s+([0-9]+)"
+                             rb"(?:\s+Project:\s+[0-9]+)?\s+Size:\s+[0-9]+", owners[0])
+    if header is None or ownership is None:
+        return False
+    return owner is None or tuple(int(value) for value in ownership.groups()) == owner
+
+
+def audit_special_modes(read):
+    """Check helper modes in debugfs output with or without an octal prefix."""
+    launch_helper = read("stat", "/usr/libexec/dbus-daemon-launch-helper")
+    require(special_mode_matches(launch_helper, "4750", owner=(0, 101)),
+            "D-Bus launch helper is not setuid root:messagebus")
+    for helper, mode in (("/usr/bin/pkexec", "4755"),
+                         ("/usr/lib/polkit-1/polkit-agent-helper-1", "4755"),
+                         ("/usr/sbin/unix_chkpwd", "2755")):
+        require(special_mode_matches(read("stat", helper), mode),
+                f"Package-declared special mode is missing: {helper}")
+
+
 def audit(image, bundle, hardware):
     release = (bundle / "kernel.release").read_text().strip()
 
@@ -382,15 +411,7 @@ def audit(image, bundle, hardware):
     require(re.search(rb"User:\s+0\s+Group:\s+108\b", rules) and
             re.search(rb"Mode:\s+0750\b", rules),
             "Polkit rules directory ownership or mode mismatch")
-    launch_helper = read("stat", "/usr/libexec/dbus-daemon-launch-helper")
-    require(re.search(rb"User:\s+0\s+Group:\s+101\b", launch_helper) and
-            re.search(rb"Mode:\s+4750\b", launch_helper),
-            "D-Bus launch helper is not setuid root:messagebus")
-    for helper, mode in (("/usr/bin/pkexec", "4755"),
-                         ("/usr/lib/polkit-1/polkit-agent-helper-1", "4755"),
-                         ("/usr/sbin/unix_chkpwd", "2755")):
-        require(re.search(rb"Mode:\s+" + mode.encode() + rb"\b", read("stat", helper)),
-                f"Package-declared special mode is missing: {helper}")
+    audit_special_modes(read)
     require(AUDIO_PACKAGES <= packages, f"Missing audio packages: {AUDIO_PACKAGES - packages}")
     require(read("cat", "/etc/wireplumber/wireplumber.conf.d/51-psyche-soft-mixer.conf") ==
             (ROOT / "nura_pmaports/audio/51-psyche-soft-mixer.conf").read_bytes(),
