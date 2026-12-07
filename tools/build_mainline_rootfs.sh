@@ -659,8 +659,13 @@ chmod 0755 "$ROOTFS/etc/local.d/05-psyche-partlabels.start"
 cat > "$ROOTFS/etc/local.d/10-psyche-firstboot.start" <<'FIRSTBOOT'
 #!/bin/sh
 if [ ! -f /etc/.psyche-firstboot-done ]; then
-    update-ca-certificates >/dev/null 2>&1 || true
-    touch /etc/.psyche-firstboot-done
+    # The marker used to be written even when the bundle regeneration failed,
+    # which left curl and ssh without a CA store and no second attempt.
+    if command -v update-ca-certificates >/dev/null 2>&1; then
+        update-ca-certificates >/dev/null 2>&1 && touch /etc/.psyche-firstboot-done
+    else
+        touch /etc/.psyche-firstboot-done
+    fi
 fi
 FIRSTBOOT
 chmod 0755 "$ROOTFS/etc/local.d/10-psyche-firstboot.start"
