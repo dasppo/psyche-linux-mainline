@@ -215,5 +215,44 @@ class ReleaseManifest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must not be a symbolic link"):
             release_manifest.verify(self.output, self.bundle)
 
+    def test_create_rejects_a_userspace_commit_that_is_not_a_release_id(self):
+        # The verifier used to accept any 40 characters, so create() recorded a
+        # value that its own verify() rejected, or a non-hexadecimal identity.
+        for value in ("bad", "g" * 40, "2" * 39, "2" * 41):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "40 hexadecimal"):
+                    release_manifest.create(
+                        self.bundle, self.boot, self.rootfs, self.profile,
+                        value, "userspace-source-id", self.output)
+                self.assertFalse(self.output.exists())
+        manifest = release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "", "userspace-source-id", self.output)
+        self.assertIsNone(manifest["rootfs"]["userspace_commit"])
+        release_manifest.verify(self.output, self.bundle)
+
+    def test_verify_rejects_a_handwritten_invalid_userspace_commit(self):
+        manifest = release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output)
+        manifest["rootfs"]["userspace_commit"] = "g" * 40
+        self.output.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "40 hexadecimal"):
+            release_manifest.verify(self.output, self.bundle)
+
+    def test_cli_reports_a_non_object_manifest_without_a_traceback(self):
+        # `json.loads` accepts a list, so the schema check used to raise
+        # AttributeError outside the handled exceptions and print a traceback.
+        self.output.write_text("[]\n")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/release_manifest.py"), "verify",
+             str(self.output)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("must be a JSON object", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("[PASS]", result.stdout)
+
 if __name__ == "__main__":
     unittest.main()

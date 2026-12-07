@@ -31,6 +31,28 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def require_object(value, label):
+    """Reject a document whose top level is not an object.
+
+    `json.loads` happily returns a list, a number or null; without this guard a
+    malformed file reaches `value.get(...)` and escapes as AttributeError, which
+    would bypass the `[FAIL]` handling in main() and print a traceback.
+    """
+    require(isinstance(value, dict), f"{label} must be a JSON object")
+    return value
+
+
+def commit_format(value):
+    """A release commit is either absent or a full lowercase SHA-1.
+
+    create() and verify() must apply the same rule, otherwise creation can
+    record an identity that the verifier then rejects.
+    """
+    require(value is None or (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)),
+            "Userspace commit must be 40 hexadecimal characters")
+    return value
+
+
 def digest_bytes(content):
     return hashlib.sha256(content).hexdigest()
 
@@ -133,7 +155,7 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
     require(bool(re.fullmatch(r"[0-9a-f]{40}", source_commit)),
             "Kernel source commit must be 40 hexadecimal characters")
     require(release, "Kernel release must not be empty")
-    desktop = load_json(desktop_profile)
+    desktop = require_object(load_json(desktop_profile), "Desktop profile")
     require(desktop.get("schema") == SCHEMA and desktop.get("desktop"), "Invalid desktop profile")
     boot_name = sibling(boot, output, "Boot image")
     rootfs_name = sibling(rootfs, output, "Rootfs image")
@@ -163,7 +185,7 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
             "distro": "alpine-nura",
             "file": rootfs_name,
             "desktop": desktop["desktop"],
-            "userspace_commit": userspace_commit.strip() or None,
+            "userspace_commit": commit_format(userspace_commit.strip() or None),
             "userspace_source_id": userspace_id.strip(),
             "image_sha256": file_digest(rootfs),
             "module_abi": release,
@@ -176,19 +198,18 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
 
 
 def verify(manifest_path, bundle=None):
-    manifest = load_json(manifest_path)
+    manifest = require_object(load_json(manifest_path), "Compatibility manifest")
     base = manifest_path.parent
     require(manifest.get("schema") == SCHEMA, "Unsupported compatibility manifest schema")
     require(manifest.get("device") == DEVICE, "Device mismatch")
     require(manifest.get("boot_protocol") == BOOT_PROTOCOL, "Boot protocol mismatch")
-    kernel = manifest["kernel"]
-    boot = manifest["boot"]
-    rootfs = manifest["rootfs"]
+    kernel = require_object(manifest.get("kernel"), "Kernel section")
+    boot = require_object(manifest.get("boot"), "Boot section")
+    rootfs = require_object(manifest.get("rootfs"), "Rootfs section")
     release = kernel["release"]
     require(kernel["module_abi"] == release == rootfs["module_abi"], "Module ABI mismatch")
     require(rootfs["userspace_source_id"], "Missing userspace source ID")
-    require(rootfs["userspace_commit"] is None or len(rootfs["userspace_commit"]) == 40,
-            "Invalid userspace commit")
+    commit_format(rootfs["userspace_commit"])
     require(boot["cmdline"] == canonical_cmdline(), "Boot cmdline differs from the canonical file")
 
     boot_path = artifact_path(base, boot["file"], "Boot image")
@@ -200,7 +221,7 @@ def verify(manifest_path, bundle=None):
     require(file_digest(rootfs_path) == rootfs["image_sha256"], "Rootfs image hash mismatch")
     require(file_digest(profile_path) == rootfs["desktop_profile_sha256"],
             "Desktop profile hash mismatch")
-    profile = load_json(profile_path)
+    profile = require_object(load_json(profile_path), "Desktop profile")
     require(profile.get("desktop") == rootfs["desktop"], "Desktop profile name mismatch")
     require(boot["initramfs_source_id"] == source_id(INITRAMFS_SOURCES),
             "Initramfs source ID mismatch")
@@ -247,7 +268,7 @@ def main():
                               args.bundle.resolve() if args.bundle else None)
             print(f"[PASS] Compatibility manifest: {manifest['rootfs']['desktop']} "
                   f"{manifest['kernel']['release']}")
-    except (KeyError, OSError, ValueError) as error:
+    except (KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(1, f"[FAIL] {error}\n")
 
 
