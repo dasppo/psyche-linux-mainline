@@ -44,6 +44,12 @@ if ! command -v winpr-hash3 >/dev/null 2>&1; then
     printf 'winpr-hash3 is required for Windows NLA authentication\n' >&2
     exit 1
 fi
+# Take the instance lock before touching the SAM or the log. A second start
+# that loses this race used to regenerate and replace the running server's SAM
+# and truncate its log on the way to finding out that the lock was taken.
+exec 9>"$lock_file"
+flock -n 9 || exit 0
+
 sam_tmp=$sam_file.tmp.$$
 child=
 cleanup() {
@@ -87,8 +93,6 @@ trim_log() {
     fi
 }
 trim_log
-exec 9>"$lock_file"
-flock -n 9 || exit 0
 exec >>"$log_file" 2>&1
 
 rdp_compat_shim=/usr/local/lib/psyche-krdp/rdp-compat.so

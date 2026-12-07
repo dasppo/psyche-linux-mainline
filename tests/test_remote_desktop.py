@@ -333,6 +333,65 @@ class RemoteDesktopContract(unittest.TestCase):
             used = passwords.read_text().split()
             self.assertEqual(used[:2], ["first-secret", "first-secret"])
 
+    def test_second_start_leaves_the_running_sam_and_log_alone(self):
+        # The lock used to be taken after the SAM was replaced and the log was
+        # trimmed, so a duplicate start wiped the active session's log before
+        # discovering that it had nothing to do.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            stubs = base / "stubs"
+            stubs.mkdir()
+            hashed = base / "hashed"
+            pid_file = base / "child.pid"
+            (stubs / "winpr-hash3").write_text(
+                "#!/bin/sh\nprintf 'run\\n' >> " + str(hashed) + "\nprintf 'user:::sam\\n'\n")
+            (stubs / "gdbus").write_text("#!/bin/sh\nexit 0\n")
+            (stubs / "krdpserver").write_text(
+                "#!/bin/sh\n"
+                "printf '%s' \"$$\" > \"$PSYCHE_KRDP_TEST_PID\"\n"
+                "i=0\n"
+                "while [ \"$i\" -lt 50 ]; do\n"
+                "  printf '%s\\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n"
+                "  i=$((i + 1))\n"
+                "done\n"
+                "while :; do sleep 1; done\n")
+            for name in ("winpr-hash3", "gdbus", "krdpserver"):
+                (stubs / name).chmod(0o755)
+            script, environment = stage_server(
+                base, stubs, {"PSYCHE_KRDP_LOG_LIMIT": "100",
+                              "PSYCHE_KRDP_TEST_PID": str(pid_file)})
+            log = base / "state" / "psyche-krdp" / "server.log"
+            first = subprocess.Popen([str(script)], env=environment,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+            try:
+                self.assertTrue(wait_for(lambda: pid_file.exists() and
+                                         log.exists() and log.stat().st_size > 200),
+                                "the first instance never produced output")
+                pid = pid_file.read_text()
+                size = log.stat().st_size
+                second = subprocess.run([str(script)], env=environment,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                self.assertEqual(log.stat().st_size, size,
+                                 "the duplicate start trimmed the running log")
+                self.assertEqual(pid_file.read_text(), pid,
+                                 "the duplicate start spawned a second server")
+                self.assertEqual(len(hashed.read_text().split()), 1,
+                                 "the duplicate start rebuilt the SAM")
+            finally:
+                first.send_signal(signal.SIGTERM)
+                try:
+                    first.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    first.kill()
+                    first.wait(timeout=15)
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                    except (ProcessLookupError, ValueError):
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()
