@@ -13,6 +13,8 @@ SOC = "/soc@0"
 RAILS = f"{SOC}/rsc@18200000/regulators-0"
 TLMM = f"{SOC}/pinctrl@f100000"
 RAMOOPS = (0xB0000000, 0x400000)
+GPIO_CELLS = 3
+SHARED_RESET = "cirrus,cs35l41"
 
 
 class Tree:
@@ -106,6 +108,40 @@ def audit_reserved(tree):
                 "ramoops must use the stock write-combined mapping")
 
 
+def gpio_claims(tree):
+    """Map every pin-controller line to the enabled nodes that request it."""
+    (tlmm, *_) = tree.cells(TLMM, "phandle")
+    claims = {}
+
+    def visit(node):
+        for name in tree.children(node):
+            path = f"{node}/{name}" if node != "/" else f"/{name}"
+            if tree.enabled(path):
+                for prop in tree.props(path):
+                    if prop != "gpio" and not prop.endswith("-gpios"):
+                        continue
+                    cells = tree.cells(path, prop)
+                    require(len(cells) % GPIO_CELLS == 0,
+                            f"{path}/{prop}: GPIO specifier is not {GPIO_CELLS} cells")
+                    for start in range(0, len(cells), GPIO_CELLS):
+                        controller, line, _flags = cells[start:start + GPIO_CELLS]
+                        if controller == tlmm:
+                            claims.setdefault(line, []).append((path, prop))
+            visit(path)
+
+    visit("/")
+    return claims
+
+
+def audit_gpio_claims(tree):
+    for line, users in sorted(gpio_claims(tree).items()):
+        shared = all(prop == "reset-gpios" and tree.text(path, "compatible") == SHARED_RESET
+                     for path, prop in users)
+        require(len(users) == 1 or shared,
+                f"TLMM gpio{line} is claimed twice: "
+                + ", ".join(f"{path}/{prop}" for path, prop in users))
+
+
 def audit_display_handoff(tree):
     mdss = f"{SOC}/display-subsystem@ae00000"
     tlmm = f"{SOC}/pinctrl@f100000"
@@ -172,6 +208,10 @@ def audit_audio_and_peripherals(tree):
         equal(tree, proc, "firmware-name", f"qcom/sm8250/xiaomi/psyche/{name}.mbn")
     for direction in ("rx", "tx"):
         enabled(tree, f"/sound/tert-tdm-{direction}-dai-link")
+    # Both amplifiers sit behind one shared reset line; the CS35L41 driver treats a
+    # busy reset GPIO as a shared one instead of failing the second probe.
+    for amp in ("speaker-amp@40", "speaker-amp@42"):
+        equal(tree, f"{i2c3}/{amp}", "reset-gpios", (*tree.cells(TLMM, "phandle"), 114, 0))
 
 
 def audit_camera_pcie2(tree):
@@ -215,7 +255,8 @@ def main():
     args = parser.parse_args()
     tree = Tree(args.dtb)
     try:
-        for audit in (audit_reserved, audit_platform, audit_audio_and_peripherals, audit_camera_pcie2):
+        for audit in (audit_reserved, audit_gpio_claims, audit_platform,
+                      audit_audio_and_peripherals, audit_camera_pcie2):
             audit(tree)
     except subprocess.CalledProcessError as error:
         parser.exit(1, f"[FAIL] {error.cmd}: {error.stderr.strip()}\n")
