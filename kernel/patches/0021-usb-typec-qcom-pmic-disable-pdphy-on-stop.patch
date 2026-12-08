@@ -1,0 +1,173 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+usb: typec: qcom-pmic: disable the PD PHY before removing power
+
+Resetting the transmit control and frame filter does not clear the PHY
+control enable bit. After stopping IRQs and draining reset work, use the
+existing disable helper to clear that bit before dropping the supply.
+Report register and regulator failures while still attempting cleanup.
+
+---
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+@@ -471,150 +471,154 @@
+ 			   pmic_typec_pdphy->base + USB_PDPHY_EN_CONTROL_REG,
+ 			   CONTROL_ENABLE);
+ 	if (ret)
+ 		goto done;
+ 
+ 	qcom_pmic_typec_pdphy_reset_off(pmic_typec_pdphy);
+ done:
+ 	if (ret)
+ 		dev_err(dev, "pdphy_enable fail %d\n", ret);
+ 
+ 	return ret;
+ }
+ 
+ static int qcom_pmic_typec_pdphy_disable(struct pmic_typec_pdphy *pmic_typec_pdphy)
+ {
+ 	int ret;
+ 
+ 	qcom_pmic_typec_pdphy_reset_on(pmic_typec_pdphy);
+ 
+ 	ret = regmap_write(pmic_typec_pdphy->regmap,
+ 			   pmic_typec_pdphy->base + USB_PDPHY_EN_CONTROL_REG, 0);
+ 
+ 	return ret;
+ }
+ 
+ static int pmic_typec_pdphy_reset(struct pmic_typec_pdphy *pmic_typec_pdphy)
+ {
+ 	int ret;
+ 
+ 	ret = qcom_pmic_typec_pdphy_disable(pmic_typec_pdphy);
+ 	if (ret)
+ 		goto done;
+ 
+ 	usleep_range(400, 500);
+ 	ret = qcom_pmic_typec_pdphy_enable(pmic_typec_pdphy);
+ done:
+ 	return ret;
+ }
+ 
+ static int qcom_pmic_typec_pdphy_start(struct pmic_typec *tcpm,
+ 				       struct tcpm_port *tcpm_port)
+ {
+ 	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+ 	int i;
+ 	int ret;
+ 
+ 	ret = regulator_enable(pmic_typec_pdphy->vdd_pdphy);
+ 	if (ret)
+ 		return ret;
+ 
+ 	pmic_typec_pdphy->tcpm_port = tcpm_port;
+ 
+ 	ret = pmic_typec_pdphy_reset(pmic_typec_pdphy);
+ 	if (ret)
+ 		goto err_disable_vdd_pdhy;
+ 
+ 	for (i = 0; i < pmic_typec_pdphy->nr_irqs; i++)
+ 		enable_irq(pmic_typec_pdphy->irq_data[i].irq);
+ 
+ 	return 0;
+ 
+ err_disable_vdd_pdhy:
+ 	regulator_disable(pmic_typec_pdphy->vdd_pdphy);
+ 
+ 	return ret;
+ }
+ 
+ static void qcom_pmic_typec_pdphy_stop(struct pmic_typec *tcpm)
+ {
+ 	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+-	int i;
++	int i, ret;
+ 
+ 	for (i = 0; i < pmic_typec_pdphy->nr_irqs; i++)
+ 		disable_irq(pmic_typec_pdphy->irq_data[i].irq);
+ 
+ 	cancel_work_sync(&pmic_typec_pdphy->reset_work);
+ 
+-	qcom_pmic_typec_pdphy_reset_on(pmic_typec_pdphy);
+-
+-	regulator_disable(pmic_typec_pdphy->vdd_pdphy);
++	ret = qcom_pmic_typec_pdphy_disable(pmic_typec_pdphy);
++	if (ret)
++		dev_err(pmic_typec_pdphy->dev, "Failed to disable PD PHY: %d\n", ret);
++
++	ret = regulator_disable(pmic_typec_pdphy->vdd_pdphy);
++	if (ret)
++		dev_err(pmic_typec_pdphy->dev, "Failed to disable PD PHY supply: %d\n", ret);
+ }
+ 
+ int qcom_pmic_typec_pdphy_probe(struct platform_device *pdev,
+ 				struct pmic_typec *tcpm,
+ 				const struct pmic_typec_pdphy_resources *res,
+ 				struct regmap *regmap,
+ 				u32 base)
+ {
+ 	struct pmic_typec_pdphy *pmic_typec_pdphy;
+ 	struct device *dev = &pdev->dev;
+ 	struct pmic_typec_pdphy_irq_data *irq_data;
+ 	int i, ret, irq;
+ 
+ 	pmic_typec_pdphy = devm_kzalloc(dev, sizeof(*pmic_typec_pdphy), GFP_KERNEL);
+ 	if (!pmic_typec_pdphy)
+ 		return -ENOMEM;
+ 
+ 	if (!res->nr_irqs || res->nr_irqs > PMIC_PDPHY_MAX_IRQS)
+ 		return -EINVAL;
+ 
+ 	irq_data = devm_kcalloc(dev, res->nr_irqs, sizeof(*irq_data),
+ 				GFP_KERNEL);
+ 	if (!irq_data)
+ 		return -ENOMEM;
+ 
+ 	pmic_typec_pdphy->vdd_pdphy = devm_regulator_get(dev, "vdd-pdphy");
+ 	if (IS_ERR(pmic_typec_pdphy->vdd_pdphy))
+ 		return PTR_ERR(pmic_typec_pdphy->vdd_pdphy);
+ 
+ 	pmic_typec_pdphy->dev = dev;
+ 	pmic_typec_pdphy->base = base;
+ 	pmic_typec_pdphy->regmap = regmap;
+ 	pmic_typec_pdphy->nr_irqs = res->nr_irqs;
+ 	pmic_typec_pdphy->irq_data = irq_data;
+ 	spin_lock_init(&pmic_typec_pdphy->lock);
+ 	INIT_WORK(&pmic_typec_pdphy->reset_work, qcom_pmic_typec_pdphy_sig_reset_work);
+ 
+ 	for (i = 0; i < res->nr_irqs; i++, irq_data++) {
+ 		irq = platform_get_irq_byname(pdev, res->irq_params[i].irq_name);
+ 		if (irq < 0)
+ 			return irq;
+ 
+ 		irq_data->pmic_typec_pdphy = pmic_typec_pdphy;
+ 		irq_data->irq = irq;
+ 		irq_data->virq = res->irq_params[i].virq;
+ 
+ 		ret = devm_request_threaded_irq(dev, irq, NULL,
+ 						qcom_pmic_typec_pdphy_isr,
+ 						IRQF_ONESHOT | IRQF_NO_AUTOEN,
+ 						res->irq_params[i].irq_name,
+ 						irq_data);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
+ 	tcpm->pmic_typec_pdphy = pmic_typec_pdphy;
+ 
+ 	tcpm->tcpc.set_pd_rx = qcom_pmic_typec_pdphy_set_pd_rx;
+ 	tcpm->tcpc.set_roles = qcom_pmic_typec_pdphy_set_roles;
+ 	tcpm->tcpc.pd_transmit = qcom_pmic_typec_pdphy_pd_transmit;
+ 
+ 	tcpm->pdphy_start = qcom_pmic_typec_pdphy_start;
+ 	tcpm->pdphy_stop = qcom_pmic_typec_pdphy_stop;
+ 
+ 	return 0;
+ }
+ 
+ const struct pmic_typec_pdphy_resources pm8150b_pdphy_res = {
+ 	.irq_params = {
+ 		{

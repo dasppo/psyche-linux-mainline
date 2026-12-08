@@ -1,7 +1,7 @@
 SPDX-License-Identifier: GPL-2.0-only
 
-Stop the PMIC Type-C PDPHY and unregister the TCPM port cleanly during
-system shutdown instead of leaving PDPHY enabled across warm reboots.
+Invoke the PMIC Type-C removal path on system shutdown so that IRQ,
+workqueue and TCPM cleanup also run during warm reboots.
 
 ---
 diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
