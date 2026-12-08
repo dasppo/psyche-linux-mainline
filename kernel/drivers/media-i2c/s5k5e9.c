@@ -244,11 +244,13 @@ static int s5k5e9_write_regs(struct s5k5e9 *s, const struct s5k5e9_reg *regs, u3
 static int s5k5e9_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct s5k5e9 *s = container_of(ctrl->handler, struct s5k5e9, ctrl_handler);
-	int ret = 0;
+	int ret;
 
-	if (!pm_runtime_get_if_in_use(s->dev))
-		return 0;
+	ret = pm_runtime_get_if_in_use(s->dev);
+	if (ret <= 0)
+		return ret;
 
+	ret = 0;
 	switch (ctrl->id) {
 	case V4L2_CID_EXPOSURE:
 		ret = s5k5e9_write_reg(s, SENSOR_REG_EXP, 2, ctrl->val);
@@ -369,11 +371,11 @@ static int s5k5e9_set_stream(struct v4l2_subdev *sd, int enable)
 		if (ret)
 			goto err_pm;
 	} else {
-		s5k5e9_write_reg(s, SENSOR_REG_MODE_SELECT, 1, SENSOR_MODE_STANDBY);
+		ret = s5k5e9_write_reg(s, SENSOR_REG_MODE_SELECT, 1, SENSOR_MODE_STANDBY);
 		pm_runtime_put(s->dev);
 	}
 	mutex_unlock(&s->mutex);
-	return 0;
+	return ret;
 
 err_pm:
 	pm_runtime_put(s->dev);
@@ -504,8 +506,9 @@ static int s5k5e9_probe(struct i2c_client *client)
 					  SENSOR_AGAIN_MAX, 1, SENSOR_AGAIN_DEFAULT);
 	s->vblank_ctrl = v4l2_ctrl_new_std(&s->ctrl_handler, &s5k5e9_ctrl_ops,
 					   V4L2_CID_VBLANK, supported_mode.vblank,
-					   0xffff - supported_mode.height, 1,
-					   supported_mode.vblank);
+					   supported_mode.vblank, 1, supported_mode.vblank);
+	if (s->vblank_ctrl)
+		s->vblank_ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	s->pclk_ctrl = v4l2_ctrl_new_std(&s->ctrl_handler, &s5k5e9_ctrl_ops,
 					 V4L2_CID_PIXEL_RATE, supported_mode.pclk,
 					 supported_mode.pclk, 1, supported_mode.pclk);
