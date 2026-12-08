@@ -1,35 +1,75 @@
+serial: qcom-geni: gate non-console clocks during system sleep
+
+Propagate UART and runtime PM errors. Undo UART suspend after a failed
+clock suspend and avoid UART resume when clock restoration fails.
+Restore the console interconnect tag after a failed UART suspend.
+
+---
 --- a/drivers/tty/serial/qcom_geni_serial.c
 +++ b/drivers/tty/serial/qcom_geni_serial.c
-@@ -1975,6 +1975,7 @@
+@@ -1971,33 +1971,64 @@
+ }
+ 
+ static int qcom_geni_serial_suspend(struct device *dev)
+ {
  	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
  	struct uart_port *uport = &port->uport;
  	struct qcom_geni_private_data *private_data = uport->private_data;
-+	int ret;
++	int ret, resume_ret;
  
  	/*
  	 * This is done so we can hit the lowest possible state in suspend
-@@ -1984,7 +1985,14 @@
+ 	 * even with no_console_suspend
+ 	 */
+ 	if (uart_console(uport)) {
  		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ACTIVE_ONLY);
  		geni_icc_set_bw(&port->se);
  	}
 -	return uart_suspend_port(private_data->drv, uport);
 +	ret = uart_suspend_port(private_data->drv, uport);
++	if (ret) {
++		if (uart_console(uport)) {
++			geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
++			geni_icc_set_bw(&port->se);
++		}
++		return ret;
++	}
++
 +	/* Non-console ports (e.g. BT hci_qca) keep their SE clocks on after
 +	 * uart_suspend_port, holding CX votes and blocking RPMh deep sleep.
 +	 * Gate them via runtime suspend for the duration of system sleep.
 +	 */
-+	if (!uart_console(uport))
-+		pm_runtime_force_suspend(dev);
++	if (!uart_console(uport)) {
++		ret = pm_runtime_force_suspend(dev);
++		if (ret) {
++			/* Failed system suspend gets no matching resume callback.
++			 * force_suspend already re-enabled runtime PM on error.
++			 */
++			resume_ret = uart_resume_port(private_data->drv, uport);
++			if (resume_ret)
++				dev_err(dev, "UART suspend rollback failed: %d\n",
++					resume_ret);
++		}
++	}
 +	return ret;
  }
  
  static int qcom_geni_serial_resume(struct device *dev)
-@@ -1994,6 +2002,8 @@
+ {
+ 	int ret;
+ 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
  	struct uart_port *uport = &port->uport;
  	struct qcom_geni_private_data *private_data = uport->private_data;
  
-+	if (!uart_console(uport))
-+		pm_runtime_force_resume(dev);
++	if (!uart_console(uport)) {
++		ret = pm_runtime_force_resume(dev);
++		if (ret)
++			return ret;
++	}
  	ret = uart_resume_port(private_data->drv, uport);
  	if (uart_console(uport)) {
  		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
+ 		geni_icc_set_bw(&port->se);
+ 	}
+ 	return ret;
+ }

@@ -1,3 +1,10 @@
+Bluetooth: qca: pair system sleep runtime PM transitions
+
+Suspend the serdev controller after draining traffic and pair successful
+suspends with a resume. Preserve wait and PM errors, including early
+paths that do not suspend the controller.
+
+---
 --- a/drivers/bluetooth/hci_qca.c
 +++ b/drivers/bluetooth/hci_qca.c
 @@ -27,6 +27,7 @@
@@ -8,24 +15,247 @@
  #include <linux/pwrseq/consumer.h>
  #include <linux/regulator/consumer.h>
  #include <linux/serdev.h>
-@@ -2749,6 +2750,12 @@
- 		goto error;
+@@ -148,6 +149,7 @@
+ 	u8 rx_ibs_state;	/* HCI_IBS receive side power state */
+ 	bool tx_vote;		/* Clock must be on for TX */
+ 	bool rx_vote;		/* Clock must be on for RX */
++	bool serdev_pm_suspended; /* Paired controller force-suspend */
+ 	struct timer_list tx_idle_timer;
+ 	u32 tx_idle_delay;
+ 	struct timer_list wake_retrans_timer;
+@@ -2632,214 +2634,232 @@
+ 		usleep_range(8000, 10000);
+ 
+ 		serdev_device_write_flush(serdev);
+ 		ret = serdev_device_write_buf(serdev, edl_reset_soc_cmd,
+ 					      sizeof(edl_reset_soc_cmd));
+ 		if (ret < 0) {
+ 			BT_ERR("QCA send EDL_RESET_REQ error: %d", ret);
+ 			return;
+ 		}
+ 		serdev_device_wait_until_sent(serdev, timeout);
+ 		usleep_range(8000, 10000);
+ 	}
+ }
+ 
+ static int __maybe_unused qca_suspend(struct device *dev)
+ {
+ 	struct serdev_device *serdev = to_serdev_device(dev);
+ 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
+ 	struct hci_uart *hu = &qcadev->serdev_hu;
+ 	struct qca_data *qca = hu->priv;
+ 	unsigned long flags;
+ 	bool tx_pending = false;
+ 	int ret = 0;
+ 	u8 cmd;
+ 	unsigned long wait_timeout = 0;
+ 
+ 	set_bit(QCA_SUSPENDING, &qca->flags);
+ 
+ 	/* if BT SoC is running with default firmware then it does not
+ 	 * support in-band sleep
+ 	 */
+ 	if (test_bit(QCA_ROM_FW, &qca->flags))
+ 		return 0;
+ 
+ 	/* During SSR after memory dump collection, controller will be
+ 	 * powered off and then powered on.If controller is powered off
+ 	 * during SSR then we should wait until SSR is completed.
+ 	 */
+ 	if (test_bit(QCA_BT_OFF, &qca->flags) &&
+ 	    !test_bit(QCA_SSR_TRIGGERED, &qca->flags))
+ 		return 0;
+ 
+ 	if (test_bit(QCA_IBS_DISABLED, &qca->flags) ||
+ 	    test_bit(QCA_SSR_TRIGGERED, &qca->flags)) {
+ 		wait_timeout = test_bit(QCA_SSR_TRIGGERED, &qca->flags) ?
+ 					IBS_DISABLE_SSR_TIMEOUT :
+ 					FW_DOWNLOAD_TIMEOUT;
+ 
+ 		/* QCA_IBS_DISABLED flag is set to true, During FW download
+ 		 * and during memory dump collection. It is reset to false,
+ 		 * After FW download complete.
+ 		 */
+ 		wait_on_bit_timeout(&qca->flags, QCA_IBS_DISABLED,
+ 			    TASK_UNINTERRUPTIBLE, wait_timeout);
+ 
+ 		if (test_bit(QCA_IBS_DISABLED, &qca->flags)) {
+ 			bt_dev_err(hu->hdev, "SSR or FW download time out");
+ 			ret = -ETIMEDOUT;
+ 			goto error;
+ 		}
  	}
  
-+	/* Upstream __serial_clock_off() is a no-op stub, so the UART controller
-+	 * keeps its SE/AHB clocks (CX votes) during s2idle and blocks RPMh
-+	 * AoSD/CxSD/DDR. Force the controller into runtime suspend to gate them.
-+	 */
-+	pm_runtime_force_suspend(&hu->serdev->ctrl->dev);
+ 	cancel_work_sync(&qca->ws_awake_device);
+ 	cancel_work_sync(&qca->ws_awake_rx);
+ 
+ 	spin_lock_irqsave_nested(&qca->hci_ibs_lock,
+ 				 flags, SINGLE_DEPTH_NESTING);
+ 
+ 	switch (qca->tx_ibs_state) {
+ 	case HCI_IBS_TX_WAKING:
+ 		timer_delete(&qca->wake_retrans_timer);
+ 		fallthrough;
+ 	case HCI_IBS_TX_AWAKE:
+ 		timer_delete(&qca->tx_idle_timer);
+ 
+ 		serdev_device_write_flush(hu->serdev);
+ 		cmd = HCI_IBS_SLEEP_IND;
+ 		ret = serdev_device_write_buf(hu->serdev, &cmd, sizeof(cmd));
+ 
+ 		if (ret < 0) {
+ 			BT_ERR("Failed to send SLEEP to device");
+ 			break;
+ 		}
+ 
+ 		qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
+ 		qca->ibs_sent_slps++;
+ 		tx_pending = true;
+ 		break;
+ 
+ 	case HCI_IBS_TX_ASLEEP:
+ 		break;
+ 
+ 	default:
+ 		BT_ERR("Spurious tx state %d", qca->tx_ibs_state);
+ 		ret = -EINVAL;
+ 		break;
+ 	}
+ 
+ 	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+ 
+ 	if (ret < 0)
+ 		goto error;
+ 
+ 	if (tx_pending) {
+ 		serdev_device_wait_until_sent(hu->serdev,
+ 					      CMD_TRANS_TIMEOUT);
+ 		serial_clock_vote(HCI_IBS_TX_VOTE_CLOCK_OFF, hu);
+ 	}
+ 
+ 	/* Wait for HCI_IBS_SLEEP_IND sent by device to indicate its Tx is going
+ 	 * to sleep, so that the packet does not wake the system later.
+ 	 */
+ 	ret = wait_event_interruptible_timeout(qca->suspend_wait_q,
+ 			qca->rx_ibs_state == HCI_IBS_RX_ASLEEP,
+ 			IBS_BTSOC_TX_IDLE_TIMEOUT);
+-	if (ret == 0) {
+-		ret = -ETIMEDOUT;
++	if (ret <= 0) {
++		if (!ret)
++			ret = -ETIMEDOUT;
+ 		goto error;
+ 	}
 +
++	/* Quiesce serdev runtime PM after IBS sleeps. The GENI parent's
++	 * system-suspend callback gates the hardware clocks separately.
++	 */
++	ret = pm_runtime_force_suspend(&hu->serdev->ctrl->dev);
++	if (ret)
++		goto error;
++	qca->serdev_pm_suspended = true;
+ 
  	return 0;
  
  error:
-@@ -2764,6 +2771,7 @@
+ 	clear_bit(QCA_SUSPENDING, &qca->flags);
+ 
+ 	return ret;
+ }
+ 
+ static int __maybe_unused qca_resume(struct device *dev)
+ {
+ 	struct serdev_device *serdev = to_serdev_device(dev);
+ 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
  	struct hci_uart *hu = &qcadev->serdev_hu;
  	struct qca_data *qca = hu->priv;
- 
-+	pm_runtime_force_resume(&hu->serdev->ctrl->dev);
+-
++	int ret;
++
++	/* Early suspend exits never disabled the controller's runtime PM. */
++	if (qca->serdev_pm_suspended) {
++		/* force_resume balances runtime PM even when its callback fails. */
++		qca->serdev_pm_suspended = false;
++		ret = pm_runtime_force_resume(&hu->serdev->ctrl->dev);
++		if (ret)
++			return ret;
++	}
  	clear_bit(QCA_SUSPENDING, &qca->flags);
  
  	return 0;
+ }
+ 
+ static SIMPLE_DEV_PM_OPS(qca_pm_ops, qca_suspend, qca_resume);
+ 
+ #ifdef CONFIG_OF
+ static const struct of_device_id qca_bluetooth_of_match[] = {
+ 	{ .compatible = "qcom,qca2066-bt", .data = &qca_soc_data_qca2066},
+ 	{ .compatible = "qcom,qca6174-bt" },
+ 	{ .compatible = "qcom,qca6390-bt", .data = &qca_soc_data_qca6390},
+ 	{ .compatible = "qcom,qca9377-bt" },
+ 	{ .compatible = "qcom,wcn3950-bt", .data = &qca_soc_data_wcn3950},
+ 	{ .compatible = "qcom,wcn3988-bt", .data = &qca_soc_data_wcn3988},
+ 	{ .compatible = "qcom,wcn3990-bt", .data = &qca_soc_data_wcn3990},
+ 	{ .compatible = "qcom,wcn3991-bt", .data = &qca_soc_data_wcn3991},
+ 	{ .compatible = "qcom,wcn3998-bt", .data = &qca_soc_data_wcn3998},
+ 	{ .compatible = "qcom,wcn6750-bt", .data = &qca_soc_data_wcn6750},
+ 	{ .compatible = "qcom,wcn6855-bt", .data = &qca_soc_data_wcn6855},
+ 	{ .compatible = "qcom,wcn7850-bt", .data = &qca_soc_data_wcn7850},
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, qca_bluetooth_of_match);
+ #endif
+ 
+ #ifdef CONFIG_ACPI
+ static const struct acpi_device_id qca_bluetooth_acpi_match[] = {
+ 	{ "QCOM2066", (kernel_ulong_t)&qca_soc_data_qca2066 },
+ 	{ "QCOM6390", (kernel_ulong_t)&qca_soc_data_qca6390 },
+ 	{ "DLA16390", (kernel_ulong_t)&qca_soc_data_qca6390 },
+ 	{ "DLB16390", (kernel_ulong_t)&qca_soc_data_qca6390 },
+ 	{ "DLB26390", (kernel_ulong_t)&qca_soc_data_qca6390 },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(acpi, qca_bluetooth_acpi_match);
+ #endif
+ 
+ #ifdef CONFIG_DEV_COREDUMP
+ static void hciqca_coredump(struct device *dev)
+ {
+ 	struct serdev_device *serdev = to_serdev_device(dev);
+ 	struct qca_serdev *qcadev = serdev_device_get_drvdata(serdev);
+ 	struct hci_uart *hu = &qcadev->serdev_hu;
+ 	struct hci_dev  *hdev = hu->hdev;
+ 
+ 	if (hdev->dump.coredump)
+ 		hdev->dump.coredump(hdev);
+ }
+ #endif
+ 
+ static struct serdev_device_driver qca_serdev_driver = {
+ 	.probe = qca_serdev_probe,
+ 	.remove = qca_serdev_remove,
+ 	.shutdown = qca_serdev_shutdown,
+ 	.driver = {
+ 		.name = "hci_uart_qca",
+ 		.of_match_table = of_match_ptr(qca_bluetooth_of_match),
+ 		.acpi_match_table = ACPI_PTR(qca_bluetooth_acpi_match),
+ 		.pm = &qca_pm_ops,
+ #ifdef CONFIG_DEV_COREDUMP
+ 		.coredump = hciqca_coredump,
+ #endif
+ 	},
+ };
+ 
+ int __init qca_init(void)
+ {
+ 	serdev_device_driver_register(&qca_serdev_driver);
+ 
+ 	return hci_uart_register_proto(&qca_proto);
+ }
+ 
+ int __exit qca_deinit(void)
+ {
+ 	serdev_device_driver_unregister(&qca_serdev_driver);
+ 
+ 	return hci_uart_unregister_proto(&qca_proto);
+ }
