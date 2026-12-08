@@ -1,9 +1,18 @@
+ASoC: qcom: sm8250: add shared tertiary TDM clocks
+
+Configure the codec slots and share the CPU clock across TDM streams.
+Count only successful starts and unwind a new clock on startup failure.
+Serialize ownership changes and retain the original error on rollback.
+
+---
 --- a/sound/soc/qcom/sm8250.c
 +++ b/sound/soc/qcom/sm8250.c
-@@ -11,12 +11,15 @@
+@@ -11,12 +11,17 @@
  #include <linux/soundwire/sdw.h>
  #include <sound/jack.h>
  #include <linux/input-event-codes.h>
++#include <linux/limits.h>
++#include <linux/mutex.h>
 +#include <sound/cs35l41.h>
  #include "qdsp6/q6afe.h"
  #include "common.h"
@@ -16,15 +25,16 @@
  
  struct sm8250_snd_data {
  	bool stream_prepared[AFE_PORT_MAX];
-@@ -26,6 +29,7 @@
+@@ -26,6 +31,8 @@
  	bool usb_offload_jack_setup;
  	struct snd_soc_jack dp_jack;
  	bool jack_setup;
-+	int tert_tdm_clk_count;
++	unsigned int tert_tdm_clk_count;
++	struct mutex tert_tdm_lock; /* Protects shared TDM clock ownership. */
  };
  
  static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
-@@ -71,13 +75,110 @@
+@@ -71,6 +78,164 @@
  	return 0;
  }
  
@@ -123,83 +133,110 @@
 +	}
 +}
 +
++static int sm8250_tdm_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai;
++	unsigned int fmt = SND_SOC_DAIFMT_BC_FC | SND_SOC_DAIFMT_NB_NF |
++			   SND_SOC_DAIFMT_DSP_A;
++	int j, ret, rollback_ret;
++
++	mutex_lock(&data->tert_tdm_lock);
++	if (data->tert_tdm_clk_count == UINT_MAX) {
++		ret = -EOVERFLOW;
++		goto unlock;
++	}
++
++	if (!data->tert_tdm_clk_count) {
++		ret = snd_soc_dai_set_sysclk(cpu_dai,
++					     Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
++					     TDM_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
++		if (ret < 0)
++			goto unlock;
++	}
++
++	for_each_rtd_codec_dais(rtd, j, codec_dai) {
++		ret = snd_soc_dai_set_fmt(codec_dai, fmt);
++		if (ret < 0 && ret != -ENOTSUPP)
++			goto disable_clock;
++
++		ret = snd_soc_component_set_sysclk(codec_dai->component,
++						   CS35L41_CLKID_SCLK, 0, TDM_BCLK_RATE,
++						   SND_SOC_CLOCK_IN);
++		if (ret < 0 && ret != -ENOTSUPP)
++			goto disable_clock;
++
++		ret = snd_soc_dai_set_sysclk(codec_dai, 0,
++					     TDM_BCLK_RATE, SND_SOC_CLOCK_IN);
++		if (ret < 0 && ret != -ENOTSUPP)
++			goto disable_clock;
++	}
++
++	ret = qcom_snd_sdw_startup(substream);
++	if (ret < 0)
++		goto disable_clock;
++
++	data->tert_tdm_clk_count++;
++	ret = 0;
++	goto unlock;
++
++disable_clock:
++	/* A failed additional stream must not stop an existing stream's clock. */
++	if (!data->tert_tdm_clk_count) {
++		rollback_ret = snd_soc_dai_set_sysclk(cpu_dai,
++						      Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
++						      0, SNDRV_PCM_STREAM_PLAYBACK);
++		if (rollback_ret < 0)
++			dev_err(rtd->dev, "TDM clock rollback failed: %d\n", rollback_ret);
++	}
++unlock:
++	mutex_unlock(&data->tert_tdm_lock);
++	return ret;
++}
++
  static int sm8250_snd_startup(struct snd_pcm_substream *substream)
  {
  	unsigned int fmt = SND_SOC_DAIFMT_BP_FP;
- 	unsigned int codec_dai_fmt = SND_SOC_DAIFMT_BC_FC;
- 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
-+	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
- 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
- 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
-+	int j, ret;
- 
- 	switch (cpu_dai->id) {
- 	case PRIMARY_MI2S_RX:
-@@ -112,6 +213,38 @@
+@@ -112,11 +277,36 @@
  		snd_soc_dai_set_fmt(cpu_dai, fmt);
  		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
  		break;
 +	case TERTIARY_TDM_RX_0:
 +	case TERTIARY_TDM_TX_0:
-+		if (++(data->tert_tdm_clk_count) == 1) {
-+			snd_soc_dai_set_sysclk(cpu_dai,
-+				Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
-+				TDM_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
-+		}
-+
-+		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_DSP_A;
-+		for_each_rtd_codec_dais(rtd, j, codec_dai) {
-+			ret = snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
-+			if (ret < 0 && ret != -ENOTSUPP) {
-+				dev_err(rtd->dev, "TDM codec fmt err: %d\n", ret);
-+				return ret;
-+			}
-+
-+			ret = snd_soc_component_set_sysclk(codec_dai->component,
-+				CS35L41_CLKID_SCLK, 0, TDM_BCLK_RATE,
-+				SND_SOC_CLOCK_IN);
-+			if (ret < 0 && ret != -ENOTSUPP) {
-+				dev_err(rtd->dev, "TDM component sysclk err: %d\n", ret);
-+				return ret;
-+			}
-+
-+			ret = snd_soc_dai_set_sysclk(codec_dai, 0,
-+				TDM_BCLK_RATE, SND_SOC_CLOCK_IN);
-+			if (ret < 0 && ret != -ENOTSUPP) {
-+				dev_err(rtd->dev, "TDM dai sysclk err: %d\n", ret);
-+				return ret;
-+			}
-+		}
-+		break;
++		return sm8250_tdm_startup(substream);
  	default:
  		break;
  	}
-@@ -119,6 +252,24 @@
- 	return qcom_snd_sdw_startup(substream);
- }
  
+ 	return qcom_snd_sdw_startup(substream);
++}
++
 +static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
 +{
 +	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 +	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 +	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	int ret;
 +
-+	if ((cpu_dai->id == TERTIARY_TDM_RX_0 ||
-+	     cpu_dai->id == TERTIARY_TDM_TX_0) &&
-+	    data->tert_tdm_clk_count > 0 &&
-+	    --(data->tert_tdm_clk_count) == 0) {
-+		snd_soc_dai_set_sysclk(cpu_dai,
-+			Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
-+			0, SNDRV_PCM_STREAM_PLAYBACK);
++	if (cpu_dai->id == TERTIARY_TDM_RX_0 || cpu_dai->id == TERTIARY_TDM_TX_0) {
++		mutex_lock(&data->tert_tdm_lock);
++		if (data->tert_tdm_clk_count && --data->tert_tdm_clk_count == 0) {
++			ret = snd_soc_dai_set_sysclk(cpu_dai,
++						     Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
++						     0, SNDRV_PCM_STREAM_PLAYBACK);
++			if (ret < 0)
++				dev_err(rtd->dev, "TDM clock disable failed: %d\n", ret);
++		}
++		mutex_unlock(&data->tert_tdm_lock);
 +	}
 +
 +	qcom_snd_sdw_shutdown(substream);
-+}
-+
+ }
+ 
  static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
- {
- 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
-@@ -139,7 +290,8 @@
+@@ -139,7 +329,8 @@
  
  static const struct snd_soc_ops sm8250_be_ops = {
  	.startup = sm8250_snd_startup,
@@ -209,3 +246,11 @@
  	.hw_free = sm8250_snd_hw_free,
  	.prepare = sm8250_snd_prepare,
  };
+@@ -175,6 +366,7 @@
+ 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+ 	if (!data)
+ 		return -ENOMEM;
++	mutex_init(&data->tert_tdm_lock);
+ 
+ 	card->dev = dev;
+ 	dev_set_drvdata(dev, card);
