@@ -200,7 +200,7 @@ class VolumeFeedbackTests(unittest.TestCase):
         self.keyd["find_wayland_session"] = lambda: None
         self.alsa_audio((640, 549))
         self.assertTrue(self.volume.adjust(-1))
-        self.assertEqual(self.raw_values, [607, 521])
+        self.assertEqual(self.raw_values, [607, 511])
         self.assertEqual(self.feedback, [])
 
     def test_muted_pipewire_reports_muted_osd(self):
@@ -262,13 +262,15 @@ class VolumeFeedbackTests(unittest.TestCase):
                 if action == "cset":
                     actual = int(arguments[5])
                     writes.append((numid, name, actual))
+                    controls[numid] = (name, actual)
                 output = amixer_text(numid, name, 913, actual)
             return subprocess.CompletedProcess(arguments, 0, output, "")
 
         self.keyd["subprocess"].run = run
         self.assertTrue(self.volume.adjust(1))
-        self.assertEqual(writes, [(3, "SPK Digital PCM Volume", 333),
-                                  (4, "RCV Digital PCM Volume", 278)])
+        self.assertEqual(writes, [(4, "RCV Digital PCM Volume", 204),
+                                  (3, "SPK Digital PCM Volume", 333),
+                                  (4, "RCV Digital PCM Volume", 237)])
 
     def test_alsa_keeps_per_control_limits_across_inflight_reenumeration(self):
         for rebuild_after in ("controls", "cget"):
@@ -300,7 +302,8 @@ class VolumeFeedbackTests(unittest.TestCase):
 
                 self.keyd["subprocess"].run = run
                 self.assertTrue(self.volume.adjust(1))
-                self.assertEqual(writes, [("SPK Digital PCM Volume", 673),
+                self.assertEqual(writes, [("RCV Digital PCM Volume", 544),
+                                          ("SPK Digital PCM Volume", 673),
                                           ("RCV Digital PCM Volume", 577)])
 
     def test_alsa_does_not_write_reused_id_after_read_and_recovers_next_press(self):
@@ -332,13 +335,15 @@ class VolumeFeedbackTests(unittest.TestCase):
             return subprocess.CompletedProcess(arguments, 0, output, "")
 
         self.keyd["subprocess"].run = run
-        self.assertTrue(self.volume.adjust(1))
-        self.assertEqual(writes, [("RCV Digital PCM Volume", 577)])
+        self.assertFalse(self.volume.adjust(1))
+        self.assertIsNone(self.volume.percent)
+        self.assertEqual(writes, [("RCV Digital PCM Volume", 544),
+                                  ("RCV Digital PCM Volume", 0)])
         controls[3] = ("SPK Digital PCM Volume", 300)
         writes.clear()
         self.assertTrue(self.volume.adjust(1))
-        self.assertEqual(writes, [("SPK Digital PCM Volume", 333),
-                                  ("RCV Digital PCM Volume", 577)])
+        self.assertEqual(writes, [("SPK Digital PCM Volume", 129),
+                                  ("RCV Digital PCM Volume", 33)])
 
     def test_alsa_skips_removed_controls_even_when_old_ids_are_reused(self):
         self.alsa_audio()
@@ -361,16 +366,18 @@ class VolumeFeedbackTests(unittest.TestCase):
         self.assertEqual(self.feedback, [])
         self.assertIsNone(self.volume.percent)
 
-    def test_alsa_uses_reported_gain_instead_of_requested_gain(self):
+    def test_alsa_mismatched_write_readback_fails_and_mutes(self):
         self.alsa_audio(reported=0)
-        self.assertTrue(self.volume.adjust(1))
-        self.assertEqual(self.volume.percent, 0)
+        self.assertFalse(self.volume.adjust(1))
+        self.assertEqual(self.raw_values, [0, 0])
+        self.assertIsNone(self.volume.percent)
         self.assertEqual(self.feedback, [])
 
     def test_alsa_missing_readback_does_not_invent_a_percentage(self):
         self.alsa_audio(readable=False)
         self.volume.percent = 42
-        self.assertTrue(self.volume.adjust(1))
+        self.assertFalse(self.volume.adjust(1))
+        self.assertEqual(self.raw_values, [0, 0])
         self.assertEqual(self.feedback, [])
         self.assertIsNone(self.volume.percent)
 

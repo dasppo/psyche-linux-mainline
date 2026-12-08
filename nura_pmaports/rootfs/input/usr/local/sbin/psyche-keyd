@@ -114,6 +114,21 @@ def scale_volume(current: int, maximum: int, delta_percent: int) -> int:
     return max(0, min(maximum, current + step))
 
 
+def paired_volume(speaker: int, receiver: int, delta_percent: int) -> tuple[int, int]:
+    """Apply a common attenuation relative to the two UCM digital gains.
+
+    Both controls use 0.125 dB steps; raw zero mutes. Independent percentages
+    of their raw ranges would erase the receiver's attenuation near mute.
+    Start from the quieter relative setting so volume-down cannot raise either
+    channel when another mixer has left the pair at inconsistent levels.
+    """
+    speaker_max, receiver_max = (limit for _, limit in SAFE_ALSA_CONTROLS)
+    gap = speaker_max - receiver_max
+    current = min(speaker, receiver + gap)
+    target = scale_volume(current, speaker_max, delta_percent)
+    return target, max(0, target - gap)
+
+
 def parse_amixer_values(output: str) -> int | None:
     """Read the level line; the type line only counts channels."""
     match = re.search(r":\s*values=(\d+)", output)
@@ -609,69 +624,75 @@ class VolumeController:
         return True
 
     def _alsa(self) -> bool:
-        changed = False
-        levels = []
         amixer = shutil.which("amixer")
         if not amixer:
             return False
+
+        def command(action, control=None, value=None):
+            arguments = [amixer, "-c", "0", action]
+            if control is not None:
+                # Names are resolved by each process, even after re-registration.
+                arguments.append(f"iface=MIXER,name='{control}'")
+            if value is not None:
+                arguments.append(str(value))
+            result = subprocess.run(
+                arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, timeout=2, check=False)
+            if result.returncode:
+                raise ValueError(f"ALSA {action} failed for {control}")
+            return result.stdout
+
+        names = [name for name, _ in SAFE_ALSA_CONTROLS]
+
+        def read_level(name):
+            value = parse_amixer_values(command("cget", name))
+            if value is None or not 0 <= value <= 913:
+                raise ValueError(f"invalid ALSA level for {name}")
+            return value
+
+        def write_level(index, value):
+            output = command("cset", names[index], value)
+            if parse_amixer_values(output) != value:
+                raise ValueError(f"ALSA write readback mismatch for {names[index]}")
+
         try:
-            controls_result = subprocess.run(
-                [amixer, "-c", "0", "controls"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        if controls_result.returncode:
+            controls = command("controls")
+            if any(parse_amixer_control_id(controls, name) is None for name in names):
+                return False
+            current = [read_level(name) for name in names]
+        except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+            logging.warning("cannot read paired ALSA volume: %s", error)
             return False
 
-        for control, maximum in SAFE_ALSA_CONTROLS:
-            if parse_amixer_control_id(controls_result.stdout, control) is None:
-                continue
-            # Resolve the name again in each amixer process: numeric IDs can be
-            # reassigned while the sound card is being registered again.
-            selector = f"iface=MIXER,name='{control}'"
-            try:
-                current_result = subprocess.run(
-                    [amixer, "-c", "0", "cget", selector],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                )
-                if current_result.returncode:
-                    continue
-                current = parse_amixer_values(current_result.stdout)
-                if current is None:
-                    continue
-                target = scale_volume(current, maximum, self._delta)
-                set_result = subprocess.run(
-                    [amixer, "-c", "0", "cset", selector, str(target)],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                )
-                if set_result.returncode == 0:
-                    changed = True
-                    actual = parse_amixer_values(set_result.stdout)
-                    if actual is not None:
-                        percentage = (actual * 100 + maximum // 2) // maximum
-                        levels.append(max(0, min(100, percentage)))
-                    logging.info("%s %d -> %d", control, current, target)
-            except (OSError, subprocess.TimeoutExpired):
-                continue
-        if levels:
-            self.percent = max(levels)
-        return changed
+        target = paired_volume(*current, self._delta)
+        try:
+            # Lower the receiver first; raise the speaker before the receiver.
+            # This also repairs an inconsistent starting pair without briefly
+            # raising the receiver above the requested relative attenuation.
+            gap = SAFE_ALSA_CONTROLS[0][1] - SAFE_ALSA_CONTROLS[1][1]
+            receiver_first = min(current[1], target[1], max(0, current[0] - gap))
+            if receiver_first < current[1]:
+                write_level(1, receiver_first)
+            write_level(0, target[0])
+            if target[1] != receiver_first:
+                write_level(1, target[1])
+            actual = tuple(read_level(name) for name in names)
+            if actual != target:
+                raise ValueError("paired ALSA volume changed during adjustment")
+        except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+            logging.warning("paired ALSA volume failed; attempting mute: %s", error)
+            # Never restore a louder partially applied pair after a failure.
+            for index in (1, 0):
+                try:
+                    write_level(index, 0)
+                except (OSError, subprocess.TimeoutExpired, ValueError) as mute_error:
+                    logging.error("cannot confirm mute for %s: %s", names[index], mute_error)
+            return False
+
+        maximum = SAFE_ALSA_CONTROLS[0][1]
+        self.percent = (actual[0] * 100 + maximum // 2) // maximum
+        logging.info("ALSA speaker/receiver %s -> %s", current, actual)
+        return True
 
     def adjust(self, delta: int) -> bool:
         session = find_wayland_session()
