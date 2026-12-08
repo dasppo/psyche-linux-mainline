@@ -10,7 +10,6 @@ Report register and regulator failures while still attempting cleanup.
 ---
 diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
 --- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
---- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
 +++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
 @@ -471,150 +471,154 @@
  			   pmic_typec_pdphy->base + USB_PDPHY_EN_CONTROL_REG,
