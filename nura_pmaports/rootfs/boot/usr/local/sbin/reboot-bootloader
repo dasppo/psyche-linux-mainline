@@ -9,6 +9,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import time
 
 
 STATE_DIRECTORY = Path("/run/psyche-reboot")
@@ -21,6 +22,34 @@ SHUTDOWN_ACTION = "/sbin/openrc shutdown"
 FINISH_ACTION = "/usr/local/sbin/reboot-bootloader --finish"
 REBOOT_ACTIONS = (b"sysinit\0wait\0once\0respawn\0askfirst\0"
                   b"ctrlaltdel\0shutdown\0reboot\0restart\0")
+
+
+TRACE_DEVICES = (Path("/dev/kmsg"), Path("/dev/pmsg0"))
+
+
+def trace(stage, detail=""):
+    """Best-effort shutdown markers for pstore console or pmsg backends."""
+    try:
+        boot_id = BOOT_ID.read_text().strip()[:64]
+    except (OSError, ValueError):
+        boot_id = "unknown"
+    message = (f"reboot-bootloader boot={boot_id} monotonic_ns={time.monotonic_ns()} "
+               f"stage={stage} {detail}").strip()
+    message = "".join(char if char.isprintable() else "?" for char in message)
+    data = (message[:768] + "\n").encode("ascii", errors="replace")
+    written = False
+    for device in TRACE_DEVICES:
+        try:
+            descriptor = os.open(device, os.O_WRONLY | os.O_NOFOLLOW |
+                                 os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                if stat.S_ISCHR(os.fstat(descriptor).st_mode):
+                    written |= os.write(descriptor, data) == len(data)
+            finally:
+                os.close(descriptor)
+        except OSError:
+            pass
+    return written
 
 
 def check_init():
@@ -57,6 +86,7 @@ def finish(directory):
         descriptor = os.open("request", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                              dir_fd=directory)
     except FileNotFoundError:
+        trace("finish-no-request")
         return
     try:
         with os.fdopen(descriptor, "rb") as request:
@@ -68,7 +98,9 @@ def finish(directory):
     if reason != expected:
         raise ValueError("Discarded an invalid or stale bootloader request")
     # Failure returns to init's ordinary reboot after consuming the request.
+    trace("finish-validated")
     unbind_usb_controllers()
+    trace("raw-exec", "reason=bootloader")
     os.execv(RAW_REBOOT, [RAW_REBOOT, "bootloader"])
 
 
@@ -80,10 +112,8 @@ USB_UNBIND_SETTLE_SECONDS = 0.5
 
 
 def unbind_usb_controllers():
-    """Tear down DWC3 glue and Type-C consumer state before bootloader warm reset."""
-    import time
-
-    unbound = False
+    """Tear down DWC3 glue; PMIC Type-C still needs its kernel shutdown hook."""
+    unbound = 0
     errors = []
     for driver_dir in DWC3_QCOM_DRIVERS:
         unbind_path = driver_dir / "unbind"
@@ -107,15 +137,21 @@ def unbind_usb_controllers():
             if not stat.S_ISLNK(metadata.st_mode):
                 continue
             try:
+                trace("usb-unbind-begin", f"driver={driver_dir.name} controller={entry.name}")
                 unbind_path.stat()
                 if unbind_path.write_text(entry.name) != len(entry.name):
                     raise OSError(errno.EIO, "Incomplete USB controller unbind write",
                                   str(unbind_path))
-                unbound = True
+                unbound += 1
+                trace("usb-unbind-done", f"driver={driver_dir.name} controller={entry.name}")
             except OSError as error:
+                trace("usb-unbind-error", f"driver={driver_dir.name} controller={entry.name} errno={error.errno}")
                 errors.append(f"Cannot unbind USB controller {entry}: {error}")
     if unbound and USB_UNBIND_SETTLE_SECONDS > 0:
+        trace("usb-settle-begin")
         time.sleep(USB_UNBIND_SETTLE_SECONDS)
+        trace("usb-settle-done")
+    trace("usb-unbind-complete", f"unbound={unbound} errors={len(errors)}")
     if errors:
         raise ValueError("USB controller teardown failed, leaving ordinary reboot to init\n"
                          + "\n".join(errors))
@@ -131,6 +167,8 @@ def request_reboot(directory, bootloader):
                 request.write(BOOT_ID.read_text().strip() + "\nbootloader\n")
                 request.flush()
                 os.fsync(request.fileno())
+            trace("request-ready", "reason=bootloader")
+        trace("pid1-signal")
         subprocess.run([REBOOT], check=True)
     except (OSError, subprocess.CalledProcessError):
         remove_request(directory)
@@ -147,6 +185,7 @@ def main(argv=None):
     try:
         if os.geteuid() != 0:
             raise ValueError("Reboot requires root")
+        trace("finish-enter" if arguments.finish else "request-enter")
         if arguments.reason:
             check_init()
         STATE_DIRECTORY.mkdir(mode=0o700, exist_ok=True)
@@ -165,6 +204,7 @@ def main(argv=None):
         finally:
             os.close(directory)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        trace("finish-error" if arguments.finish else "request-error", str(error))
         print(f"reboot-bootloader: {error}", file=sys.stderr)
         return 1
     return 0

@@ -57,6 +57,7 @@ class OrderlyReboot(unittest.TestCase):
         self.run = self.enterContext(mock.patch.object(reboot.subprocess, "run"))
         self.execute = self.enterContext(mock.patch.object(reboot.os, "execv"))
         self.sleep = self.enterContext(mock.patch("time.sleep"))
+        self.trace = self.enterContext(mock.patch.object(reboot, "trace"))
         self.stderr = io.StringIO()
         self.enterContext(contextlib.redirect_stderr(self.stderr))
 
@@ -455,6 +456,43 @@ class OrderlyReboot(unittest.TestCase):
         self.execute.assert_called_once_with(str(self.raw), [str(self.raw), "bootloader"])
         self.assertEqual(self.stderr.getvalue(), "")
 
+    def test_finish_records_unbind_and_settle_before_raw_exec(self):
+        self.pending()
+        self.usb_driver()
+        events = []
+        self.trace.side_effect = lambda stage, *detail: events.append(stage)
+        self.sleep.side_effect = lambda seconds: events.append("sleep")
+        self.execute.side_effect = lambda *args: events.append("exec")
+        self.assertEqual(reboot.main(["--finish"]), 0)
+        self.assertEqual(events, ["finish-enter", "finish-validated", "usb-unbind-begin",
+                                  "usb-unbind-done", "usb-settle-begin", "sleep",
+                                  "usb-settle-done", "usb-unbind-complete", "raw-exec", "exec"])
+
+    def test_failed_unbind_records_failure_without_raw_exec(self):
+        self.pending()
+        driver = self.usb_driver()
+        (driver / "unbind").unlink()
+        self.assertEqual(reboot.main(["--finish"]), 1)
+        stages = [call.args[0] for call in self.trace.call_args_list]
+        self.assertIn("usb-unbind-error", stages)
+        self.assertEqual(stages[-1], "finish-error")
+        self.assertNotIn("usb-unbind-done", stages)
+        self.assertNotIn("raw-exec", stages)
+
+    def test_request_marker_precedes_init_signal(self):
+        events = []
+        self.trace.side_effect = lambda stage, *detail: events.append(stage)
+        self.run.side_effect = lambda *args, **kwargs: events.append("signal")
+        self.assertEqual(reboot.main(["bootloader"]), 0)
+        self.assertEqual(events, ["request-enter", "request-ready", "pid1-signal", "signal"])
+
+    def test_failed_raw_exec_is_distinguished_from_the_exec_attempt(self):
+        self.pending()
+        self.execute.side_effect = OSError(errno.ENOENT, "missing helper")
+        self.assertEqual(reboot.main(["--finish"]), 1)
+        self.assertEqual([call.args[0] for call in self.trace.call_args_list][-2:],
+                         ["raw-exec", "finish-error"])
+
     def test_rootfs_and_rescue_install_their_correct_reboot_paths(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         self.assertIn('::shutdown:/sbin/openrc shutdown\n', build)
@@ -463,6 +501,74 @@ class OrderlyReboot(unittest.TestCase):
         self.assertIn('\"$rootfs/usr/local/libexec/psyche-reboot-raw\"', build)
         rescue = (ROOT / "tools/build_mainline_initramfs.sh").read_text()
         self.assertIn('\"$bundle/reboot-bootloader\" \"$staging/sbin/reboot\"', rescue)
+
+
+class RebootTrace(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.boot = self.root / "boot-id"
+        self.boot.write_text("test-boot\n")
+        self.devices = (self.root / "console", self.root / "pmsg")
+        self.enterContext(mock.patch.object(reboot, "BOOT_ID", self.boot))
+        self.enterContext(mock.patch.object(reboot, "TRACE_DEVICES", self.devices))
+
+    def character_devices(self):
+        for device in self.devices:
+            device.touch()
+        original = os.fstat
+
+        def character(descriptor):
+            fields = list(original(descriptor))
+            fields[0] = stat.S_IFCHR | 0o600
+            return os.stat_result(fields)
+
+        self.enterContext(mock.patch.object(os, "fstat", side_effect=character))
+
+    def test_missing_devices_are_not_created(self):
+        self.assertFalse(reboot.trace("finish-enter"))
+        self.assertFalse(any(device.exists() for device in self.devices))
+
+    def test_regular_files_and_symlinks_are_not_written(self):
+        self.devices[0].write_text("preserve")
+        self.devices[1].symlink_to(self.devices[0])
+        self.assertFalse(reboot.trace("finish-enter"))
+        self.assertEqual(self.devices[0].read_text(), "preserve")
+
+    def test_markers_include_boot_and_time_in_one_bounded_line(self):
+        self.character_devices()
+        with mock.patch.object(reboot.time, "monotonic_ns", return_value=42):
+            self.assertTrue(reboot.trace("finish-enter", "bad\nline\r" + "x" * 900))
+        for device in self.devices:
+            data = device.read_bytes()
+            self.assertTrue(data.startswith(b"reboot-bootloader boot=test-boot monotonic_ns=42 stage=finish-enter bad?line?"))
+            self.assertLessEqual(len(data), 769)
+            self.assertEqual(data.count(b"\n"), 1)
+
+    def test_one_failed_backend_does_not_skip_the_other(self):
+        self.character_devices()
+        original = os.write
+        calls = []
+
+        def write(descriptor, data):
+            calls.append(descriptor)
+            if len(calls) == 1:
+                raise OSError(errno.EIO, "simulated console failure")
+            return original(descriptor, data)
+
+        with mock.patch.object(os, "write", side_effect=write):
+            self.assertTrue(reboot.trace("finish-enter"))
+        self.assertEqual(len(calls), 2)
+        self.assertIn("stage=finish-enter", self.devices[1].read_text())
+
+    def test_short_write_and_missing_boot_id_do_not_raise(self):
+        self.character_devices()
+        self.boot.unlink()
+        with mock.patch.object(os, "write", return_value=0):
+            self.assertFalse(reboot.trace("finish-enter"))
+        self.assertTrue(reboot.trace("finish-enter"))
+        self.assertIn("boot=unknown", self.devices[0].read_text())
 
 
 if __name__ == "__main__":
