@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import contextlib
 import errno
 import logging
 import subprocess
@@ -108,6 +109,93 @@ class ChargeGuardTests(unittest.TestCase):
         self.assertEqual(self.writes, [])
         self.assertEqual(self.module.read_behaviour(self.control), "auto")
 
+    @contextlib.contextmanager
+    def split_input_limits(self, source=500000, user=3000000):
+        """Model a setter for the user cap and readback of min(source, user)."""
+        caps = types.SimpleNamespace(source=source, user=user, present=True)
+        write = Path.write_text
+
+        def read_limit(path, *args, **kwargs):
+            if path == self.input_limit:
+                if not caps.present:
+                    raise FileNotFoundError("simulated controller removal")
+                return str(min(caps.source, caps.user)) + "\n"
+            return self.raw_read(path, *args, **kwargs)
+
+        def write_limit(path, data, *args, **kwargs):
+            result = write(path, data, *args, **kwargs)
+            if path == self.input_limit:
+                caps.user = int(data)
+            return result
+
+        with patch.object(Path, "read_text", read_limit), \
+                patch.object(Path, "write_text", write_limit):
+            yield caps
+
+    def test_source_cap_does_not_hide_an_unset_user_ceiling(self):
+        for source in (0, 100000, 500000):
+            with self.subTest(source=source), self.split_input_limits(source) as caps:
+                self.guard.poll()
+                self.assertEqual(caps.user, source)
+                caps.source = 1500000
+                self.assertLessEqual(int(self.input_limit.read_text()), 500000)
+        self.assertEqual(self.writes, [])
+
+    def test_split_caps_keep_a_lower_user_request(self):
+        with self.split_input_limits(source=1500000, user=250000) as caps:
+            self.guard.poll()
+            self.assertEqual(caps.user, 250000)
+        self.assertEqual(self.writes, [])
+
+    def test_user_ceiling_is_reestablished_after_reprobe(self):
+        with self.split_input_limits() as caps:
+            self.guard.poll()
+            caps.present = False
+            self.guard.poll()
+            caps.user = 3000000
+            caps.present = True
+            self.guard.poll()
+            caps.source = 1500000
+            self.assertEqual(int(self.input_limit.read_text()), 500000)
+        self.assertEqual(self.input_writes, [(self.input_limit, 500000)] * 2)
+
+    def test_user_ceiling_survives_reprobe_between_polls_and_process_restart(self):
+        with self.split_input_limits() as caps:
+            self.guard.poll()
+            for restart in (False, True):
+                with self.subTest(restart=restart):
+                    caps.source = 500000
+                    caps.user = 3000000
+                    if restart:
+                        self.guard = self.module.ChargeGuard(self.root, state=self.state)
+                    self.guard.poll()
+                    caps.source = 1500000
+                    self.assertEqual(int(self.input_limit.read_text()), 500000)
+        self.assertEqual(self.input_writes, [(self.input_limit, 500000)] * 3)
+
+    def test_failed_user_ceiling_write_inhibits_even_with_a_low_source_cap(self):
+        with self.split_input_limits() as caps:
+            self.input_write_errors = [OSError(errno.EIO, "simulated input write error")]
+            self.guard.poll()
+            self.assertEqual(caps.user, 3000000)
+            self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+            self.guard.poll()
+            caps.source = 1500000
+            self.assertEqual(int(self.input_limit.read_text()), 500000)
+            self.assertEqual(self.module.read_behaviour(self.control), "auto")
+
+    def test_short_input_write_inhibits(self):
+        write = Path.write_text
+
+        def short_write(path, data, *args, **kwargs):
+            if path == self.input_limit:
+                return len(data) - 1
+            return write(path, data, *args, **kwargs)
+
+        with patch.object(Path, "write_text", short_write):
+            self.guard.poll()
+        self.assertEqual(self.module.read_behaviour(self.control), "inhibit-charge")
+
     def test_input_ceiling_is_reapplied_after_boot_and_process_restart(self):
         for restart in (False, True, False):
             self.raw_write(self.input_limit, "1500000\n")
@@ -124,7 +212,8 @@ class ChargeGuardTests(unittest.TestCase):
                 self.raw_write(self.input_limit, str(current) + "\n")
                 self.guard.poll()
                 self.assertEqual(int(self.input_limit.read_text()), current)
-        self.assertEqual(self.input_writes, [])
+        self.assertEqual(self.input_writes,
+                         [(self.input_limit, current) for current in (0, 250000, 500000)])
         self.assertEqual(self.writes, [])
 
     def test_failed_input_write_inhibits_and_retries(self):
@@ -252,7 +341,7 @@ class ChargeGuardTests(unittest.TestCase):
         self.raw_write(unrelated, "1500000\n")
         self.guard.poll()
         self.assertEqual(int(unrelated.read_text()), 1500000)
-        self.assertEqual(self.input_writes, [])
+        self.assertEqual(self.input_writes, [(self.input_limit, 500000)])
 
     def test_input_current_environment_and_validation(self):
         self.assertEqual(self.module.Limits().max_input_ua, 500000)

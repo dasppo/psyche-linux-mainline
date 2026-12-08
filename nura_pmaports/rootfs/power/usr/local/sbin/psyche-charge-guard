@@ -89,16 +89,21 @@ def cap_input_current(control, maximum):
         current = int(text)
         if current < 0:
             raise ValueError("input current limit must be nonnegative")
-        if current <= maximum:
-            return True
-        control.write_text(str(maximum) + "\n", encoding="ascii")
+        # The readback can be a source cap rather than the driver's user cap.
+        # Always establish the user ceiling, including after reprobe or restart,
+        # without raising a lower limit already in effect.
+        requested = min(current, maximum)
+        text = str(requested) + "\n"
+        if control.write_text(text, encoding="ascii") != len(text):
+            raise OSError("incomplete input current limit write")
         applied = int(control.read_text(encoding="ascii"))
-        if not 0 <= applied <= maximum:
+        if not 0 <= applied <= requested:
             raise ValueError("input current readback exceeds the requested ceiling")
     except (OSError, ValueError) as error:
         LOG.error("Could not cap %s (%s), requesting charge inhibition", control, error)
         return False
-    LOG.info("Verified input current limit %s on %s", applied, control)
+    log = LOG.info if current > maximum else LOG.debug
+    log("Verified input current limit %s on %s", applied, control)
     return True
 
 

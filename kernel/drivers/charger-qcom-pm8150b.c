@@ -744,7 +744,8 @@ static int smb5_probe(struct platform_device *pdev)
 	chip->dev = &pdev->dev;
 	chip->name = pdev->name;
 	mutex_init(&chip->current_limit_lock);
-	chip->user_current_limit_ua = PSYCHE_MAX_USBIN_UA;
+	/* Keep APSD conservative until userspace explicitly raises the user cap. */
+	chip->user_current_limit_ua = SDP_CURRENT_UA;
 	chip->charger_current_limit_ua = SDP_CURRENT_UA;
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
