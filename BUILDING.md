@@ -298,10 +298,11 @@ service supervision.
 `make distro-profile DISTRO=<name>` validates an entry and prints whether the
 distribution is `supported`, `preview` or still a `scaffold`, and `make assemble`
 refuses a scaffold, naming the adapter files it still needs, instead of falling
-back to another distribution. `preview` means the assembler and auditor exist and
-an image builds and reads back, but the desktop session wiring and the board
-services (charge guard, keyed input policy, boot-success marker, sensors, NFC)
-are not implemented for that family yet; the build prints that on every use. Members of one family share a single assembler and
+back to another distribution. `preview` means the assembler and auditor exist, an
+image builds and reads back, and the shared board userspace with its units is
+installed and audited, but the desktop session wiring, the sensors and NFC are
+not implemented for that family yet; the build prints exactly that on every use.
+Members of one family share a single assembler and
 auditor, and every distribution using the same init system installs the same
 supervision assets, so adding a distribution does not fork the build or the
 services.

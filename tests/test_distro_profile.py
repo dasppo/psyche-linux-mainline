@@ -181,7 +181,10 @@ class DistroCommandLine(unittest.TestCase):
                 result = self.run_cli("require-buildable", name)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("preview", result.stderr)
-                self.assertIn("board services", result.stderr)
+                # A preview image already installs and audits the shared board
+                # userspace, so the note names only what is genuinely missing.
+                self.assertIn("sensors and NFC", result.stderr)
+                self.assertIn("boot-success services are installed", result.stderr)
 
     def test_a_preview_adapter_still_has_to_exist(self):
         # The whole family points at the absent assembler: a single member would

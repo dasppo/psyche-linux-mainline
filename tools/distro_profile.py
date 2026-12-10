@@ -18,9 +18,10 @@ distributions is split along two axes:
 
 An adapter is ``supported`` only when its assembler and auditor exist and an
 image built by it has been read back end to end. ``preview`` means the adapter
-exists and assembles, but the desktop closure and the board services have not
-reached parity with the default distribution yet; asking for it succeeds and
-prints exactly that. A ``scaffold`` adapter has published its service contract
+exists and assembles, the shared board userspace and its units are installed and
+audited, but the desktop session wiring, the sensors and NFC have not reached
+parity with the default distribution yet; asking for it succeeds and prints
+exactly that. A ``scaffold`` adapter has published its service contract
 but cannot assemble an image at all; asking for it is an error that names what
 is missing, never a silent fallback to the default distribution.
 """
@@ -37,8 +38,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DISTRO = "alpine"
 # What a preview adapter does not claim. Printed on every use so a preview image
 # is never mistaken for one at parity with the deployed distribution.
-PREVIEW_NOTE = ("desktop session wiring and the board services (charge guard, keyd, "
-                "boot success, sensors, NFC) are not implemented for this family")
+PREVIEW_NOTE = ("desktop session wiring, sensors and NFC are not implemented for "
+                "this family; the charge guard, keyd and boot-success services are "
+                "installed and audited")
 STATUSES = ("supported", "preview", "scaffold")
 INIT_SYSTEMS = ("openrc", "systemd")
 PACKAGE_MANAGERS = ("apk", "dpkg", "pacman")
