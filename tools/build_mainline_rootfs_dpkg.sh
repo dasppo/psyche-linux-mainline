@@ -124,6 +124,18 @@ if [[ -n $requested ]]; then
     fi
 fi
 
+# The index decides which versions the resolver may pick and the pool supplies
+# the payloads, so both are part of what this image was built from.
+input_arguments=(--input "base=$base")
+if [[ -n $requested ]]; then
+    input_arguments+=(--input "index=$index")
+    for deb in ${debs[@]+"${debs[@]}"}; do
+        input_arguments+=(--input "package=$deb")
+    done
+fi
+python3 "$root/tools/build_inputs.py" --output "$output" --family dpkg \
+    --distro "$distro" "${input_arguments[@]}" >/dev/null
+
 # Board userspace is distribution independent and lives in shared/; only the
 # supervision differs, which is why the units below come from services/systemd.
 for relative in usr/local/sbin/psyche-usb-gadget usr/local/sbin/psyche-keyd \

@@ -125,6 +125,19 @@ if [[ -n $requested ]]; then
     fi
 fi
 
+# Arch is a rolling distribution: the same package list yields different
+# versions next week. Record the sync databases and the packages the resolver
+# selected so a later build can be compared against this one.
+input_arguments=(--input "base=$base")
+for database in $databases; do
+    input_arguments+=(--input "database=$database")
+done
+for package in ${packages[@]+"${packages[@]}"}; do
+    input_arguments+=(--input "package=$package")
+done
+python3 "$root/tools/build_inputs.py" --output "$output" --family pacman \
+    --distro "$distro" "${input_arguments[@]}" >/dev/null
+
 # Board userspace is distribution independent and lives in shared/; only the
 # supervision differs, which is why the units below come from services/systemd.
 for relative in usr/local/sbin/psyche-usb-gadget usr/local/sbin/psyche-keyd \

@@ -867,6 +867,20 @@ python3 "$ROOT_DIR/tools/restore_rootfs_special_modes.py" "$ROOTFS"
 mkfs.ext4 -q -F -b 4096 -L nura-psyche -d "$ROOTFS" "$OUT_IMG" "$IMG_SIZE"
 EOF
 
+# Record what the image was assembled from. The signed indexes decide which
+# package versions apk may pick and the minirootfs supplies everything the
+# overlays do not, so both are named here for a later build to compare against.
+input_arguments=(--input "base=$minirootfs_tgz")
+for cache_source in "$cache_base" "${PSYCHE_APK_EXTRA_CACHE:-}"; do
+    [[ -n $cache_source && -d $cache_source ]] || continue
+    for index_file in "$cache_source"/APKINDEX.*.tar.gz; do
+        [[ -f $index_file ]] || continue
+        input_arguments+=(--input "index=$index_file")
+    done
+done
+python3 "$root/tools/build_inputs.py" --output "$output" --family alpine \
+    --distro "${DISTRO:-alpine}" "${input_arguments[@]}" >/dev/null
+
 e2fsck -fn "$image"
 python3 "$root/tools/audit_mainline_rootfs.py" "$image" "$bundle" "$hardware"
 chmod 0600 "$image"

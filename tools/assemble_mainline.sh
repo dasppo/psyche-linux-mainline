@@ -45,6 +45,10 @@ python3 "$root/tools/audit_mainline_dtb.py" "$bundle/sm8250-xiaomi-psyche.dtb"
 bash "$root/tools/build_mainline_initramfs.sh" "$bundle" "$work"
 bash "$root/tools/pack_mainline_boot.sh" "$bundle" "$work"
 DISTRO="$distro" DESKTOP="$desktop" bash "$rootfs_builder" "$bundle" "$work"
+# Every family adapter records the offline inputs it resolved; without the record
+# the pair cannot be compared against a later build, so this is not optional.
+[[ -f $work/build-inputs.json ]] || {
+    echo '[FAIL] The rootfs assembler did not record its build inputs' >&2; exit 1; }
 rm -f -- "$work/psyche-initramfs.cpio.gz"
 install -m 0600 "$bundle/source.commit" "$work/"
 sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1 > "$work/kernel-bundle.id"
@@ -60,10 +64,12 @@ python3 "$root/tools/release_manifest.py" create \
     --userspace-commit "$userspace_commit" \
     --userspace-source-id "$userspace_id" \
     --distro "$distro" \
+    --build-inputs "$work/build-inputs.json" \
     --output "$work/compatibility.json" >/dev/null
 python3 "$root/tools/release_manifest.py" verify "$work/compatibility.json" --bundle "$bundle"
 (cd "$work" && sha256sum psyche-boot-v2.img psyche-rootfs.img compatibility.json \
-    desktop-profile.json userspace.commit userspace.id desktop kernel-bundle.id source.commit > SHA256SUMS \
+    desktop-profile.json build-inputs.json userspace.commit userspace.id desktop \
+    kernel-bundle.id source.commit > SHA256SUMS \
     && sha256sum -c SHA256SUMS)
 mv -T --no-clobber -- "$work" "$final"
 [[ ! -e "$work" ]]

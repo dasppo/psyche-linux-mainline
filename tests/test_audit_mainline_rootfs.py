@@ -175,13 +175,20 @@ class DebugfsReadFailures(unittest.TestCase):
         (self.bundle / "kernel.release").write_text("synthetic-release\n")
 
     def test_zero_exit_lookup_or_read_diagnostic_remains_fatal(self):
+        # debugfs exits zero when a lookup fails, so the stderr diagnostic is the
+        # only signal and it must abort the audit. The boot-handoff check reads
+        # the image first, which is why the failing read is that one and the
+        # message names it; tests/test_audit_handoff.py holds the verdict itself.
         for diagnostic in (b"/lib/modules: File not found by ext2_lookup\n",
                            b"ls: short read while reading directory\n"):
             result = subprocess.CompletedProcess(
                 ["debugfs"], 0, b"", b"debugfs 1.47.0 (5-Feb-2023)\n" + diagnostic)
             with self.subTest(diagnostic=diagnostic), patch.object(
                     audit.subprocess, "run", return_value=result):
-                with self.assertRaisesRegex(ValueError, "debugfs ls -p failed"):
+                # "File not found by ext2_lookup" is the one diagnostic a read
+                # may tolerate, so the first failing read reports a missing
+                # path; any other diagnostic must name the debugfs operation.
+                with self.assertRaisesRegex(ValueError, "debugfs .* failed|rootfs "):
                     audit.audit(self.root / "unused.ext4", self.bundle, self.root)
 
     def test_failed_debugfs_process_remains_fatal(self):

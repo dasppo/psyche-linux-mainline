@@ -143,13 +143,16 @@ def write_manifest(output, manifest):
 
 
 def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id, output,
-           distro=distro_profile.DEFAULT_DISTRO):
+           distro=distro_profile.DEFAULT_DISTRO, build_inputs=None):
     # The rootfs is produced by one distribution adapter, so the pair has to
     # record which one: two images with the same kernel bundle are otherwise
     # indistinguishable once they leave this checkout.
     distro_label = distro_profile.manifest_label(distro)
-    guard_output(output, (("boot image", boot), ("rootfs image", rootfs),
-                          ("desktop profile", desktop_profile)))
+    artifacts = [("boot image", boot), ("rootfs image", rootfs),
+                 ("desktop profile", desktop_profile)]
+    if build_inputs is not None:
+        artifacts.append(("build input record", build_inputs))
+    guard_output(output, artifacts)
     require(bundle.is_dir(), f"Missing kernel bundle: {bundle}")
     bundle_id = verify_manifest(bundle)
     require(boot.is_file(), f"Missing boot image: {boot}")
@@ -166,6 +169,13 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
     boot_name = sibling(boot, output, "Boot image")
     rootfs_name = sibling(rootfs, output, "Rootfs image")
     profile_name = sibling(desktop_profile, output, "Desktop profile")
+    # The record of what the image was built from travels with the pair: a
+    # rolling distribution can never be rebuilt from a package list alone.
+    inputs = None
+    if build_inputs is not None:
+        require(build_inputs.is_file(), f"Missing build input record: {build_inputs}")
+        inputs = {"file": sibling(build_inputs, output, "Build input record"),
+                  "sha256": file_digest(build_inputs)}
     require(len({boot_name, rootfs_name, profile_name}) == 3,
             "Boot image, rootfs image and desktop profile must have distinct names")
     manifest = {
@@ -199,6 +209,8 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
             "desktop_profile_file": profile_name,
         },
     }
+    if inputs is not None:
+        manifest["rootfs"]["build_inputs"] = inputs
     write_manifest(output, manifest)
     return manifest
 
@@ -229,6 +241,14 @@ def verify(manifest_path, bundle=None):
     require(file_digest(rootfs_path) == rootfs["image_sha256"], "Rootfs image hash mismatch")
     require(file_digest(profile_path) == rootfs["desktop_profile_sha256"],
             "Desktop profile hash mismatch")
+    # Manifests written before the record existed are still valid; one that
+    # names a record must contain that exact record.
+    inputs = rootfs.get("build_inputs")
+    if inputs is not None:
+        inputs = require_object(inputs, "Build input record")
+        inputs_path = artifact_path(base, inputs["file"], "Build input record")
+        require(file_digest(inputs_path) == inputs["sha256"],
+                "Build input record hash mismatch")
     profile = require_object(load_json(profile_path), "Desktop profile")
     require(profile.get("desktop") == rootfs["desktop"], "Desktop profile name mismatch")
     require(boot["initramfs_source_id"] == source_id(INITRAMFS_SOURCES),
@@ -260,6 +280,8 @@ def main():
     create_parser.add_argument("--userspace-source-id", required=True)
     create_parser.add_argument("--distro", default=distro_profile.DEFAULT_DISTRO,
                                choices=tuple(distro_profile.DISTROS))
+    create_parser.add_argument("--build-inputs", type=Path,
+                               help="record of the offline inputs the rootfs used")
     create_parser.add_argument("--output", type=Path, required=True)
 
     verify_parser = subparsers.add_parser("verify")
@@ -271,7 +293,8 @@ def main():
         if args.command == "create":
             create(args.bundle.resolve(), args.boot.resolve(), args.rootfs.resolve(),
                    args.desktop_profile.resolve(), args.userspace_commit,
-                   args.userspace_source_id, args.output.resolve(), args.distro)
+                   args.userspace_source_id, args.output.resolve(), args.distro,
+                   args.build_inputs.resolve() if args.build_inputs else None)
             print(args.output.resolve())
         else:
             manifest = verify(args.manifest.resolve(),

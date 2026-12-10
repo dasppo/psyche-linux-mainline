@@ -61,6 +61,44 @@ class ReleaseManifest(unittest.TestCase):
         self.assertEqual(manifest["rootfs"]["distro"], "arch")
         self.assertEqual(release_manifest.verify(self.output)["rootfs"]["distro"], "arch")
 
+    def test_the_record_of_offline_inputs_is_bound_to_the_pair(self):
+        record = self.base / "build-inputs.json"
+        record.write_text(json.dumps(
+            {"schema": 1, "family": "pacman", "distro": "arch",
+             "inputs": [{"role": "base", "file": "base.tar.gz", "bytes": 4, "sha256": "0" * 64}]}) + "\n")
+        manifest = release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output, "arch",
+            build_inputs=record)
+        self.assertEqual(manifest["rootfs"]["build_inputs"]["file"], "build-inputs.json")
+        self.assertEqual(manifest["rootfs"]["build_inputs"]["sha256"],
+                         release_manifest.file_digest(record))
+        self.assertEqual(release_manifest.verify(self.output)["rootfs"]["build_inputs"]["file"],
+                         "build-inputs.json")
+
+    def test_a_changed_input_record_no_longer_verifies(self):
+        # The record is why a later build can be compared with this one, so a
+        # modified record must fail the same way a modified image does.
+        record = self.base / "build-inputs.json"
+        record.write_text(json.dumps({"schema": 1, "family": "pacman", "distro": "arch",
+                                      "inputs": []}) + "\n")
+        release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output, "arch",
+            build_inputs=record)
+        record.write_text(json.dumps({"schema": 1, "family": "pacman", "distro": "arch",
+                                      "inputs": [{"role": "base"}]}) + "\n")
+        with self.assertRaises(ValueError):
+            release_manifest.verify(self.output)
+
+    def test_a_manifest_without_the_record_still_verifies(self):
+        # Images assembled before the record existed keep working.
+        release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output)
+        manifest = release_manifest.verify(self.output)
+        self.assertNotIn("build_inputs", manifest["rootfs"])
+
     def test_legacy_alpine_label_still_verifies(self):
         # Manifests written before the distribution registry recorded this label
         # and are still the ones describing deployed images.
