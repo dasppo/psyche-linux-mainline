@@ -16,8 +16,8 @@ import distro_profile
 
 DEBIAN_FAMILY_ADAPTERS = ["tools/build_mainline_rootfs_dpkg.sh",
                           "tools/audit_dpkg_rootfs.py"]
-ARCH_ADAPTERS = ["tools/build_mainline_rootfs_arch.sh",
-                 "tools/audit_arch_rootfs.py"]
+PACMAN_ADAPTERS = ["tools/build_mainline_rootfs_pacman.sh",
+                   "tools/audit_pacman_rootfs.py"]
 
 
 class DistroRegistry(unittest.TestCase):
@@ -87,16 +87,22 @@ class DistroRegistry(unittest.TestCase):
         self.assertIn("unsupported distribution", str(caught.exception))
 
     def test_scaffolds_cannot_assemble_and_name_what_is_missing(self):
-        expected = {"arch": ARCH_ADAPTERS}
-        for name, adapters in expected.items():
-            with self.subTest(distro=name):
-                self.assertFalse(distro_profile.buildable(name))
-                self.assertEqual(distro_profile.missing_adapters(name), adapters)
-                with self.assertRaises(ValueError) as caught:
-                    distro_profile.require_buildable(name)
-                message = str(caught.exception)
-                self.assertIn("scaffold", message)
-                self.assertIn("alpine", message)
+        # No registered adapter is a scaffold any more, so the state is exercised
+        # through a synthetic entry: the registry still has to refuse one, name
+        # the missing files and point at the default distribution.
+        scaffold = dict(distro_profile.DISTROS["arch"], status="scaffold",
+                        rootfs_builder="tools/build_mainline_rootfs_absent.sh",
+                        rootfs_auditor="tools/audit_absent_rootfs.py")
+        with mock.patch.dict(distro_profile.DISTROS, {"arch": scaffold}):
+            self.assertFalse(distro_profile.buildable("arch"))
+            self.assertEqual(distro_profile.missing_adapters("arch"),
+                             ["tools/build_mainline_rootfs_absent.sh",
+                              "tools/audit_absent_rootfs.py"])
+            with self.assertRaises(ValueError) as caught:
+                distro_profile.require_buildable("arch")
+        message = str(caught.exception)
+        self.assertIn("scaffold", message)
+        self.assertIn("alpine", message)
 
     def test_supported_distribution_may_not_omit_an_adapter(self):
         broken = dict(distro_profile.DISTROS["alpine"],
@@ -144,10 +150,11 @@ class DistroCommandLine(unittest.TestCase):
                 self.assertEqual(listed[name]["missing_adapters"], [])
                 self.assertEqual(listed[name]["init_system"], "systemd")
         with self.subTest(distro="arch"):
-            self.assertFalse(listed["arch"]["buildable"])
-            self.assertEqual(listed["arch"]["status"], "scaffold")
-            self.assertTrue(listed["arch"]["missing_adapters"])
+            self.assertTrue(listed["arch"]["buildable"])
+            self.assertEqual(listed["arch"]["status"], "preview")
+            self.assertEqual(listed["arch"]["missing_adapters"], [])
             self.assertEqual(listed["arch"]["init_system"], "systemd")
+            self.assertEqual(listed["arch"]["package_manager"], "pacman")
 
     def test_property_returns_resolved_paths(self):
         for key in ("service_assets", "rootfs_builder", "rootfs_auditor", "usb_service"):
@@ -156,16 +163,18 @@ class DistroCommandLine(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(result.stdout.strip().startswith(str(ROOT)))
 
-    def test_require_buildable_exits_nonzero_for_every_scaffold(self):
-        for name in ("arch",):
+    def test_every_registered_distribution_can_be_assembled(self):
+        # The registry keeps a scaffold state for future families; none of the
+        # four registered targets is one, so every name has to pass the gate.
+        for name in distro_profile.DISTROS:
             with self.subTest(distro=name):
+                self.assertTrue(distro_profile.buildable(name))
+                self.assertEqual(distro_profile.missing_adapters(name), [])
                 result = self.run_cli("require-buildable", name)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("[FAIL]", result.stderr)
-        self.assertEqual(self.run_cli("require-buildable", "alpine").returncode, 0)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_preview_assembles_but_states_what_it_does_not_claim(self):
-        for name in ("debian", "ubuntu"):
+        for name in ("debian", "ubuntu", "arch"):
             with self.subTest(distro=name):
                 self.assertTrue(distro_profile.buildable(name))
                 self.assertEqual(distro_profile.missing_adapters(name), [])
@@ -188,14 +197,14 @@ class DistroCommandLine(unittest.TestCase):
                           str(caught.exception))
             self.assertFalse(distro_profile.buildable("ubuntu"))
 
-    def test_validate_reports_the_state_so_a_scaffold_is_not_mistaken_for_ready(self):
+    def test_validate_reports_the_state_so_a_preview_is_not_mistaken_for_ready(self):
         supported = self.run_cli("validate", "alpine")
         self.assertEqual(supported.returncode, 0, supported.stderr)
         self.assertIn("supported", supported.stdout)
-        scaffold = self.run_cli("validate", "arch")
-        self.assertEqual(scaffold.returncode, 0, scaffold.stderr)
-        self.assertIn("scaffold", scaffold.stdout)
-        self.assertIn("build_mainline_rootfs_arch.sh", scaffold.stdout)
+        preview = self.run_cli("validate", "arch")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("preview", preview.stdout)
+        self.assertIn("arch/systemd/pacman", preview.stdout)
 
     def test_unknown_property_fails_instead_of_printing_a_blank_line(self):
         result = self.run_cli("property", "alpine", "nonexistent")
