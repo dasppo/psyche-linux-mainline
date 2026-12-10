@@ -40,6 +40,8 @@ ESSENTIAL = (
     "CONFIG_BRIDGE",
     "CONFIG_NF_TABLES",
     "CONFIG_NF_NAT",
+    "CONFIG_NETFILTER_XTABLES_LEGACY",
+    "CONFIG_IP_NF_IPTABLES_LEGACY",
     "CONFIG_IP_NF_TARGET_MASQUERADE",
 )
 
@@ -56,7 +58,9 @@ class KernelSupport(unittest.TestCase):
         for symbol in ("CONFIG_NAMESPACES=y", "CONFIG_NET_NS=y", "CONFIG_PID_NS=y",
                        "CONFIG_USER_NS=y", "CONFIG_CGROUPS=y", "CONFIG_MEMCG=y",
                        "CONFIG_CGROUP_PIDS=y", "CONFIG_OVERLAY_FS=y", "CONFIG_VETH=y",
-                       "CONFIG_BRIDGE=y", "CONFIG_NF_TABLES=y", "CONFIG_SECCOMP_FILTER=y",
+                       "CONFIG_BRIDGE=y", "CONFIG_NF_TABLES=y",
+                       "CONFIG_NETFILTER_XTABLES_LEGACY=y",
+                       "CONFIG_IP_NF_IPTABLES_LEGACY=y", "CONFIG_SECCOMP_FILTER=y",
                        "CONFIG_KEYS=y"):
             with self.subTest(setting=symbol):
                 self.assertIn(symbol, required)

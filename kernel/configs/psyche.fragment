@@ -263,7 +263,9 @@ CONFIG_SECCOMP_FILTER=y
 CONFIG_KEYS=y
 CONFIG_POSIX_MQUEUE=y
 # Container networking: bridge, veth pairs, overlay networks and the netfilter
-# rules Docker installs for port publishing and outbound masquerading.
+# rules Docker installs for port publishing and outbound masquerading. Since 7.2
+# the iptables filter and NAT tables depend on the legacy x_tables path, which
+# the legacy `iptables` binary of the rootfs needs.
 CONFIG_VETH=y
 CONFIG_BRIDGE=y
 CONFIG_BRIDGE_NETFILTER=y
@@ -271,6 +273,8 @@ CONFIG_NETFILTER=y
 CONFIG_NF_CONNTRACK=y
 CONFIG_NF_TABLES=y
 CONFIG_NF_NAT=y
+CONFIG_NETFILTER_XTABLES_LEGACY=y
+CONFIG_IP_NF_IPTABLES_LEGACY=y
 CONFIG_IP_NF_IPTABLES=y
 CONFIG_IP_NF_FILTER=y
 CONFIG_IP_NF_NAT=y
