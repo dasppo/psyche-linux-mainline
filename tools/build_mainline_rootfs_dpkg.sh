@@ -107,13 +107,30 @@ if [[ -n $requested ]]; then
     fi
 fi
 
-install -D -m 0755 "$shared/usr/local/sbin/psyche-usb-gadget" "$rootfs/usr/local/sbin/psyche-usb-gadget"
+# Board userspace is distribution independent and lives in shared/; only the
+# supervision differs, which is why the units below come from services/systemd.
+for relative in usr/local/sbin/psyche-usb-gadget usr/local/sbin/psyche-keyd \
+                usr/local/sbin/psyche-session-switch usr/local/sbin/psyche-charge-guard \
+                usr/local/sbin/psyche-eventd usr/local/sbin/psyche-boot-success \
+                usr/local/sbin/reboot-bootloader usr/local/bin/psyche-events; do
+    install -D -m 0755 "$shared/$relative" "$rootfs/$relative"
+done
 install -D -m 0644 "$shared/etc/umtprd/umtprd.conf" "$rootfs/etc/umtprd/umtprd.conf"
+install -D -m 0644 "$shared/etc/psyche-keyd.conf" "$rootfs/etc/psyche-keyd.conf"
+# The boot-success helper imports the board library from ../lib/psyche.
+install -D -m 0644 "$root/tools/qcom_boot_success.py" \
+    "$rootfs/usr/local/lib/psyche/qcom_boot_success.py"
 install -D -m 0755 "$umtprd_binary" "$rootfs/usr/bin/umtprd"
 install -d -m 0755 "$rootfs/etc/systemd/system"
-for unit in psyche-usb-prepare.service umtprd.service psyche-usb-bind.service; do
+for unit in psyche-usb-prepare.service umtprd.service psyche-usb-bind.service \
+            psyche-eventd.service psyche-keyd.service psyche-charge-guard.service \
+            psyche-boot-success.service; do
     install -m 0644 "$services/etc/systemd/system/$unit" "$rootfs/etc/systemd/system/$unit"
 done
+if [[ -n ${PSYCHE_BOOT_SUCCESS_CONFIG:-} ]]; then
+    require_file "$PSYCHE_BOOT_SUCCESS_CONFIG"
+    install -D -m 0600 "$PSYCHE_BOOT_SUCCESS_CONFIG" "$rootfs/etc/psyche-boot-success.json"
+fi
 if (( unpacked )); then
     install -m 0644 "$services/etc/systemd/system/psyche-dpkg-configure.service" \
         "$rootfs/etc/systemd/system/psyche-dpkg-configure.service"
@@ -134,7 +151,9 @@ cp -a -- "$bundle/modules/lib/modules" "$rootfs/lib/"
 
 # Supervision: systemd resolves the units offline through --root, which writes
 # the same enablement symlinks a running system would.
-enable_units=(psyche-usb-prepare.service umtprd.service psyche-usb-bind.service)
+enable_units=(psyche-usb-prepare.service umtprd.service psyche-usb-bind.service
+              psyche-eventd.service psyche-keyd.service psyche-charge-guard.service
+              psyche-boot-success.service)
 (( unpacked )) && enable_units+=(psyche-dpkg-configure.service)
 systemctl --root="$rootfs" enable "${enable_units[@]}"
 # getty@ starts when the gadget creates the tty, so the serial console needs no

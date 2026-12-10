@@ -21,6 +21,14 @@ from verify_kernel_bundle import MODULES, file_digest, require
 ROOT = Path(__file__).resolve().parents[1]
 SHARED = ROOT / "shared/rootfs"
 UNITS = ("psyche-usb-prepare.service", "umtprd.service", "psyche-usb-bind.service")
+# Board userspace installed from shared/: the same payload the Alpine image
+# carries, supervised here by units instead of OpenRC scripts.
+BOARD_FILES = ("usr/local/sbin/psyche-keyd", "usr/local/sbin/psyche-session-switch",
+               "usr/local/sbin/psyche-charge-guard", "usr/local/sbin/psyche-eventd",
+               "usr/local/sbin/psyche-boot-success", "usr/local/sbin/reboot-bootloader",
+               "usr/local/bin/psyche-events")
+BOARD_UNITS = ("psyche-eventd.service", "psyche-keyd.service",
+               "psyche-charge-guard.service", "psyche-boot-success.service")
 FIRST_BOOT = "psyche-dpkg-configure.service"
 
 
@@ -128,6 +136,27 @@ def audit(image, bundle, distro, containers, root_password_hash):
         target = link_target(image, f"/etc/systemd/system/multi-user.target.wants/{unit}")
         require(target == f"/etc/systemd/system/{unit}",
                 f"Unit is not enabled: {unit} ({target!r})")
+    for relative in BOARD_FILES:
+        require(read_image(image, "cat", f"/{relative}") ==
+                (SHARED / relative).read_bytes(),
+                f"Board userspace differs from shared/: {relative}")
+        actual = stat_mode(image, f"/{relative}")
+        require(actual is not None and actual[0] == 0o755 and actual[1:] == (0, 0),
+                f"Wrong mode or owner on /{relative}: {actual!r}")
+    require(read_image(image, "cat", "/etc/psyche-keyd.conf") ==
+            (SHARED / "etc/psyche-keyd.conf").read_bytes(),
+            "Hardware key policy differs from shared/")
+    require(read_image(image, "cat", "/usr/local/lib/psyche/qcom_boot_success.py") ==
+            (ROOT / "tools/qcom_boot_success.py").read_bytes(),
+            "Boot-success helper differs from tools/")
+    for unit in BOARD_UNITS:
+        require(read_image(image, "cat", f"/etc/systemd/system/{unit}") ==
+                (ROOT / "services/systemd/etc/systemd/system" / unit).read_bytes(),
+                f"Unit differs from services/systemd: {unit}")
+        target = link_target(image, f"/etc/systemd/system/multi-user.target.wants/{unit}")
+        require(target == f"/etc/systemd/system/{unit}",
+                f"Board unit is not enabled: {unit} ({target!r})")
+
     # systemd's own getty template is the serial console on this family: it
     # starts when the gadget creates the tty, so no wrapper process is needed.
     require(link_target(image, "/etc/systemd/system/getty.target.wants/getty@ttyGS0.service")
