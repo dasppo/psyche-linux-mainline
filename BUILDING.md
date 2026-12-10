@@ -318,6 +318,16 @@ offline image could only unpack. The payload those services run lives in
 `shared/rootfs/`, so both families install the same daemons and only the
 supervision differs.
 
+The boot image is shared and distribution-neutral. After mounting the rootfs
+image, the initramfs proves that the image can execute by running its own
+`/bin/sh` inside the chroot, which also resolves absolute `lib -> usr/lib`
+symlinks against the new root instead of the initramfs. It then follows the init
+the image actually ships: an image with `/bin/busybox` must have `/sbin/init`
+resolve to that binary, and any other image only needs an executable
+`/sbin/init`. The module directory and the kernel bundle ID are read back through
+the same rootfs shell. One boot image therefore hands off to an OpenRC Alpine
+image and to a systemd Debian, Ubuntu or Arch image alike.
+
 ### The dpkg family
 
 `tools/build_mainline_rootfs_dpkg.sh` assembles Debian and Ubuntu from three
