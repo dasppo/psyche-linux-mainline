@@ -103,7 +103,8 @@ mkdir -p "$rootfs"
 # then fail to extract before the directory mode is restored. Owners and
 # modes are applied to the fakeroot database, not to the real files, so a
 # file the distribution marks unreadable still reaches the image.
-tar -xpf "$base" -C "$rootfs" --numeric-owner --delay-directory-restore
+tar -xpf "$base" -C "$rootfs" --numeric-owner --delay-directory-restore \
+    --keep-directory-symlink
 [[ -f "$rootfs/var/lib/dpkg/status" ]] || {
     printf '[FAIL] %s is not a dpkg rootfs: no var/lib/dpkg/status\n' "$base" >&2; exit 1; }
 
@@ -177,10 +178,10 @@ enable_units=(psyche-usb-prepare.service umtprd.service psyche-usb-bind.service
               psyche-eventd.service psyche-keyd.service psyche-charge-guard.service
               psyche-boot-success.service)
 (( unpacked )) && enable_units+=(psyche-dpkg-configure.service)
-systemctl --root="$rootfs" enable "${enable_units[@]}"
+SYSTEMCTL_SKIP_SYSV=1 systemctl --root="$rootfs" enable "${enable_units[@]}"
 # getty@ starts when the gadget creates the tty, so the serial console needs no
 # wrapper process on this family: systemd's own template binds to the device.
-systemctl --root="$rootfs" enable getty@ttyGS0.service
+SYSTEMCTL_SKIP_SYSV=1 systemctl --root="$rootfs" enable getty@ttyGS0.service
 
 if [[ $containers == 1 ]]; then
     if [[ ! -e "$rootfs/usr/lib/systemd/system/docker.service" &&
@@ -190,7 +191,7 @@ if [[ $containers == 1 ]]; then
     fi
     install -D -m 0644 "$shared/etc/docker/daemon.json" "$rootfs/etc/docker/daemon.json"
     install -d -m 0710 "$rootfs/var/lib/docker"
-    systemctl --root="$rootfs" enable docker.service
+    SYSTEMCTL_SKIP_SYSV=1 systemctl --root="$rootfs" enable docker.service
 fi
 
 # The base tarball already carries the distribution's owners and modes; only the

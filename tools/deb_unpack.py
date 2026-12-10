@@ -79,6 +79,11 @@ def extract_payload(deb, rootfs):
     owned by root:root in the image. ``--fsys-tarfile`` hands back the data
     archive itself, so extracting it inside the assembler's fakeroot session
     keeps the numeric owners and the setuid/setgid modes.
+
+    ``--keep-directory-symlink`` matters on a merged-/usr rootfs: Debian's
+    systemd package ships its units as ``./lib/systemd/...``, and tar would
+    otherwise replace the ``/lib -> usr/lib`` symlink with a real directory,
+    leaving systemd unable to find its own units.
     """
     archive = subprocess.run(["dpkg-deb", "--fsys-tarfile", str(deb)], check=True,
                              capture_output=True)
@@ -86,7 +91,7 @@ def extract_payload(deb, rootfs):
         handle.write(archive.stdout)
         handle.seek(0)
         subprocess.run(["tar", "-xpf", "-", "-C", str(rootfs), "--numeric-owner",
-                        "--delay-directory-restore"],
+                        "--delay-directory-restore", "--keep-directory-symlink"],
                        stdin=handle, check=True, capture_output=True)
 
 
