@@ -332,6 +332,15 @@ on the device before the USB gadget comes up. The dependency set is resolved
 from the index and the base rootfs's own dpkg database by
 `tools/deb_closure.py`; the host's package state is never consulted.
 
+Two details of the Debian payloads decide whether the image boots. The systemd
+package ships its units as `lib/systemd/...`, so the payload must be extracted
+with `tar --keep-directory-symlink`; otherwise tar replaces the `/lib -> usr/lib`
+symlink with a real directory and systemd cannot find its own units. And
+`docker.io` ships a SysV init script next to its unit, which makes
+`systemctl enable` run the SysV compatibility helper and try to chroot into the
+image; the assembler sets `SYSTEMCTL_SKIP_SYSV=1` because the device's first-boot
+`dpkg --configure -a` recreates the SysV links where they belong.
+
 `tools/audit_dpkg_rootfs.py` reads the image back without mounting it and
 requires the same board contract as the Alpine auditor (exact module payload,
 gadget helper, MTP responder and its configuration, locked root account) plus
