@@ -6,7 +6,7 @@ Use a Linux host with GNU make, Python 3.11 or newer, an AArch64 GCC
 cross-toolchain (including its libc development files), `curl`, `xz`, `patch`,
 `bc`, `bison`, `flex`, libelf and OpenSSL development headers, `dtc`, and `kmod`.
 Run these commands from the repository root. Boot-tool integration tests also
-require GNU `cpio`, `mkbootimg`, `unpack_bootimg`, and Python bindings for libfdt.
+require GNU `cpio`, `unpack_bootimg`, and Python bindings for libfdt.
 Panel event tests compile a small host C fixture with `cc`. Tests report a skip
 when their required tools are unavailable. `preflight` does not build the kernel:
 
@@ -101,8 +101,9 @@ those files and the rootfs audit verifies their exact bytes, owner and mode.
 ## Offline image assembly
 
 Assembly requires GNU `cpio`, `fakeroot`, `e2fsprogs`, `openssh-client`,
-`dropbearkey`, `readelf`, the `mkbootimg` and `unpack_bootimg` tools, and Python
-bindings for libfdt. KDE profiles also require host OpenSSL, AArch64 GCC
+`dropbearkey`, `readelf`, the `unpack_bootimg` tool, and Python bindings for
+libfdt. The boot image itself is written by [tools/boot_image.py](tools/boot_image.py),
+so a distribution `mkbootimg` that cannot run is not a problem. KDE profiles also require host OpenSSL, AArch64 GCC
 (prefix defaulting to `aarch64-linux-gnu-`), and `glib-compile-schemas`. The
 compiler builds only the small RDP H.264 compatibility helper; the rootfs and
 Alpine packages are installed offline. `glib-compile-schemas` generates the

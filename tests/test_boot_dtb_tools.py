@@ -425,7 +425,7 @@ class BoardIdentity(DtcFixture):
         self.assertNotIn("Traceback", result.stderr)
 
 
-PACK_TOOLS = ("bash", "gzip", "cpio", "mkbootimg", "unpack_bootimg")
+PACK_TOOLS = ("bash", "gzip", "cpio", "unpack_bootimg")
 
 
 @unittest.skipUnless(DTC and HAS_LIBFDT and all(shutil.which(tool) for tool in PACK_TOOLS),

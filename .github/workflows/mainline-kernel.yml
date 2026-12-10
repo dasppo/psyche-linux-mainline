@@ -44,7 +44,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bc bison flex gcc-aarch64-linux-gnu \
-            libc6-dev-arm64-cross libelf-dev libssl-dev device-tree-compiler python3-libfdt cpio mkbootimg kmod zstd xz-utils
+            libc6-dev-arm64-cross libelf-dev libssl-dev device-tree-compiler python3-libfdt cpio kmod zstd xz-utils \
+            mkbootimg  # only for unpack_bootimg; the packer is tools/boot_image.py
       - name: Reclaim runner disk space
         if: runner.environment == 'github-hosted'
         shell: bash

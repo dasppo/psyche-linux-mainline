@@ -182,7 +182,7 @@ ssh-keygen -l -f "$authorized_keys" >/dev/null
 key=$("$dropbearkey" -y -f "$host_key" | awk '/^ssh-ed25519 / {print $1, $2}')
 [[ -n "$key" ]]
 test -s "$dtbo"
-for tool in cpio gzip fdtget fdtput mkbootimg unpack_bootimg; do command -v "$tool" >/dev/null; done
+for tool in cpio gzip fdtget fdtput unpack_bootimg; do command -v "$tool" >/dev/null; done
 if (( preflight )); then
     printf '[PASS] Rescue inputs and staged ARM64 runtime dependencies\n'
     exit 0

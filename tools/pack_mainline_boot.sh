@@ -17,9 +17,13 @@ python3 "$root/tools/add_symbols_node.py" --in "$bundle/sm8250-xiaomi-psyche.dtb
 cmdline=$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$root/kernel/configs/cmdline.fragment")
 [[ -n "$cmdline" && $(printf '%s\n' "$cmdline" | wc -l) == 1 ]]
 name=psyche-boot-v2.img
-mkbootimg --header_version 2 --kernel "$work/Image.gz" --ramdisk "$ramdisk" \
-    --dtb "$work/board.dtb" --pagesize 4096 --base 0x00000000 --kernel_offset 0x00008000 \
-    --ramdisk_offset 0x01000000 --dtb_offset 0x01f00000 --cmdline "$cmdline" -o "$work/$name"
+# tools/boot_image.py writes the same v2 header as mkbootimg; the packaged
+# mkbootimg of some distributions cannot run at all because it imports a module
+# it does not ship. Readback below still uses the upstream unpack_bootimg.
+python3 "$root/tools/boot_image.py" pack --kernel "$work/Image.gz" --ramdisk "$ramdisk" \
+    --dtb "$work/board.dtb" --pagesize 4096 --base 0x00000000 --kernel-offset 0x00008000 \
+    --ramdisk-offset 0x01000000 --dtb-offset 0x01f00000 --cmdline "$cmdline" \
+    --output "$work/$name"
 unpack_bootimg --boot_img "$work/$name" --out "$work/unpacked" > "$work/header"
 grep -q 'boot image header version: 2' "$work/header"
 grep -Fq 'modprobe.blacklist=mhi_pci_generic' "$work/header"
