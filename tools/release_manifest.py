@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 import distro_profile
+import desktop_profile as desktop_profile_module
 from verify_kernel_bundle import verify_manifest
 
 
@@ -165,7 +166,12 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
             "Kernel source commit must be 40 hexadecimal characters")
     require(release, "Kernel release must not be empty")
     desktop = require_object(load_json(desktop_profile), "Desktop profile")
-    require(desktop.get("schema") == SCHEMA and desktop.get("desktop"), "Invalid desktop profile")
+    desktop_name = desktop.get("desktop")
+    require(desktop.get("schema") == SCHEMA and isinstance(desktop_name, str) and desktop_name,
+            "Invalid desktop profile")
+    distro_profile.validate_desktop(distro, desktop_name)
+    require(desktop == desktop_profile_module.manifest(desktop_name),
+            "Desktop profile does not match the registered profile")
     boot_name = sibling(boot, output, "Boot image")
     rootfs_name = sibling(rootfs, output, "Rootfs image")
     profile_name = sibling(desktop_profile, output, "Desktop profile")
@@ -228,6 +234,11 @@ def verify(manifest_path, bundle=None):
     require(kernel["module_abi"] == release == rootfs["module_abi"], "Module ABI mismatch")
     require(rootfs["distro"] in distro_profile.manifest_labels(),
             f"Unknown distribution in the manifest: {rootfs['distro']!r}")
+    distro_name = distro_profile.distro_for_manifest_label(rootfs["distro"])
+    desktop_name = rootfs.get("desktop")
+    require(isinstance(desktop_name, str) and desktop_name,
+            "Missing desktop profile name in rootfs section")
+    distro_profile.validate_desktop(distro_name, desktop_name)
     require(rootfs["userspace_source_id"], "Missing userspace source ID")
     commit_format(rootfs["userspace_commit"])
     require(boot["cmdline"] == canonical_cmdline(), "Boot cmdline differs from the canonical file")
@@ -251,6 +262,8 @@ def verify(manifest_path, bundle=None):
                 "Build input record hash mismatch")
     profile = require_object(load_json(profile_path), "Desktop profile")
     require(profile.get("desktop") == rootfs["desktop"], "Desktop profile name mismatch")
+    require(profile == desktop_profile_module.manifest(desktop_name),
+            "Desktop profile does not match the registered profile")
     require(boot["initramfs_source_id"] == source_id(INITRAMFS_SOURCES),
             "Initramfs source ID mismatch")
     require(boot["packer_source_id"] == source_id(PACKER_SOURCES), "Boot packer source ID mismatch")

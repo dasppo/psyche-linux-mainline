@@ -22,9 +22,10 @@ fi
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 shared="$root/shared/rootfs"
 services="$root/services/systemd"
-desktop=${DESKTOP:-${PSYCHE_DESKTOP:-kde}}
 distro=${DISTRO:-${PSYCHE_DISTRO:-debian}}
-python3 "$root/tools/desktop_profile.py" validate "$desktop" >/dev/null
+default_desktop=$(python3 "$root/tools/distro_profile.py" default-desktop "$distro")
+desktop=${DESKTOP:-${PSYCHE_DESKTOP:-$default_desktop}}
+python3 "$root/tools/distro_profile.py" validate-desktop "$distro" "$desktop" >/dev/null
 case $distro in
     debian|ubuntu) ;;
     *) printf '[FAIL] The dpkg assembler does not serve %s\n' "$distro" >&2; exit 2 ;;
@@ -37,7 +38,7 @@ authorized_keys=${PSYCHE_AUTHORIZED_KEYS:?Set PSYCHE_AUTHORIZED_KEYS}
 pool=${PSYCHE_DEB_CACHE:-}
 index=${PSYCHE_DEB_INDEX:-}
 requested=${PSYCHE_DPKG_PACKAGES:-}
-img_size=${PSYCHE_ROOTFS_SIZE:-4608M}
+img_size=${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" property "$desktop" rootfs_size)}
 containers=${PSYCHE_CONTAINERS:-0}
 root_password_hash=${PSYCHE_ROOT_PASSWORD_HASH:-}
 case $containers in
@@ -217,6 +218,6 @@ mkfs.ext4 -q -F -b 4096 -L "psyche-$distro" -d "$rootfs" "$image" "$img_size"
 
 e2fsck -fn "$image"
 python3 "$root/tools/audit_dpkg_rootfs.py" "$image" "$bundle" \
-    --distro "$distro" --containers "$containers" \
+    --distro "$distro" --desktop "$desktop" --containers "$containers" \
     --root-password-hash "$root_password_hash"
 chmod 0600 "$image"

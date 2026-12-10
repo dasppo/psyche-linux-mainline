@@ -10,6 +10,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import desktop_profile
 import release_manifest
 from verify_kernel_bundle import TOP
 
@@ -40,8 +41,12 @@ class ReleaseManifest(unittest.TestCase):
         self.profile = self.base / "desktop-profile.json"
         self.boot.write_bytes(b"boot")
         self.rootfs.write_bytes(b"rootfs")
-        self.profile.write_text(json.dumps({"schema": 1, "desktop": "kde"}) + "\n")
+        self.write_profile("kde")
         self.output = self.base / "compatibility.json"
+
+    def write_profile(self, desktop):
+        self.profile.write_text(json.dumps(
+            desktop_profile.manifest(desktop), indent=2, sort_keys=True) + "\n")
 
     def test_create_and_verify(self):
         manifest = release_manifest.create(
@@ -55,13 +60,43 @@ class ReleaseManifest(unittest.TestCase):
                          release_manifest.file_digest(self.bundle / "SHA256SUMS"))
 
     def test_manifest_records_the_distribution_that_produced_the_rootfs(self):
+        self.write_profile("console")
         manifest = release_manifest.create(
             self.bundle, self.boot, self.rootfs, self.profile,
             "2" * 40, "userspace-source-id", self.output, "arch")
         self.assertEqual(manifest["rootfs"]["distro"], "arch")
+        self.assertEqual(manifest["rootfs"]["desktop"], "console")
         self.assertEqual(release_manifest.verify(self.output)["rootfs"]["distro"], "arch")
 
+    def test_create_rejects_a_desktop_unavailable_on_the_distribution(self):
+        with self.assertRaisesRegex(ValueError, "arch: desktop 'kde' is unavailable"):
+            release_manifest.create(
+                self.bundle, self.boot, self.rootfs, self.profile,
+                "2" * 40, "userspace-source-id", self.output, "arch")
+        self.assertFalse(self.output.exists())
+
+    def test_verify_rejects_a_desktop_unavailable_on_the_distribution(self):
+        self.write_profile("console")
+        release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output, "arch")
+        manifest = json.loads(self.output.read_text())
+        manifest["rootfs"]["desktop"] = "kde"
+        self.output.write_text(json.dumps(manifest) + "\n")
+        with self.assertRaisesRegex(ValueError, "arch: desktop 'kde' is unavailable"):
+            release_manifest.verify(self.output)
+
+    def test_create_rejects_a_noncanonical_desktop_profile(self):
+        profile = desktop_profile.manifest("kde")
+        profile["packages"].append("unexpected-package")
+        self.profile.write_text(json.dumps(profile) + "\n")
+        with self.assertRaisesRegex(ValueError, "does not match the registered profile"):
+            release_manifest.create(
+                self.bundle, self.boot, self.rootfs, self.profile,
+                "2" * 40, "userspace-source-id", self.output)
+
     def test_the_record_of_offline_inputs_is_bound_to_the_pair(self):
+        self.write_profile("console")
         record = self.base / "build-inputs.json"
         record.write_text(json.dumps(
             {"schema": 1, "family": "pacman", "distro": "arch",
@@ -77,6 +112,7 @@ class ReleaseManifest(unittest.TestCase):
                          "build-inputs.json")
 
     def test_a_changed_input_record_no_longer_verifies(self):
+        self.write_profile("console")
         # The record is why a later build can be compared with this one, so a
         # modified record must fail the same way a modified image does.
         record = self.base / "build-inputs.json"

@@ -48,9 +48,8 @@ NAME_RE = re.compile(r"[a-z][a-z0-9-]*")
 PATH_KEYS = ("service_assets", "rootfs_builder", "rootfs_auditor")
 LABEL_RE = re.compile(r"[a-z][a-z0-9-]*")
 
-# Alpine is the deployed distribution and keeps the default. The other three
-# are the multi-distribution targets: their service contract is in the tree and
-# shared by init system, while each family assembler and auditor is outstanding.
+# Alpine retains the graphical desktop choices. Preview distributions currently
+# expose only the console until their display-manager and session wiring is built.
 DISTROS = {
     "alpine": {
         "label": "Alpine / Nura",
@@ -66,6 +65,7 @@ DISTROS = {
         "rootfs_auditor": "tools/audit_mainline_rootfs.py",
         "usb_service": "etc/init.d/psyche-usb",
         "desktops": ("kde", "plasma-mobile", "xfce", "gnome"),
+        "default_desktop": "kde",
     },
     "debian": {
         "label": "Debian",
@@ -78,7 +78,8 @@ DISTROS = {
         "rootfs_builder": "tools/build_mainline_rootfs_dpkg.sh",
         "rootfs_auditor": "tools/audit_dpkg_rootfs.py",
         "usb_service": "etc/systemd/system/psyche-usb-bind.service",
-        "desktops": ("kde", "xfce", "gnome"),
+        "desktops": ("console",),
+        "default_desktop": "console",
     },
     "ubuntu": {
         "label": "Ubuntu",
@@ -91,7 +92,8 @@ DISTROS = {
         "rootfs_builder": "tools/build_mainline_rootfs_dpkg.sh",
         "rootfs_auditor": "tools/audit_dpkg_rootfs.py",
         "usb_service": "etc/systemd/system/psyche-usb-bind.service",
-        "desktops": ("kde", "xfce", "gnome"),
+        "desktops": ("console",),
+        "default_desktop": "console",
     },
     "arch": {
         "label": "Arch Linux",
@@ -104,7 +106,8 @@ DISTROS = {
         "rootfs_builder": "tools/build_mainline_rootfs_pacman.sh",
         "rootfs_auditor": "tools/audit_pacman_rootfs.py",
         "usb_service": "etc/systemd/system/psyche-usb-bind.service",
-        "desktops": ("kde", "xfce", "gnome"),
+        "desktops": ("console",),
+        "default_desktop": "console",
     },
 }
 
@@ -128,6 +131,26 @@ def profile_data(name):
 
 def desktops(name):
     return list(_entry(name)["desktops"])
+
+
+def default_desktop(name):
+    return _entry(name)["default_desktop"]
+
+
+def validate_desktop(distro, desktop):
+    """Require a profile the distribution assembler can actually wire."""
+    entry = validate(distro)
+    if desktop not in entry["desktops"]:
+        raise ValueError(f"{distro}: desktop {desktop!r} is unavailable; choose from "
+                         f"{', '.join(entry['desktops'])}")
+    return desktop_profile.validate(desktop)
+
+
+def distro_for_manifest_label(label):
+    for name, entry in DISTROS.items():
+        if entry["manifest_label"] == label:
+            return name
+    raise ValueError(f"unknown distribution manifest label {label!r}")
 
 
 def manifest_label(name):
@@ -221,6 +244,9 @@ def validate(name):
     unknown = set(listed) - set(desktop_profile.PROFILES)
     if unknown:
         raise ValueError(f"{name}: unknown desktops {', '.join(sorted(unknown))}")
+    if entry["default_desktop"] not in listed:
+        raise ValueError(f"{name}: default desktop {entry['default_desktop']!r} "
+                         "is not in the desktop list")
     if entry["status"] in ("supported", "preview"):
         outstanding = missing_adapters(name)
         if outstanding:
@@ -253,7 +279,8 @@ def summary():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=("list", "validate", "require-buildable",
-                                            "property", "desktops", "buildable"))
+                                            "property", "desktops", "default-desktop",
+                                            "validate-desktop", "buildable"))
     parser.add_argument("distro", nargs="?")
     parser.add_argument("key", nargs="?")
     arguments = parser.parse_args(argv)
@@ -285,6 +312,13 @@ def main(argv=None):
             return 0 if buildable(arguments.distro) else 1
         elif arguments.command == "desktops":
             print("\n".join(desktops(arguments.distro)))
+        elif arguments.command == "default-desktop":
+            print(default_desktop(arguments.distro))
+        elif arguments.command == "validate-desktop":
+            if arguments.key is None:
+                parser.error("validate-desktop requires a desktop profile")
+            profile = validate_desktop(arguments.distro, arguments.key)
+            print(f"[OK] {arguments.distro}: {profile['label']} ({arguments.key})")
         else:
             if arguments.key is None:
                 parser.error("property requires a key")

@@ -17,7 +17,20 @@ class DesktopProfiles(unittest.TestCase):
     def test_default_and_supported_profiles(self):
         self.assertEqual(desktop_profile.DEFAULT_DESKTOP, "kde")
         self.assertEqual(tuple(desktop_profile.PROFILES),
-                         ("kde", "plasma-mobile", "xfce", "gnome"))
+                         ("console", "kde", "plasma-mobile", "xfce", "gnome"))
+
+    def test_console_profile_has_no_graphical_session_or_account(self):
+        manifest = desktop_profile.manifest("console")
+        self.assertEqual(manifest["label"], "Console")
+        self.assertIsNone(manifest["session"])
+        self.assertIsNone(manifest["display_manager"])
+        self.assertIsNone(manifest["service"])
+        self.assertIsNone(manifest["daemon_account"])
+        self.assertEqual(manifest["rootfs_size"], "4608M")
+        self.assertEqual(manifest["packages"], [])
+        self.assertEqual(manifest["services"], [])
+        with self.assertRaisesRegex(ValueError, "no display manager account"):
+            desktop_profile.daemon_account("console")
 
     def test_profiles_are_complete_and_use_expected_display_managers(self):
         expected = {
@@ -227,9 +240,9 @@ class DesktopProfiles(unittest.TestCase):
         self.assertIn('expected_manifest = desktop_profile.manifest', audit)
         self.assertIn('userspace.commit', assemble)
         self.assertIn('desktop-profile.json', assemble)
-        self.assertIn('DESKTOP ?= $(or $(PSYCHE_DESKTOP),kde)', makefile)
+        self.assertIn('DESKTOP ?= $(or $(PSYCHE_DESKTOP),$(shell $(PYTHON) tools/distro_profile.py default-desktop "$(DISTRO)"))', makefile)
         self.assertIn('default: kde', workflow)
-        for name in desktop_profile.PROFILES:
+        for name in ("kde", "plasma-mobile", "xfce", "gnome"):
             self.assertIn(f'          - {name}', workflow)
 
 

@@ -28,6 +28,18 @@ class DistroRegistry(unittest.TestCase):
         self.assertTrue(distro_profile.buildable("alpine"))
         self.assertEqual(distro_profile.missing_adapters("alpine"), [])
 
+    def test_alpine_keeps_graphical_profiles_and_previews_default_to_console(self):
+        self.assertEqual(distro_profile.desktops("alpine"),
+                         ["kde", "plasma-mobile", "xfce", "gnome"])
+        self.assertEqual(distro_profile.default_desktop("alpine"), "kde")
+        for name in ("debian", "ubuntu", "arch"):
+            with self.subTest(distro=name):
+                self.assertEqual(distro_profile.desktops(name), ["console"])
+                self.assertEqual(distro_profile.default_desktop(name), "console")
+                distro_profile.validate_desktop(name, "console")
+                with self.assertRaisesRegex(ValueError, "desktop 'kde' is unavailable"):
+                    distro_profile.validate_desktop(name, "kde")
+
     def test_families_group_the_packaging_model(self):
         self.assertEqual(distro_profile.family("alpine"), "alpine")
         self.assertEqual(distro_profile.family("debian"), "debian")

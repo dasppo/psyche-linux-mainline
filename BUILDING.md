@@ -42,14 +42,25 @@ SHA-256 manifest.
 
 ## Desktop selection
 
-The image assembler supports four desktop profiles. The default is `kde`:
+The available desktop profiles depend on the selected distribution. Alpine Linux
+defaults to `kde` and supports four graphical profiles:
 
-| Value | Profile |
+| Value | Alpine profile |
 | --- | --- |
-| `kde` | KDE Plasma from the pinned Alpine 3.24 package set |
+| `kde` | KDE Plasma from the pinned Alpine 3.24 package set (default) |
 | `plasma-mobile` | KDE Plasma Mobile phone shell from the same pinned package set |
 | `xfce` | Xfce 4.20 |
 | `gnome` | GNOME from the pinned Alpine 3.24 package set |
+
+Debian, Ubuntu and Arch Linux currently expose only the `console` profile. It
+ships no graphical session, display manager, display-manager service or
+associated daemon account. These preview adapters default to `console`:
+
+| Distribution | Available profile | Default |
+| --- | --- | --- |
+| `debian` | `console` | `console` |
+| `ubuntu` | `console` | `console` |
+| `arch` | `console` | `console` |
 
 `plasma-mobile` installs `plasma-mobile` and starts the `plasma-mobile.desktop`
 Wayland session, which runs `startplasmamobile` instead of the Plasma desktop
@@ -57,17 +68,18 @@ shell. It keeps the SDDM autologin session, KWin, PowerDevil, screen-locker and
 remote-desktop assets of `kde`, and replaces `plasma-desktop-meta` rather than
 adding the desktop shell on top of it.
 
-Validate a profile without building an image:
+Validate the default profile for a distribution, or select one explicitly:
 
 ```sh
-make desktop-profile DESKTOP=kde
+make desktop-profile                         # Alpine KDE
+make desktop-profile DISTRO=debian           # Debian console
+make desktop-profile DISTRO=alpine DESKTOP=xfce
 ```
 
-The `Rootfs profile` GitHub Actions workflow exposes the same `kde`,
-`plasma-mobile`, `xfce` and `gnome` choice and uploads the selected public
-package/service profile. It does not upload a boot or rootfs image: a deployable
-image requires user-supplied firmware, credentials and other inputs that must
-remain outside this repository.
+The `Rootfs profile` GitHub Actions workflow builds the four Alpine graphical
+profiles and uploads the selected public package/service profile. It does not
+upload a boot or rootfs image: a deployable image requires user-supplied
+firmware, credentials and other inputs that must remain outside this repository.
 
 ## qcam orientation
 
@@ -294,12 +306,12 @@ two axes: the **family** owns the packaging model (image source, package
 manager, package names, assembler, auditor) and the **init system** owns the
 service supervision.
 
-| `DISTRO` | State | Family | Init | Packages | Adapter |
-| --- | --- | --- | --- | --- | --- |
-| `alpine` (default) | supported | `alpine` | OpenRC | `apk` | `nura_pmaports/rootfs`, `tools/build_mainline_rootfs.sh` |
-| `debian` | preview | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
-| `ubuntu` | preview | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
-| `arch` | preview | `arch` | systemd | `pacman` | `tools/build_mainline_rootfs_pacman.sh` |
+| `DISTRO` | State | Available desktop profiles (default first) | Family | Init | Packages | Adapter |
+| --- | --- | --- | --- | --- | --- | --- |
+| `alpine` (default) | supported | `kde`, `plasma-mobile`, `xfce`, `gnome` (`kde`) | `alpine` | OpenRC | `apk` | `nura_pmaports/rootfs`, `tools/build_mainline_rootfs.sh` |
+| `debian` | preview | `console` | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
+| `ubuntu` | preview | `console` | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
+| `arch` | preview | `console` | `arch` | systemd | `pacman` | `tools/build_mainline_rootfs_pacman.sh` |
 
 [tools/distro_profile.py](tools/distro_profile.py) is the registry.
 `make distro-profile DISTRO=<name>` validates an entry and prints whether the
@@ -312,7 +324,9 @@ not implemented for that family yet; the build prints exactly that on every use.
 Members of one family share a single assembler and
 auditor, and every distribution using the same init system installs the same
 supervision assets, so adding a distribution does not fork the build or the
-services.
+services. These preview adapters default to the `console` profile: the image has
+no graphical session, and the systemd-family auditor rejects display-manager
+units, enablement links and daemon accounts if they appear in the rootfs.
 
 Supervision lives in [services/](services/): `services/openrc` holds the Alpine
 scripts (`psyche-usb`, `psyche-keyd`, `psyche-charge-guard`, `psyche-eventd`,

@@ -20,14 +20,15 @@ final="$parent/$(basename -- "$2")"
 work=$(mktemp -d "$parent/.assemble.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
-desktop=${DESKTOP:-${PSYCHE_DESKTOP:-kde}}
 distro=${DISTRO:-${PSYCHE_DISTRO:-alpine}}
-python3 "$root/tools/desktop_profile.py" validate "$desktop"
+python3 "$root/tools/distro_profile.py" require-buildable "$distro"
+default_desktop=$(python3 "$root/tools/distro_profile.py" default-desktop "$distro")
+desktop=${DESKTOP:-${PSYCHE_DESKTOP:-$default_desktop}}
+python3 "$root/tools/distro_profile.py" validate-desktop "$distro" "$desktop"
 # The kernel bundle is distribution independent; the rootfs adapter is not.
 # Refuse an unsupported distribution here as well so a direct invocation cannot
 # skip the check the Makefile performs, and take the assembler from the registry
 # instead of hard-coding one distribution's script.
-python3 "$root/tools/distro_profile.py" require-buildable "$distro"
 rootfs_builder=$(python3 "$root/tools/distro_profile.py" property "$distro" rootfs_builder)
 [[ -f $rootfs_builder ]] || { echo "[FAIL] Missing rootfs assembler: $rootfs_builder" >&2; exit 1; }
 userspace_commit=${PSYCHE_USERSPACE_COMMIT:-}

@@ -15,7 +15,7 @@ shared="$root/shared/rootfs"
 # units Debian, Ubuntu and Arch install.
 services="$root/services"
 desktop=${DESKTOP:-${PSYCHE_DESKTOP:-kde}}
-python3 "$root/tools/desktop_profile.py" validate "$desktop" >/dev/null
+python3 "$root/tools/distro_profile.py" validate-desktop alpine "$desktop" >/dev/null
 desktop_session=$(python3 "$root/tools/desktop_profile.py" property "$desktop" session)
 desktop_display_manager=$(python3 "$root/tools/desktop_profile.py" property "$desktop" display_manager)
 desktop_service=$(python3 "$root/tools/desktop_profile.py" property "$desktop" service)

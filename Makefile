@@ -10,12 +10,10 @@ KBUILD_OUT ?= $(CURDIR)/out/mainline-kbuild
 override KBUILD_OUT := $(abspath $(KBUILD_OUT))
 BUNDLE ?= $(CURDIR)/out/psyche-kernel
 ASSEMBLY_OUTPUT ?=
-# PSYCHE_DESKTOP is the name the assembly scripts read; honour it here too so
-# `PSYCHE_DESKTOP=xfce make assemble` does not silently build the default.
-DESKTOP ?= $(or $(PSYCHE_DESKTOP),kde)
-# The kernel bundle is shared; only the rootfs adapter depends on the
-# distribution. Alpine stays the default until another adapter is supported.
+# PSYCHE_DESKTOP is the name the assembly scripts read; the registry supplies a
+# distro-specific default when the caller did not select a profile.
 DISTRO ?= $(or $(PSYCHE_DISTRO),alpine)
+DESKTOP ?= $(or $(PSYCHE_DESKTOP),$(shell $(PYTHON) tools/distro_profile.py default-desktop "$(DISTRO)"))
 MANIFEST ?=
 CROSS_COMPILE ?= aarch64-linux-gnu-
 PYTHON ?= python3
@@ -35,11 +33,11 @@ help:
 	  '  make stage-kernel      Verify/extract Linux and stage board sources' \
 	  '  make kernel-dtb        Build and audit the board device tree' \
 	  '  make kernel-bundle     Build and verify the ARM64 kernel bundle' \
-	  '  make desktop-profile   Validate DESKTOP=kde|plasma-mobile|xfce|gnome (default: kde)' \
+	  '  make desktop-profile   Validate the desktop available for DISTRO (default: distro profile)' \
 	  '  make distro-profile    Validate DISTRO=alpine|debian|ubuntu|arch (default: alpine)' \
 	  '  make boot-image BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory>' \
 	  '  make assembly-preflight   Check offline image inputs' \
-	  '  make assemble BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory> DESKTOP=kde|plasma-mobile|xfce|gnome [DISTRO=alpine|debian|ubuntu|arch]' \
+	  '  make assemble BUNDLE=<directory> ASSEMBLY_OUTPUT=<new-directory> [DESKTOP=profile] [DISTRO=alpine|debian|ubuntu|arch]' \
 	  '  make release-verify MANIFEST=<compatibility.json> [BUNDLE=<directory>]' \
 	  '  See BUILDING.md for requirements.'
 
@@ -88,20 +86,22 @@ kernel-bundle: kernel-dtb
 	fi
 
 desktop-profile:
-	@$(PYTHON) tools/desktop_profile.py validate "$(DESKTOP)"
+	@$(PYTHON) tools/distro_profile.py validate-desktop "$(DISTRO)" "$(DESKTOP)"
 	@$(PYTHON) tools/desktop_profile.py manifest "$(DESKTOP)" "out/desktop-profile.json"
 
 distro-profile:
 	@$(PYTHON) tools/distro_profile.py validate "$(DISTRO)"
 
 boot-image:
-	@DESKTOP="$(DESKTOP)" PSYCHE_USERSPACE_COMMIT="$(PSYCHE_USERSPACE_COMMIT)" \
+	@DISTRO="$(DISTRO)" DESKTOP="$(DESKTOP)" PSYCHE_USERSPACE_COMMIT="$(PSYCHE_USERSPACE_COMMIT)" \
 	  PSYCHE_USER_SOURCE_ID="$(PSYCHE_USER_SOURCE_ID)" \
 	  bash tools/build_mainline_boot_image.sh "$(BUNDLE)" "$(ASSEMBLY_OUTPUT)"
 
 assembly-preflight:
 	@$(PYTHON) tools/distro_profile.py require-buildable "$(DISTRO)"
-	@DESKTOP="$(DESKTOP)" bash tools/build_mainline_rootfs.sh --preflight
+	@$(PYTHON) tools/distro_profile.py validate-desktop "$(DISTRO)" "$(DESKTOP)"
+	@builder="$$($(PYTHON) tools/distro_profile.py property "$(DISTRO)" rootfs_builder)"; \
+	  DISTRO="$(DISTRO)" DESKTOP="$(DESKTOP)" bash "$$builder" --preflight
 	@bash tools/build_mainline_initramfs.sh --preflight
 
 assemble:

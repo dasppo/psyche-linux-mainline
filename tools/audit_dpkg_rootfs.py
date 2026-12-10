@@ -33,8 +33,8 @@ def parse_status(text):
     return records
 
 
-def audit(image, bundle, distro, containers, root_password_hash):
-    facts = audit_board(image, bundle, distro, containers, root_password_hash)
+def audit(image, bundle, distro, containers, root_password_hash, desktop=None):
+    facts = audit_board(image, bundle, distro, containers, root_password_hash, desktop)
     status = parse_status(read_image(image, "cat", "/var/lib/dpkg/status").decode())
     require(status, "The image has no dpkg database")
     unfinished = [name for name, state in status
@@ -59,12 +59,13 @@ def main(argv=None):
     parser.add_argument("image")
     parser.add_argument("bundle")
     parser.add_argument("--distro", required=True, choices=sorted(distro_profile.DISTROS))
+    parser.add_argument("--desktop")
     parser.add_argument("--containers", default="0", choices=("0", "1"))
     parser.add_argument("--root-password-hash", default="")
     arguments = parser.parse_args(argv)
     try:
         audit(Path(arguments.image), Path(arguments.bundle), arguments.distro,
-              arguments.containers == "1", arguments.root_password_hash)
+              arguments.containers == "1", arguments.root_password_hash, arguments.desktop)
     except (ValueError, OSError) as error:
         print(f"[FAIL] {error}", file=sys.stderr)
         return 1

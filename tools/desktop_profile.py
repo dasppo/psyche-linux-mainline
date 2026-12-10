@@ -28,6 +28,17 @@ def _sddm_daemon_account():
 
 
 PROFILES = {
+    # A distribution whose session wiring is not implemented yet delivers this
+    # profile instead of a desktop it cannot start. It is not selectable on its
+    # own: the registry decides which distributions wire which desktop.
+    "console": {
+        "label": "Console",
+        "session": None,
+        "display_manager": None,
+        "service": None,
+        "rootfs_size": "4608M",
+        "daemon_account": None,
+    },
     "kde": {
         "label": "KDE Plasma",
         "session": "plasma.desktop",
@@ -94,6 +105,8 @@ def _lines(path):
 def validate(name):
     if name not in PROFILES:
         raise ValueError(f"unsupported desktop {name!r}; choose from {', '.join(PROFILES)}")
+    if name == "console":
+        return profile_data(name)
     directory = PROFILE_ROOT / name
     packages = _lines(directory / "packages.txt")
     services = _lines(directory / "services.txt")
@@ -130,16 +143,23 @@ def profile_data(name):
 def daemon_account(name):
     if name not in PROFILES:
         raise ValueError(f"unsupported desktop {name!r}; choose from {', '.join(PROFILES)}")
-    return dict(PROFILES[name]["daemon_account"])
+    account = PROFILES[name]["daemon_account"]
+    if account is None:
+        raise ValueError(f"{name}: the console profile has no display manager account")
+    return dict(account)
 
 
 def packages(name):
     validate(name)
+    if name == "console":
+        return []
     return _lines(PROFILE_ROOT / name / "packages.txt")
 
 
 def services(name):
     validate(name)
+    if name == "console":
+        return []
     return _lines(PROFILE_ROOT / name / "services.txt")
 
 
@@ -162,7 +182,7 @@ def manifest(name):
         "display_manager": profile["display_manager"],
         "service": profile["service"],
         "rootfs_size": profile["rootfs_size"],
-        "daemon_account": daemon_account(name),
+        "daemon_account": daemon_account(name) if PROFILES[name]["daemon_account"] else None,
         "packages": packages(name),
         "services": services(name),
     }

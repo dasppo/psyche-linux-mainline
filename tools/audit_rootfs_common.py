@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 from verify_kernel_bundle import MODULES, file_digest, require
+import distro_profile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +29,35 @@ BOARD_FILES = ("usr/local/sbin/psyche-keyd", "usr/local/sbin/psyche-session-swit
                "usr/local/bin/psyche-events")
 BOARD_UNITS = ("psyche-eventd.service", "psyche-keyd.service",
                "psyche-charge-guard.service", "psyche-boot-success.service")
+DISPLAY_MANAGER_NAMES = ("sddm", "lightdm", "gdm", "gdm3")
+DISPLAY_MANAGER_PATHS = (
+    "/etc/systemd/system/display-manager.service",
+    "/lib/systemd/system/display-manager.service",
+    "/usr/lib/systemd/system/display-manager.service",
+    *(f"{directory}/{name}.service"
+      for directory in ("/etc/systemd/system", "/lib/systemd/system",
+                        "/usr/lib/systemd/system")
+      for name in DISPLAY_MANAGER_NAMES),
+    *(f"{directory}/{target}.target.wants/{unit}.service"
+      for directory in ("/etc/systemd/system", "/lib/systemd/system",
+                        "/usr/lib/systemd/system")
+      for target in ("graphical", "multi-user")
+      for unit in ("display-manager", *DISPLAY_MANAGER_NAMES)),
+)
+DISPLAY_MANAGER_USERS = frozenset(("sddm", "lightdm", "gdm", "gdm3", "Debian-gdm"))
+
+
+def console_profile_errors(desktop, present_paths, passwd_text):
+    """Report graphical services or accounts that leaked into a console image."""
+    if desktop != "console":
+        return []
+    errors = [f"display-manager path is present: {path}"
+              for path in DISPLAY_MANAGER_PATHS if present_paths.get(path, False)]
+    users = {line.partition(":")[0] for line in passwd_text.splitlines() if line}
+    leaked = sorted(DISPLAY_MANAGER_USERS & users)
+    if leaked:
+        errors.append("display-manager daemon accounts are present: " + ", ".join(leaked))
+    return errors
 
 
 def read_image(image, operation, path, allow_missing=False):
@@ -139,8 +169,21 @@ def require_shared(image, relative, mode):
             f"Wrong mode or owner on /{relative}: {actual!r}")
 
 
-def audit_board(image, bundle, distro, containers, root_password_hash):
+def audit_console_profile(image, desktop):
+    if desktop != "console":
+        return
+    present = {path: stat_mode(image, path, allow_missing=True) is not None
+               for path in DISPLAY_MANAGER_PATHS}
+    passwd = read_image(image, "cat", "/etc/passwd").decode("utf-8", "replace")
+    errors = console_profile_errors(desktop, present, passwd)
+    require(not errors, "Console profile violation: " + "; ".join(errors))
+
+
+def audit_board(image, bundle, distro, containers, root_password_hash, desktop=None):
     """Check everything that does not depend on the package manager."""
+    desktop = desktop or distro_profile.default_desktop(distro)
+    distro_profile.validate_desktop(distro, desktop)
+    audit_console_profile(image, desktop)
     release = (bundle / "kernel.release").read_text().strip()
     origin = bundle / "modules/lib/modules" / release
 

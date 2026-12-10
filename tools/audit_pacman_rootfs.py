@@ -44,8 +44,8 @@ def local_database(image):
     return records
 
 
-def audit(image, bundle, distro, containers, root_password_hash, required=()):
-    facts = audit_board(image, bundle, distro, containers, root_password_hash)
+def audit(image, bundle, distro, containers, root_password_hash, required=(), desktop=None):
+    facts = audit_board(image, bundle, distro, containers, root_password_hash, desktop)
     records = local_database(image)
     require(records, "The image has no pacman local database")
     missing = [name for name in required if name not in records]
@@ -64,6 +64,7 @@ def main(argv=None):
     parser.add_argument("image")
     parser.add_argument("bundle")
     parser.add_argument("--distro", required=True, choices=sorted(distro_profile.DISTROS))
+    parser.add_argument("--desktop")
     parser.add_argument("--containers", default="0", choices=("0", "1"))
     parser.add_argument("--root-password-hash", default="")
     parser.add_argument("--require", action="append", default=[],
@@ -72,7 +73,7 @@ def main(argv=None):
     try:
         audit(Path(arguments.image), Path(arguments.bundle), arguments.distro,
               arguments.containers == "1", arguments.root_password_hash,
-              arguments.require)
+              arguments.require, arguments.desktop)
     except (ValueError, OSError) as error:
         print(f"[FAIL] {error}", file=sys.stderr)
         return 1

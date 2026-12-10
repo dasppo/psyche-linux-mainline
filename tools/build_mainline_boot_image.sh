@@ -19,8 +19,11 @@ final="$parent/$(basename -- "$2")"
 work=$(mktemp -d "$parent/.boot.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
-desktop=${DESKTOP:-${PSYCHE_DESKTOP:-kde}}
-python3 "$root/tools/desktop_profile.py" validate "$desktop"
+distro=${DISTRO:-${PSYCHE_DISTRO:-alpine}}
+python3 "$root/tools/distro_profile.py" require-buildable "$distro"
+default_desktop=$(python3 "$root/tools/distro_profile.py" default-desktop "$distro")
+desktop=${DESKTOP:-${PSYCHE_DESKTOP:-$default_desktop}}
+python3 "$root/tools/distro_profile.py" validate-desktop "$distro" "$desktop"
 if [[ -n "${EXTRA_CONFIG:-}" ]]; then
     python3 "$root/tools/verify_kernel_bundle.py" --extra-config "$EXTRA_CONFIG" "$bundle"
 else

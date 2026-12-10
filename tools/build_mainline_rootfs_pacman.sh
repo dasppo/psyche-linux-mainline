@@ -23,9 +23,10 @@ fi
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 shared="$root/shared/rootfs"
 services="$root/services/systemd"
-desktop=${DESKTOP:-${PSYCHE_DESKTOP:-kde}}
 distro=${DISTRO:-${PSYCHE_DISTRO:-arch}}
-python3 "$root/tools/desktop_profile.py" validate "$desktop" >/dev/null
+default_desktop=$(python3 "$root/tools/distro_profile.py" default-desktop "$distro")
+desktop=${DESKTOP:-${PSYCHE_DESKTOP:-$default_desktop}}
+python3 "$root/tools/distro_profile.py" validate-desktop "$distro" "$desktop" >/dev/null
 case $distro in
     arch) ;;
     *) printf '[FAIL] The pacman assembler does not serve %s\n' "$distro" >&2; exit 2 ;;
@@ -38,7 +39,7 @@ authorized_keys=${PSYCHE_AUTHORIZED_KEYS:?Set PSYCHE_AUTHORIZED_KEYS}
 pool=${PSYCHE_PACMAN_CACHE:-}
 databases=${PSYCHE_PACMAN_DB:-}
 requested=${PSYCHE_PACMAN_PACKAGES:-}
-img_size=${PSYCHE_ROOTFS_SIZE:-4608M}
+img_size=${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" property "$desktop" rootfs_size)}
 containers=${PSYCHE_CONTAINERS:-0}
 root_password_hash=${PSYCHE_ROOT_PASSWORD_HASH:-}
 case $containers in
@@ -240,6 +241,6 @@ print("\n".join(sorted(plan)))' "$work/pacman-plan.json")
     for name in "${required[@]}"; do require_arguments+=(--require "$name"); done
 fi
 python3 "$root/tools/audit_pacman_rootfs.py" "$image" "$bundle" \
-    --distro "$distro" --containers "$containers" \
+    --distro "$distro" --desktop "$desktop" --containers "$containers" \
     --root-password-hash "$root_password_hash" "${require_arguments[@]}"
 chmod 0600 "$image"
