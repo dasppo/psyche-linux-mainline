@@ -95,7 +95,7 @@ class MainlineContract(unittest.TestCase):
         })
         self.assertIn(f'ROOTFS_IMG="/mnt/userdata{ROOTFS_PATH}"', init)
         self.assertIn('PARTNAME=userdata', init)
-        self.assertIn('chroot /newroot /bin/busybox cat /etc/psyche-kernel-build-id', init)
+        self.assertIn("chroot /newroot /bin/sh -c 'cat /etc/psyche-kernel-build-id", init)
         # Rootfs metadata must be read through the new root, not by walking
         # /newroot paths from the initramfs root where absolute symlinks differ.
         self.assertNotIn('/newroot/lib/modules', init)

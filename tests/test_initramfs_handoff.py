@@ -8,14 +8,20 @@ import unittest
 
 
 INIT = Path(__file__).resolve().parents[1] / "kernel/initramfs/init"
-HANDOFF = INIT.read_text().split("# Execute the rootfs BusyBox", 1)[1]
-HANDOFF = "# Execute the rootfs BusyBox" + HANDOFF
+HANDOFF = INIT.read_text().split("# Execute the rootfs shell", 1)[1]
+HANDOFF = "# Execute the rootfs shell" + HANDOFF
 # BusyBox can prefer built-in applets over PATH. Always use the test executable.
 SWITCH_ROOT = "exec switch_root /newroot /sbin/init"
 if HANDOFF.count(SWITCH_ROOT) != 1:
     raise RuntimeError("Expected exactly one root handoff command")
 HANDOFF = HANDOFF.replace(SWITCH_ROOT, 'exec "$SWITCH_ROOT" /newroot /sbin/init')
-PROBE = "chroot /newroot /bin/busybox test /sbin/init -ef /bin/busybox"
+PROBE = "chroot /newroot /bin/sh -c exit 0"
+SOURCE_PROBE = "chroot /newroot /bin/sh -c 'exit 0'"
+BUSYBOX = "chroot /newroot /bin/sh -c test -e /bin/busybox"
+INIT_IS_BUSYBOX = "chroot /newroot /bin/sh -c test /sbin/init -ef /bin/busybox"
+INIT_EXECUTABLE = "chroot /newroot /bin/sh -c test -x /sbin/init"
+RELEASE = "chroot /newroot /bin/sh -c test -d /lib/modules/"
+BUILD_ID = "chroot /newroot /bin/sh -c cat /etc/psyche-kernel-build-id 2>/dev/null"
 PREPARE = "mkdir -p /newroot/mnt/userdata /newroot/dev /newroot/proc /newroot/sys"
 MOVE_USERDATA = "mount --move /mnt/userdata /newroot/mnt/userdata"
 MOVE_DEV = "mount --move /dev /newroot/dev"
@@ -32,6 +38,7 @@ log_step() {
 chroot() {
     log_step chroot "$@" || return 1
     case $* in
+        *"test -e /bin/busybox"*) return "$BUSYBOX_STATUS" ;;
         *psyche-kernel-build-id*) [ -n "$CHROOT_BUILD_ID" ] && printf '%s\n' "$CHROOT_BUILD_ID" ;;
     esac
     return "$PROBE_STATUS"
@@ -54,7 +61,8 @@ build_id=${BUILD_ID:?the initramfs always pins a non-empty bundle id}
 
 class InitramfsHandoff(unittest.TestCase):
     def handoff(self, shell, fail_step="", probe_status=0, executor_status=0,
-                missing_executor=False, build_id="bundle-1", chroot_build_id=None):
+                missing_executor=False, build_id="bundle-1", chroot_build_id=None,
+                busybox_status=0):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             switch_root = root / "switch_root"
@@ -68,6 +76,7 @@ class InitramfsHandoff(unittest.TestCase):
             env = {**os.environ, "PATH": str(root), "HANDOFF_LOG": str(log),
                    "SWITCH_ROOT": str(switch_root), "FAIL_STEP": fail_step,
                    "PROBE_STATUS": str(probe_status), "EXECUTOR_STATUS": str(executor_status),
+                   "BUSYBOX_STATUS": str(busybox_status),
                    "CHROOT_BUILD_ID": chroot_build_id if chroot_build_id is not None
                    else (build_id or "")}
             if build_id is not None:
@@ -78,8 +87,9 @@ class InitramfsHandoff(unittest.TestCase):
             )
             return result, log.read_text().splitlines() if log.exists() else []
 
-    def assert_rescue(self, shell, failure="", probe_status=0):
-        result, steps = self.handoff(shell, failure, probe_status)
+    def assert_rescue(self, shell, failure="", probe_status=0, busybox_status=0):
+        result, steps = self.handoff(shell, failure, probe_status,
+                                     busybox_status=busybox_status)
         self.assertEqual(result.returncode, 71, result.stderr)
         self.assertTrue(steps[-1].startswith("rescue "), steps)
         self.assertFalse(any(step.startswith("switch_root ") for step in steps), steps)
@@ -87,8 +97,16 @@ class InitramfsHandoff(unittest.TestCase):
         return steps
 
     def test_init_is_not_resolved_through_the_old_root(self):
-        # Absolute init symlinks must be resolved by the new root's BusyBox.
+        # Absolute init symlinks must be resolved by the new root's own init.
         self.assertNotRegex(INIT.read_text(), r"-x\s+['\"]?/newroot/sbin/init")
+
+    def test_initramfs_does_not_assume_a_busybox_rootfs(self):
+        # Debian, Ubuntu and Arch rootfs images boot systemd and ship no
+        # /bin/busybox, so every chroot the initramfs performs must go through
+        # the rootfs shell that all four families provide.
+        source = INIT.read_text()
+        self.assertNotIn("/newroot /bin/busybox", source)
+        self.assertIn(SOURCE_PROBE, source)
 
     def test_success_probes_before_moves_and_teardown(self):
         for shell in SHELLS:
@@ -105,6 +123,45 @@ class InitramfsHandoff(unittest.TestCase):
                 self.assertIn("umount /newroot/dev/pts", steps)
                 self.assertNotIn("umount /dev", steps)
 
+    def test_busybox_rootfs_requires_the_busybox_init(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result, steps = self.handoff(shell)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertLess(steps.index(PROBE), steps.index(BUSYBOX))
+                self.assertLess(steps.index(BUSYBOX), steps.index(INIT_IS_BUSYBOX))
+                self.assertNotIn(INIT_EXECUTABLE, steps)
+
+    def test_systemd_rootfs_only_requires_an_executable_init(self):
+        # Arch, Debian and Ubuntu have no BusyBox init symlink to compare
+        # against; the initramfs must accept their /sbin/init as it is.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result, steps = self.handoff(shell, busybox_status=1)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertLess(steps.index(PROBE), steps.index(BUSYBOX))
+                self.assertLess(steps.index(BUSYBOX), steps.index(INIT_EXECUTABLE))
+                self.assertNotIn(INIT_IS_BUSYBOX, steps)
+
+    def test_busybox_init_mismatch_enters_rescue(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                steps = self.assert_rescue(shell, INIT_IS_BUSYBOX)
+                self.assertIn(BUSYBOX, steps)
+                self.assertEqual(
+                    steps[-1], "rescue rootfs BusyBox init cannot execute or does not match")
+                self.assertNotIn(PREPARE, steps)
+                self.assertNotIn(MOVE_USERDATA, steps)
+
+    def test_systemd_init_that_is_not_executable_enters_rescue(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                steps = self.assert_rescue(shell, INIT_EXECUTABLE, busybox_status=1)
+                self.assertEqual(
+                    steps[-1], "rescue rootfs init is missing or not executable")
+                self.assertNotIn(PREPARE, steps)
+                self.assertNotIn(MOVE_USERDATA, steps)
+
     def test_failed_teardown_is_reported_before_the_handoff(self):
         # Discarding every unmount failure hid a configfs gadget that was still
         # bound when the rootfs set up its own.
@@ -115,13 +172,16 @@ class InitramfsHandoff(unittest.TestCase):
                 self.assertIn("could not unmount /sys/kernel/config", result.stderr)
                 self.assertEqual(steps[-1], "switch_root /newroot /sbin/init")
 
-    def test_init_mismatch_or_loader_failure_preserves_all_rescue_mounts(self):
+    def test_loader_failure_preserves_all_rescue_mounts(self):
+        # 126/127 model a rootfs shell that cannot load its libc at all, which
+        # must stop the handoff before any rescue mount has been moved.
         for shell in SHELLS:
             for status in (1, 126, 127):
                 with self.subTest(shell=shell, status=status):
                     steps = self.assert_rescue(shell, probe_status=status)
                     self.assertEqual(steps[0], PROBE)
                     self.assertEqual(len(steps), 2, steps)
+                    self.assertEqual(steps[-1], "rescue rootfs shell cannot execute")
                     self.assertNotIn("setup_usb_rndis", steps)
                     self.assertNotIn(PREPARE, steps)
                     self.assertNotIn(MOVE_USERDATA, steps)
@@ -131,22 +191,21 @@ class InitramfsHandoff(unittest.TestCase):
         # A rootfs with lib -> /usr/lib can only be inspected through chroot;
         # testing /newroot/lib from the initramfs resolves against the wrong root.
         source = INIT.read_text()
-        self.assertIn('chroot /newroot /bin/busybox test -d "/lib/modules/$release"', source)
-        self.assertIn('chroot /newroot /bin/busybox cat /etc/psyche-kernel-build-id', source)
+        self.assertIn('chroot /newroot /bin/sh -c "test -d /lib/modules/$release"', source)
+        self.assertIn("chroot /newroot /bin/sh -c 'cat /etc/psyche-kernel-build-id", source)
         self.assertNotRegex(source, r"-d\s+[\"']?/newroot/")
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 result, steps = self.handoff(shell)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                release = 'chroot /newroot /bin/busybox test -d /lib/modules/'
-                self.assertLess(steps.index(PROBE), steps.index(release))
-                self.assertLess(steps.index(release), steps.index("setup_usb_rndis"))
-                self.assertIn("chroot /newroot /bin/busybox cat /etc/psyche-kernel-build-id", steps)
+                self.assertLess(steps.index(PROBE), steps.index(RELEASE))
+                self.assertLess(steps.index(RELEASE), steps.index("setup_usb_rndis"))
+                self.assertIn(BUILD_ID, steps)
 
     def test_missing_kernel_modules_in_the_new_root_enters_rescue(self):
         for shell in SHELLS:
             with self.subTest(shell=shell):
-                result, steps = self.handoff(shell, 'chroot /newroot /bin/busybox test -d /lib/modules/')
+                result, steps = self.handoff(shell, RELEASE)
                 self.assertEqual(result.returncode, 71, result.stderr)
                 self.assertEqual(steps[-1], "rescue rootfs kernel release or bundle ID does not match")
                 self.assertIn("umount /newroot", steps)
@@ -172,7 +231,7 @@ class InitramfsHandoff(unittest.TestCase):
                 with self.subTest(shell=shell, rootfs=stale):
                     result, steps = self.handoff(shell, chroot_build_id=stale)
                     self.assertEqual(result.returncode, 71, result.stderr)
-                    self.assertIn("chroot /newroot /bin/busybox cat /etc/psyche-kernel-build-id", steps)
+                    self.assertIn(BUILD_ID, steps)
                     self.assertEqual(
                         steps[-1], "rescue rootfs kernel release or bundle ID does not match")
                     self.assertIn("umount /newroot", steps)

@@ -172,19 +172,30 @@ if ! mount -t ext4 -o rw,noatime /dev/loop0 /newroot; then
     rescue_shell "failed to mount ext4 rootfs image"
 fi
 
-# Execute the rootfs BusyBox before moving any rescue mounts. Its test applet
-# resolves absolute init symlinks inside the new root and checks that this
-# OpenRC rootfs uses the same executable. This also exercises the ELF loader
-# without starting init or sending PID1 a control signal.
-chroot /newroot /bin/busybox test /sbin/init -ef /bin/busybox ||
-    rescue_shell "rootfs BusyBox init cannot execute or does not match"
+# Execute the rootfs shell before moving any rescue mounts. Running it inside
+# the chroot is what makes absolute symlinks resolve against the new root, and
+# because the shell is dynamically linked against the rootfs libc it also
+# exercises the ELF loader without starting init or sending PID1 a signal.
+chroot /newroot /bin/sh -c 'exit 0' || rescue_shell "rootfs shell cannot execute"
 
-# Inspect the rootfs through that BusyBox as well. Testing "/newroot/lib/..."
+# An Alpine rootfs boots BusyBox as init; a Debian, Ubuntu or Arch rootfs boots
+# systemd. Check the shape this rootfs actually uses instead of assuming one
+# distribution: the BusyBox equality test resolves absolute init symlinks inside
+# the new root, the other branch only requires an executable init.
+if chroot /newroot /bin/sh -c 'test -e /bin/busybox'; then
+    chroot /newroot /bin/sh -c 'test /sbin/init -ef /bin/busybox' ||
+        rescue_shell "rootfs BusyBox init cannot execute or does not match"
+else
+    chroot /newroot /bin/sh -c 'test -x /sbin/init' ||
+        rescue_shell "rootfs init is missing or not executable"
+fi
+
+# Inspect the rootfs through its own shell as well. Testing "/newroot/lib/..."
 # from the initramfs root would resolve an absolute lib -> usr/lib symlink
 # against the initramfs instead of the new root, so a usr-merged rootfs would
 # look like it has no modules and never boot.
-if ! chroot /newroot /bin/busybox test -d "/lib/modules/$release" ||
-    [ "$(chroot /newroot /bin/busybox cat /etc/psyche-kernel-build-id 2>/dev/null)" != "$build_id" ]; then
+if ! chroot /newroot /bin/sh -c "test -d /lib/modules/$release" ||
+    [ "$(chroot /newroot /bin/sh -c 'cat /etc/psyche-kernel-build-id 2>/dev/null')" != "$build_id" ]; then
     umount /newroot 2>/dev/null || true
     losetup -d /dev/loop0 2>/dev/null || true
     umount /mnt/userdata 2>/dev/null || true
