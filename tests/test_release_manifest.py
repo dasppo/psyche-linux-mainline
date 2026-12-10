@@ -54,6 +54,41 @@ class ReleaseManifest(unittest.TestCase):
         self.assertEqual(manifest["kernel"]["bundle_id"],
                          release_manifest.file_digest(self.bundle / "SHA256SUMS"))
 
+    def test_manifest_records_the_distribution_that_produced_the_rootfs(self):
+        manifest = release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output, "arch")
+        self.assertEqual(manifest["rootfs"]["distro"], "arch")
+        self.assertEqual(release_manifest.verify(self.output)["rootfs"]["distro"], "arch")
+
+    def test_legacy_alpine_label_still_verifies(self):
+        # Manifests written before the distribution registry recorded this label
+        # and are still the ones describing deployed images.
+        release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output)
+        document = json.loads(self.output.read_text())
+        self.assertEqual(document["rootfs"]["distro"], "alpine-nura")
+        self.assertEqual(release_manifest.verify(self.output)["rootfs"]["distro"], "alpine-nura")
+
+    def test_verify_rejects_an_unknown_distribution(self):
+        release_manifest.create(
+            self.bundle, self.boot, self.rootfs, self.profile,
+            "2" * 40, "userspace-source-id", self.output)
+        document = json.loads(self.output.read_text())
+        document["rootfs"]["distro"] = "not-a-distribution"
+        self.output.write_text(json.dumps(document) + "\n")
+        with self.assertRaises(ValueError) as caught:
+            release_manifest.verify(self.output)
+        self.assertIn("Unknown distribution", str(caught.exception))
+
+    def test_create_rejects_an_unknown_distribution(self):
+        with self.assertRaises(ValueError) as caught:
+            release_manifest.create(
+                self.bundle, self.boot, self.rootfs, self.profile,
+                "2" * 40, "userspace-source-id", self.output, "fedora")
+        self.assertIn("unsupported distribution", str(caught.exception))
+
     def test_create_rejects_an_artifact_outside_the_manifest_directory(self):
         nested = self.base / "artifacts"
         nested.mkdir()

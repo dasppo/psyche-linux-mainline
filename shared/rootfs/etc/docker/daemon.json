@@ -1,0 +1,13 @@
+{
+  "data-root": "/var/lib/docker",
+  "storage-driver": "overlay2",
+  "live-restore": true,
+  "iptables": true,
+  "ip-forward": true,
+  "ip6tables": false,
+  "log-driver": "local",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}

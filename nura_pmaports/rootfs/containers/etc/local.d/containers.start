@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Log the container prerequisites once per boot.
+#
+# Running this from the local service means a kernel that lost a namespace or
+# controller shows up in the boot log at the point it matters, rather than as a
+# Docker error the first time someone tries to start a container.
+exec /usr/local/sbin/psyche-containers-check

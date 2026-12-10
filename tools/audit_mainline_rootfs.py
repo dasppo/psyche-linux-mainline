@@ -187,6 +187,100 @@ def audit(image, bundle, hardware):
     require("psyche-charge-guard" in names("/etc/runlevels/default"),
             "Charge guard is not enabled")
 
+    usb_files = {
+        "/usr/local/sbin/psyche-usb-gadget":
+            (ROOT / "shared/rootfs/usr/local/sbin/psyche-usb-gadget", b"0755"),
+        "/usr/local/sbin/psyche-serial-console":
+            (ROOT / "shared/rootfs/usr/local/sbin/psyche-serial-console", b"0755"),
+        "/etc/init.d/psyche-usb":
+            (ROOT / "services/openrc/etc/init.d/psyche-usb", b"0755"),
+        "/etc/umtprd/umtprd.conf":
+            (ROOT / "shared/rootfs/etc/umtprd/umtprd.conf", b"0644"),
+    }
+    for installed, (source, mode) in usb_files.items():
+        require(read("cat", installed) == source.read_bytes(),
+                f"USB gadget file differs from its overlay: {installed}")
+        require(re.search(rb"Mode:\s+" + mode + rb"\b", read("stat", installed)),
+                f"USB gadget file has incorrect permissions: {installed}")
+    require("psyche-usb" in names("/etc/runlevels/default"),
+            "Composite USB gadget service is not enabled")
+    # The Alpine package installs the responder as /bin/umtprd, a source build
+    # as /usr/bin/umtprd, and a merged-/usr image exposes both names. The
+    # service resolves them in that order, so one of them has to exist.
+    responder = []
+    for path in ("/usr/bin/umtprd", "/bin/umtprd"):
+        entry = read("stat", path, allow_missing=True)
+        if entry and re.search(rb"Mode:\s+0755\b", entry):
+            responder.append(path)
+    require(responder,
+            "MTP responder is missing: neither /usr/bin/umtprd nor /bin/umtprd is installed")
+    usb_conf = read("cat", "/etc/umtprd/umtprd.conf")
+    require(b"usb_functionfs_mode 0x1" in usb_conf,
+            "MTP responder is not configured for FunctionFS mode")
+    # The gadget survives a cable disconnect, so the responder must as well.
+    require(b"loop_on_disconnect 1" in usb_conf,
+            "MTP responder would exit on the first cable disconnect")
+    for storage in (b'storage "/home/psyche/MTP"', b'storage "/home/psyche/Pictures"'):
+        require(storage in usb_conf, f"MTP storage is not declared: {storage.decode()}")
+    for storage in ("/home/psyche/MTP", "/home/psyche/Pictures"):
+        storage_stat = read("stat", storage)
+        require(re.search(rb"User:\s+1000\s+Group:\s+1000\b", storage_stat) and
+                re.search(rb"Mode:\s+0755\b", storage_stat),
+                f"MTP storage is not owned by the desktop user: {storage}")
+    root_shadow = next((line.split(":") for line in
+                        read("cat", "/etc/shadow").decode().splitlines()
+                        if line.startswith("root:")), None)
+    require(root_shadow is not None, "Root shadow entry is missing")
+    console_hash = os.environ.get("PSYCHE_ROOT_PASSWORD_HASH")
+    if console_hash:
+        require(root_shadow[1] == console_hash,
+                "Root console password differs from the build input")
+    else:
+        # The console gettys are reachable over USB, so an image that ships a
+        # password nobody asked for is a defect, not a convenience.
+        require(root_shadow[1] in ("!", "*", "!!"),
+                "Root password is set without PSYCHE_ROOT_PASSWORD_HASH")
+
+    # Container runtime. The engine package comes from the APK cache, so this
+    # checks the configuration and the data root the image ships, plus the
+    # daemon registration that PSYCHE_CONTAINERS=1 promises.
+    containers = os.environ.get("PSYCHE_CONTAINERS", "0")
+    require(containers in ("0", "1"), "PSYCHE_CONTAINERS must be 0 or 1")
+    if containers == "1":
+        container_files = {
+            "/etc/docker/daemon.json":
+                (ROOT / "shared/rootfs/etc/docker/daemon.json", b"0644"),
+            "/etc/conf.d/docker":
+                (ROOT / "nura_pmaports/rootfs/containers/etc/conf.d/docker", b"0644"),
+            "/usr/local/sbin/psyche-containers-check":
+                (ROOT / "nura_pmaports/rootfs/containers/usr/local/sbin/"
+                        "psyche-containers-check", b"0755"),
+            "/etc/local.d/containers.start":
+                (ROOT / "nura_pmaports/rootfs/containers/etc/local.d/containers.start", b"0755"),
+        }
+        for installed, (source, mode) in container_files.items():
+            require(read("cat", installed) == source.read_bytes(),
+                    f"Container file differs from its overlay: {installed}")
+            require(re.search(rb"Mode:\s+" + mode + rb"\b", read("stat", installed)),
+                    f"Container file has incorrect permissions: {installed}")
+        data_root = read("stat", "/var/lib/docker")
+        require(re.search(rb"User:\s+0\s+Group:\s+0\b", data_root) and
+                re.search(rb"Mode:\s+0710\b", data_root),
+                "Docker data root is not root-owned mode 0710")
+        require("docker" in names("/etc/runlevels/default"),
+                "Container engine is not enabled although PSYCHE_CONTAINERS=1")
+        daemon = read("cat", "/etc/docker/daemon.json")
+        require(b'"storage-driver": "overlay2"' in daemon and
+                b'"data-root": "/var/lib/docker"' in daemon,
+                "Docker daemon configuration does not match the kernel support")
+        # Pinning a cgroup driver would break every distribution whose init
+        # system differs from the one this image was built for.
+        require(b"cgroupdriver" not in daemon,
+                "Docker daemon configuration pins a cgroup driver")
+    else:
+        require(read("stat", "/etc/docker/daemon.json", allow_missing=True) is None,
+                "Docker configuration is present without PSYCHE_CONTAINERS=1")
+
     boot_files = {
         "/usr/local/lib/psyche/qcom_boot_success.py": (ROOT / "tools/qcom_boot_success.py", b"0644"),
         "/usr/local/sbin/psyche-boot-success":
@@ -205,6 +299,8 @@ def audit(image, bundle, hardware):
             "Boot confirmation service is not enabled")
     inittab = read("cat", "/etc/inittab").splitlines()
     require(b"::shutdown:/sbin/openrc shutdown" in inittab, "Poweroff shutdown action is missing")
+    require(b"ttyGS0::respawn:/usr/local/sbin/psyche-serial-console" in inittab,
+            "USB serial console is missing from inittab")
     reboot_actions = [line.split(b":", 3)[3] for line in inittab
                       if line.startswith(b"::reboot:")]
     require(reboot_actions == [b"/sbin/openrc shutdown",
@@ -426,12 +522,16 @@ def audit(image, bundle, hardware):
     modem_packages = {line.split("=", 1)[0] for line in
                       (ROOT / "nura_pmaports/rootfs/modem/packages.txt").read_text().splitlines()
                       if line and not line.startswith("#")}
+    cached_lists = ["nura_pmaports/rootfs/modem/cached-packages.txt"]
+    if containers == "1":
+        cached_lists.append("nura_pmaports/rootfs/containers/cached-packages.txt")
     cached_packages = set()
-    for line in (ROOT / "nura_pmaports/rootfs/modem/cached-packages.txt").read_text().splitlines():
-        if line and not line.startswith("#"):
-            match = re.fullmatch(r"(.+)-[0-9][^/]*\.apk", line)
-            require(match, f"Malformed cached package name: {line}")
-            cached_packages.add(match.group(1))
+    for relative in cached_lists:
+        for line in (ROOT / relative).read_text().splitlines():
+            if line and not line.startswith("#"):
+                match = re.fullmatch(r"(.+)-[0-9][^/]*\.apk", line)
+                require(match, f"Malformed cached package name: {line}")
+                cached_packages.add(match.group(1))
     require(modem_packages <= packages, f"Missing modem packages: {modem_packages - packages}")
     require(cached_packages <= packages, f"Missing cached packages: {cached_packages - packages}")
     for path in ("/usr/bin/rmtfs", "/usr/bin/81voltd", "/usr/bin/q6voiced",

@@ -9,6 +9,7 @@ import re
 import tempfile
 from pathlib import Path
 
+import distro_profile
 from verify_kernel_bundle import verify_manifest
 
 
@@ -141,7 +142,12 @@ def write_manifest(output, manifest):
         raise
 
 
-def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id, output):
+def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id, output,
+           distro=distro_profile.DEFAULT_DISTRO):
+    # The rootfs is produced by one distribution adapter, so the pair has to
+    # record which one: two images with the same kernel bundle are otherwise
+    # indistinguishable once they leave this checkout.
+    distro_label = distro_profile.manifest_label(distro)
     guard_output(output, (("boot image", boot), ("rootfs image", rootfs),
                           ("desktop profile", desktop_profile)))
     require(bundle.is_dir(), f"Missing kernel bundle: {bundle}")
@@ -182,7 +188,7 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
             "cmdline": canonical_cmdline(),
         },
         "rootfs": {
-            "distro": "alpine-nura",
+            "distro": distro_label,
             "file": rootfs_name,
             "desktop": desktop["desktop"],
             "userspace_commit": commit_format(userspace_commit.strip() or None),
@@ -208,6 +214,8 @@ def verify(manifest_path, bundle=None):
     rootfs = require_object(manifest.get("rootfs"), "Rootfs section")
     release = kernel["release"]
     require(kernel["module_abi"] == release == rootfs["module_abi"], "Module ABI mismatch")
+    require(rootfs["distro"] in distro_profile.manifest_labels(),
+            f"Unknown distribution in the manifest: {rootfs['distro']!r}")
     require(rootfs["userspace_source_id"], "Missing userspace source ID")
     commit_format(rootfs["userspace_commit"])
     require(boot["cmdline"] == canonical_cmdline(), "Boot cmdline differs from the canonical file")
@@ -250,6 +258,8 @@ def main():
     create_parser.add_argument("--desktop-profile", type=Path, required=True)
     create_parser.add_argument("--userspace-commit", default="")
     create_parser.add_argument("--userspace-source-id", required=True)
+    create_parser.add_argument("--distro", default=distro_profile.DEFAULT_DISTRO,
+                               choices=tuple(distro_profile.DISTROS))
     create_parser.add_argument("--output", type=Path, required=True)
 
     verify_parser = subparsers.add_parser("verify")
@@ -261,13 +271,13 @@ def main():
         if args.command == "create":
             create(args.bundle.resolve(), args.boot.resolve(), args.rootfs.resolve(),
                    args.desktop_profile.resolve(), args.userspace_commit,
-                   args.userspace_source_id, args.output.resolve())
+                   args.userspace_source_id, args.output.resolve(), args.distro)
             print(args.output.resolve())
         else:
             manifest = verify(args.manifest.resolve(),
                               args.bundle.resolve() if args.bundle else None)
-            print(f"[PASS] Compatibility manifest: {manifest['rootfs']['desktop']} "
-                  f"{manifest['kernel']['release']}")
+            print(f"[PASS] Compatibility manifest: {manifest['rootfs']['distro']} "
+                  f"{manifest['rootfs']['desktop']} {manifest['kernel']['release']}")
     except (KeyError, OSError, TypeError, ValueError) as error:
         parser.exit(1, f"[FAIL] {error}\n")
 

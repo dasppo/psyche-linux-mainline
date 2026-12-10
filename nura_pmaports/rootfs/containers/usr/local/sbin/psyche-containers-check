@@ -1,0 +1,95 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Report whether this kernel can host containers.
+#
+# A container engine fails late and vaguely when a namespace, cgroup
+# controller, overlayfs or seccomp filter is missing from the kernel. Check the
+# prerequisites directly and name the ones that are absent, so a kernel built
+# without the container fragment is diagnosable from the serial console.
+#
+# --root DIR checks a staged tree instead of the running system. That is how the
+# logic is tested without booting a kernel: the paths are the only difference.
+set -u
+
+root=/
+case ${1:-} in
+	--root)
+		root=${2:?--root needs a directory}
+		;;
+	--root=*)
+		root=${1#--root=}
+		;;
+	'')
+		;;
+	*)
+		printf 'usage: %s [--root DIR]\n' "${0##*/}" >&2
+		exit 2
+		;;
+esac
+root=${root%/}
+
+failed=0
+
+report() {
+	status=$1
+	shift
+	printf '%s: %s\n' "$status" "$*"
+	if [ "$status" = FAIL ]; then
+		failed=1
+	fi
+	logger -t psyche-containers "$status: $*" 2>/dev/null || true
+}
+
+check_path() {
+	if [ -e "$root$1" ]; then
+		report OK "$2"
+	else
+		report FAIL "$2 ($1 is missing)"
+	fi
+}
+
+for namespace in ipc net pid user uts mnt; do
+	check_path "/proc/self/ns/$namespace" "namespace $namespace"
+done
+
+for controller in cgroup.controllers memory pids cpuset; do
+	check_path "/sys/fs/cgroup/$controller" "cgroup $controller"
+done
+
+if grep -qw overlay "$root/proc/filesystems" 2>/dev/null; then
+	report OK "overlayfs"
+else
+	report FAIL "overlayfs is not available; the overlay2 storage driver cannot start"
+fi
+
+# actions_avail lists the actions the running kernel accepts, not a "filter"
+# switch: the filter-only actions (errno, trap, trace, log) appear only when
+# CONFIG_SECCOMP_FILTER is built in, which is what runc needs.
+if [ -r "$root/proc/sys/kernel/seccomp/actions_avail" ] &&
+	grep -qw errno "$root/proc/sys/kernel/seccomp/actions_avail"; then
+	report OK "seccomp filter"
+else
+	report FAIL "seccomp filter mode is unavailable; runc cannot confine a container"
+fi
+
+# Docker picks its cgroup driver from the init system: systemd when it is PID 1,
+# cgroupfs otherwise. Reporting it here explains why the same daemon
+# configuration works on an OpenRC and a systemd image.
+if [ -r "$root/proc/1/comm" ] && grep -qx systemd "$root/proc/1/comm"; then
+	report OK "cgroup driver: systemd (PID 1 is systemd)"
+else
+	report OK "cgroup driver: cgroupfs (PID 1 is not systemd)"
+fi
+
+if [ -d "$root/sys/class/net/docker0" ]; then
+	report OK "docker0 bridge present"
+else
+	report OK "docker0 bridge not created yet (expected before the first daemon start)"
+fi
+
+if [ "$failed" -eq 0 ]; then
+	printf 'container support: ready\n'
+else
+	printf 'container support: incomplete\n'
+fi
+exit "$failed"

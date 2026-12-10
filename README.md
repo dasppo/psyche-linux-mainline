@@ -1,10 +1,17 @@
 # psyche-linux-mainline
 
 This project aims to run mainline Linux natively on the Xiaomi 12X (`psyche`). It provides the
-[board device tree and kernel configuration](kernel/), [userspace configuration](nura_pmaports/),
-and [image assembly tools](tools/) for an Alpine Linux system on the device.
+[board device tree and kernel configuration](kernel/), [board-facing userspace](shared/),
+[distribution adapters](nura_pmaports/) and [image assembly tools](tools/) for a Linux system
+on the device.
 The offline assembler defaults to KDE Plasma and can also build Plasma Mobile,
 Xfce or GNOME rootfs variants; see [BUILDING.md](BUILDING.md#desktop-selection).
+
+Alpine Linux is the supported distribution. Debian, Ubuntu and Arch Linux
+adapters are being added alongside it: the kernel bundle and the board-facing
+userspace are shared, each distribution family supplies its own package manager
+and assembler, and the service supervision is shared per init system. See
+[BUILDING.md](BUILDING.md#distributions).
 
 ## References and acknowledgements
 

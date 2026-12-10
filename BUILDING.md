@@ -114,6 +114,7 @@ starts. Supply the following paths as environment variables:
 | --- | --- |
 | `PSYCHE_ARM64_SYSROOT` | AArch64 glibc sysroot containing BusyBox, Dropbear and its shared library dependencies. |
 | `PSYCHE_AUTHORIZED_KEYS` | OpenSSH-format public keys for access to the images. |
+| `PSYCHE_ROOT_PASSWORD_HASH` | Optional crypt(3) hash for the root account, which enables the local consoles. Omit it to ship every account locked. |
 | `PSYCHE_DROPBEAR_HOST_KEY` | Ed25519 host key generated with `dropbearkey -t ed25519`. |
 | `PSYCHE_DTBO` | Compatible Android DTBO container with an empty overlay fixup table. |
 | `PSYCHE_ALPINE_ROOTFS` | Alpine 3.24 AArch64 minirootfs archive. |
@@ -278,15 +279,182 @@ Server diagnostics are in `~/.local/state/psyche-krdp/server.log`. The portal
 requires `/usr/share/glib-2.0/schemas/gschemas.compiled`, generated during image
 assembly because cross-architecture APK installation skips package triggers.
 
+## Distributions
+
+The kernel bundle, the board device tree, the boot protocol and the board-facing
+userspace in `shared/` are distribution independent. What differs is split along
+two axes: the **family** owns the packaging model (image source, package
+manager, package names, assembler, auditor) and the **init system** owns the
+service supervision.
+
+| `DISTRO` | State | Family | Init | Packages | Adapter |
+| --- | --- | --- | --- | --- | --- |
+| `alpine` (default) | supported | `alpine` | OpenRC | `apk` | `nura_pmaports/rootfs`, `tools/build_mainline_rootfs.sh` |
+| `debian` | scaffold | `debian` | systemd | `dpkg` | assembler outstanding |
+| `ubuntu` | scaffold | `debian` | systemd | `dpkg` | assembler outstanding |
+| `arch` | scaffold | `arch` | systemd | `pacman` | assembler outstanding |
+
+[tools/distro_profile.py](tools/distro_profile.py) is the registry.
+`make distro-profile DISTRO=<name>` validates an entry and prints whether the
+distribution is `supported` or still a `scaffold`, and `make assemble` refuses a
+scaffold, naming the adapter files it still needs, instead of falling back to
+another distribution. Members of one family share a single assembler and
+auditor, and every distribution using the same init system installs the same
+supervision assets, so adding a distribution does not fork the build or the
+services.
+
+Supervision lives in [services/](services/): `services/openrc` holds the Alpine
+`psyche-usb` script and `services/systemd` holds `psyche-usb-prepare.service`,
+`umtprd.service` and `psyche-usb-bind.service`, shared by Debian, Ubuntu and
+Arch. Enabling `psyche-usb-bind.service` pulls the other two in the order
+described below; the serial console uses the distribution's own
+`serial-getty@ttyGS0.service`.
+
+Only the Alpine adapter assembles an image today. `compatibility.json` records
+the distribution that produced the rootfs, so two images built from the same
+kernel bundle stay distinguishable after they leave this checkout.
+
+## Containers
+
+The kernel builds in the namespaces, cgroup controllers, overlayfs, seccomp
+filter and netfilter targets a container engine needs, and
+[tools/assert_safety_guard.py](tools/assert_safety_guard.py) fails a build that
+drops the essential ones. They are built in rather than modular because the
+engine needs them before the service that would load them; `check_kernel_config`
+compares every fragment line with the resolved `.config`, so an upstream rename
+fails the build instead of silently removing a prerequisite.
+
+The engine itself is opt-in. `PSYCHE_CONTAINERS=1` installs the daemon
+configuration and the boot-time prerequisite check, creates `/var/lib/docker`
+and enables the `docker` service:
+
+```sh
+PSYCHE_CONTAINERS=1 make assemble ...
+```
+
+The engine packages are pinned in
+[nura_pmaports/rootfs/containers/cached-packages.txt](nura_pmaports/rootfs/containers/cached-packages.txt)
+and only read when the switch is on, so a default build does not require them.
+Put those exact APKs into `PSYCHE_APK_CACHE`; their own dependencies have to be
+in the cache or in `PSYCHE_APK_EXTRA_CACHE` as well, because assembly runs with
+`--no-network`. Assembly fails rather than shipping a switch that enables
+nothing when the service is absent.
+
+The pinned list covers the engine, CLI, the buildx and compose plugins, the
+OpenRC script, containerd, runc, tini and iptables. Assembly reports every
+missing file in one run instead of stopping at the first one.
+
+`/etc/docker/daemon.json` comes from `shared/rootfs/etc/docker/daemon.json` and
+is shared by every distribution: it selects the `overlay2` storage driver,
+`live-restore` and a size-capped `local` log driver, and deliberately leaves the
+cgroup driver unset. Docker then picks `systemd` when systemd is PID 1 and
+`cgroupfs` otherwise, so the same file is correct for the OpenRC and the systemd
+distributions instead of pinning one and breaking the other. `/usr/local/sbin/psyche-containers-check` reports each
+prerequisite and runs once per boot from `/etc/local.d/containers.start`, so a
+kernel built without the container fragment is diagnosable from the serial
+console instead of failing inside `docker run`.
+
+The data root is inside the rootfs image, which is a fixed-size ext4 image;
+containers consume that space. Raise `PSYCHE_ROOTFS_SIZE` or move the data root
+to the userdata partition before running anything large.
+
+## USB composite gadget
+
+The rootfs binds a single composite gadget with three functions:
+
+| Function | Purpose | Host side |
+| --- | --- | --- |
+| CDC ACM | Serial console and phone debugging on `ttyGS0` | A `cdc_acm` tty such as `/dev/ttyACM0`, or a COM port on Windows |
+| FunctionFS | MTP file transfer, served by `umtprd` | Mounted by the desktop file manager |
+| RNDIS | Retained USB network link on `172.16.42.1` | A new Ethernet interface |
+
+Use the CDC ACM serial console for all phone command-line and debugging sessions
+(115200 baud). Transfer files through MTP. RNDIS remains available as a separate
+network function.
+
+The distribution's supervisor owns the gadget: `psyche-usb` under OpenRC on
+Alpine, and the `psyche-usb-prepare`/`umtprd`/`psyche-usb-bind` units on Debian.
+It assembles the configuration, mounts FunctionFS at `/dev/ffs-mtp`, starts the
+responder and only then binds the controller, because FunctionFS must publish
+its interface and endpoint descriptors before the host enumerates the device.
+This needs `CONFIG_USB_CONFIGFS_ACM` and `CONFIG_USB_CONFIGFS_F_FS`;
+`kernel/configs/psyche.fragment` sets both, so a kernel bundle built before that
+change provides neither the console nor MTP and the service logs the missing
+function instead of failing the boot.
+
+The initramfs keeps binding an RNDIS-only gadget named `psyche` before
+`switch_root`, so a rootfs that never reaches its services still offers the
+rescue network. The supervisor leaves that gadget in place until the composite
+configuration is complete, then unbinds it and binds the composite; when the
+composite cannot be bound, or MTP cannot publish its endpoints, it restores the
+RNDIS-only gadget. The host therefore observes one disconnect and reconnect as
+the rootfs takes over, and a failed swap never costs the network.
+
+The responder is configured with two storages, `/home/psyche/MTP` and
+`/home/psyche/Pictures`, and performs file operations as the desktop user, so
+uploads keep a usable owner. Treat those storages as the browsing root, not as a
+security boundary: `umtprd` 1.6.8 builds paths by string concatenation and does
+not reject `.` or `..` components in names sent by the host, so a peer that
+crafts MTP requests can reach paths outside them. What bounds the exposure is
+the responder's uid, which is the desktop user, not the storage list; do not
+connect the phone to a host you would not give that account to.
+`/etc/umtprd/umtprd.conf` holds the storage list and endpoint paths; the
+responder log is `/var/log/umtprd.log`. The Alpine package installs the binary
+as `/bin/umtprd` and a merged-`/usr` image exposes it as `/usr/bin/umtprd`, so
+the service resolves either name. It runs with `loop_on_disconnect 1`, because
+the gadget stays bound to the controller across a cable disconnect: a responder
+that exited on unplug would leave MTP dead after the cable was reconnected until
+the service was restarted.
+
+### Console login
+
+`tty1`, `ttyMSM0` and the CDC ACM port all authenticate against `/etc/shadow`,
+and the image ships `root` and `psyche` locked, so a console presents a login
+prompt that no account can pass. Supply a crypt(3) hash to enable it:
+
+```sh
+export PSYCHE_ROOT_PASSWORD_HASH="$(openssl passwd -6)"
+make assemble ...
+```
+
+The hash is written to the root entry and is the only password that reaches the
+image; the rootfs audit rejects an image whose root entry is unlocked without
+this input. SSH stays key-only (`PermitRootLogin prohibit-password`), so the hash
+affects the local consoles only.
+
+### MTP package
+
+Assembly runs with `--no-network` and the community index is masked, so `umtprd`
+is installed from the signed package cache. Put the exact APK listed in
+`nura_pmaports/rootfs/modem/cached-packages.txt` into `PSYCHE_APK_CACHE`:
+
+```sh
+curl -fL --output-dir "$PSYCHE_APK_CACHE" \
+  "https://<mirror>/alpine/v3.24/community/aarch64/umtprd-1.6.8-r4.apk"
+```
+
+The daemon package alone is enough. `umtprd-openrc` is deliberately not
+installed: its init script only supervises the daemon, and `psyche-usb` has to
+create the gadget and mount FunctionFS before the daemon can start.
+
+### Recovery
+
+`rc-service psyche-usb status` reports the bound controller and `restart`
+rebuilds the gadget. `stop` removes the composite gadget, which also removes the
+USB network link until the next `start` or reboot; the initramfs gadget is
+recreated on every boot, so a lost console never costs the rescue network.
+
 ## USB Ethernet on the host
 
-[usb_ethernet_host.py](tools/usb_ethernet_host.py) generates udev rules for a
-Linux host that owns the USB Ethernet link. Supply each gadget personality's
-USB vendor ID, product ID, complete interface ancestor name, network driver
-and host IPv4 address with prefix. The interface ancestor includes the physical
-port, configuration and interface, for example `1-2.3:1.0`. Obtain these values
-from `udevadm info --attribute-walk --path=/sys/class/net/<interface>` on that
-host. The device and interface ancestors are separate entries in that output.
+The RNDIS function of the composite gadget, and the RNDIS-only rescue gadget,
+present this link. [usb_ethernet_host.py](tools/usb_ethernet_host.py) generates
+udev rules for a Linux host that owns the USB Ethernet link. Supply each gadget
+personality's USB vendor ID, product ID, complete interface ancestor name,
+network driver and host IPv4 address with prefix. The interface ancestor
+includes the physical port, configuration and interface, for example `1-2.3:1.0`.
+Obtain these values from `udevadm info --attribute-walk --path=/sys/class/net/<interface>`
+on that host. The device and interface ancestors are separate entries in that
+output.
 
 The following values are synthetic examples; replace them with the identities,
 addresses and absolute iproute2 `ip` path for the intended host. Repeat

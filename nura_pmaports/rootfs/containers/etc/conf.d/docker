@@ -1,0 +1,7 @@
+# OpenRC options for the Docker daemon on psyche.
+#
+# --iptables stays enabled: published ports and outbound masquerading need it,
+# and the kernel fragment provides nf_tables plus the legacy NAT targets.
+# The daemon keeps its own log level at warn so the serial console is not
+# flooded by per-container chatter.
+docker_opts="--log-level=warn"

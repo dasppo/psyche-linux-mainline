@@ -7,6 +7,13 @@ umask 022
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 overlays="$root/nura_pmaports/rootfs"
+# Distro-agnostic board userspace lives in shared/ so every distribution
+# installs the same gadget and MTP sources instead of forking them.
+shared="$root/shared/rootfs"
+# Supervision is shared by init system, not by distribution: the OpenRC script
+# here is the Alpine member of services/openrc, and services/systemd holds the
+# units Debian, Ubuntu and Arch install.
+services="$root/services"
 desktop=${DESKTOP:-${PSYCHE_DESKTOP:-kde}}
 python3 "$root/tools/desktop_profile.py" validate "$desktop" >/dev/null
 desktop_session=$(python3 "$root/tools/desktop_profile.py" property "$desktop" session)
@@ -28,6 +35,13 @@ slpi_ssc_apk=${PSYCHE_SSC_APK:?Set PSYCHE_SSC_APK}
 qcam_binary=${PSYCHE_QCAM_BINARY:-}
 libcamera_overlay=${PSYCHE_LIBCAMERA_OVERLAY:-}
 img_size="${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" property "$desktop" rootfs_size)}"
+# Container engine support is opt-in: it needs docker and containerd APKs in
+# PSYCHE_APK_CACHE, which cannot be pinned without the signed package inputs.
+containers=${PSYCHE_CONTAINERS:-0}
+case $containers in
+    0|1) ;;
+    *) printf '[FAIL] PSYCHE_CONTAINERS must be 0 or 1, not %s\n' "$containers" >&2; exit 2 ;;
+esac
 if [[ $# == 1 && $1 == --preflight ]]; then
     preflight=1
 elif [[ $# == 2 ]]; then
@@ -59,6 +73,22 @@ PYSTAGE
 require_file "$authorized_keys"
 require_file "$minirootfs_tgz"
 require_file "$slpi_ssc_apk"
+for rel in \
+    usr/local/sbin/psyche-usb-gadget \
+    usr/local/sbin/psyche-serial-console \
+    etc/umtprd/umtprd.conf; do
+    require_file "$shared/$rel"
+done
+require_file "$services/openrc/etc/init.d/psyche-usb"
+if [[ $containers == 1 ]]; then
+    require_file "$shared/etc/docker/daemon.json"
+    for rel in \
+        etc/conf.d/docker \
+        etc/local.d/containers.start \
+        usr/local/sbin/psyche-containers-check; do
+        require_file "$overlays/containers/$rel"
+    done
+fi
 if [[ -n $libcamera_overlay ]]; then
     [[ -d $libcamera_overlay/usr && ! -L $libcamera_overlay && ! -L $libcamera_overlay/usr ]] || {
         printf '[FAIL] Missing libcamera overlay usr tree: %s\n' "$libcamera_overlay" >&2
@@ -182,19 +212,34 @@ done
 mapfile -t packages < "$overlays/camera-packages.txt"
 mapfile -t -O "${#packages[@]}" packages < <(grep -vE '^(#|$)' "$overlays/modem/packages.txt")
 mapfile -t -O "${#packages[@]}" packages < <(printf '%s\n' "${desktop_packages[@]}")
+cached_lists=("$overlays/modem/cached-packages.txt")
+if [[ $containers == 1 ]]; then
+    cached_lists+=("$overlays/containers/cached-packages.txt")
+fi
 cached_packages=()
-while IFS= read -r name; do
-    [[ -n "$name" && "$name" != \#* ]] || continue
-    [[ "$name" == "${name##*/}" && "$name" != . && "$name" != .. ]] || {
-        printf '[FAIL] Invalid cached package name: %s\n' "$name" >&2
-        exit 1
-    }
-    [[ -s "$cache_base/$name" ]] || {
-        printf '[FAIL] Missing cached package: %s\n' "$cache_base/$name" >&2
-        exit 1
-    }
-    cached_packages+=("$cache_base/$name")
-done < "$overlays/modem/cached-packages.txt"
+missing_cached=()
+for cached_list in "${cached_lists[@]}"; do
+    while IFS= read -r name; do
+        [[ -n "$name" && "$name" != \#* ]] || continue
+        [[ "$name" == "${name##*/}" && "$name" != . && "$name" != .. ]] || {
+            printf '[FAIL] Invalid cached package name: %s\n' "$name" >&2
+            exit 1
+        }
+        if [[ -s "$cache_base/$name" ]]; then
+            cached_packages+=("$cache_base/$name")
+        else
+            missing_cached+=("$name")
+        fi
+    done < "$cached_list"
+done
+# Report the whole gap at once: collecting one missing file per run turns a
+# cache top-up into a guessing game.
+if (( ${#missing_cached[@]} )); then
+    printf '[FAIL] %d cached package(s) missing from %s:\n' \
+        "${#missing_cached[@]}" "$cache_base" >&2
+    printf '  %s\n' "${missing_cached[@]}" >&2
+    exit 1
+fi
 apk=("$apk_static" --no-network --arch aarch64 --root "$rootfs" --keys-dir "$rootfs/etc/apk/keys" --cache-dir "$cache")
 apk_args=(add --no-scripts
     openrc openssh-server openssh-sftp-server openssh-client \
@@ -210,6 +255,12 @@ apk_args=(add --no-scripts
     "$slpi_ssc_apk" sscregistrygen iio-sensor-proxy iio-sensor-proxy-openrc iio-sensor-proxy-udev \
     alsa-utils alsa-ucm-conf alsa-lib pipewire wireplumber pipewire-alsa pipewire-pulse pipewire-spa-bluez \
     libnfc libnfc-tools linuxconsoletools python3 "${packages[@]}" "${cached_packages[@]}")
+if [[ $containers == 1 ]]; then
+    # Listed explicitly so the audit can assert each one is installed; apk would
+    # otherwise pull engine, CLI, containerd, runc and tini in as dependencies.
+    apk_args+=(docker docker-engine docker-cli docker-cli-buildx docker-cli-compose docker-openrc \
+        containerd runc tini-static iptables)
+fi
 "${apk[@]}" "${apk_args[@]}"
 # Validate that the selected overlay can also be installed into the package tree.
 python3 "$root/tools/rootfs_hardware.py" install "$hardware" "$rootfs"
@@ -436,10 +487,14 @@ FAKEROOTDONTTRYCHOWN=1 fakeroot env \
     DAEMON_PRIMARY_GID="$daemon_primary_gid" \
     DAEMON_HOME="$daemon_home" \
     DAEMON_SHELL="$daemon_shell" \
+    ROOT_PASSWORD_HASH="${PSYCHE_ROOT_PASSWORD_HASH:-}" \
+    CONTAINERS="$containers" \
     bash -euo pipefail <<'EOF'
 # The heredoc runs under `set -u` with only the variables passed above, so
 # every path it needs has to be derived from ROOT_DIR here.
 overlays="$ROOT_DIR/nura_pmaports/rootfs"
+shared="$ROOT_DIR/shared/rootfs"
+services="$ROOT_DIR/services"
 
 chown -R 0:0 "$ROOTFS"
 chmod 1777 "$ROOTFS/tmp"
@@ -527,7 +582,7 @@ chmod 0755 "$ROOTFS$DAEMON_HOME"
 
 # Autologin uses a normal desktop user while root remains available on tty1
 # and through the project's existing key-only SSH policy.
-desktop_home_path="/""home/psyche"
+desktop_home_path="/home/psyche"
 desktop_home="$ROOTFS$desktop_home_path"
 grep -q '^psyche:' "$ROOTFS/etc/group" || printf 'psyche:x:1000:\n' >> "$ROOTFS/etc/group"
 grep -q '^psyche:' "$ROOTFS/etc/passwd" || \
@@ -550,6 +605,37 @@ if [ -d "$ROOTFS/etc/psyche-krdp" ]; then
 fi
 if [ -d "$ROOTFS/etc/skel" ]; then cp -a "$ROOTFS/etc/skel/." "$desktop_home/"; fi
 chown -R 1000:1000 "$desktop_home"
+# MTP exposes exactly these two directories, so the file browser never reaches
+# ~/.ssh, application credentials or the rest of the desktop user's state.
+mkdir -p "$desktop_home/MTP" "$desktop_home/Pictures"
+chown 1000:1000 "$desktop_home/MTP" "$desktop_home/Pictures"
+chmod 0755 "$desktop_home/MTP" "$desktop_home/Pictures"
+
+# Every console getty (tty1, ttyMSM0 and the USB CDC ACM port) authenticates
+# against /etc/shadow, and both shipped accounts start locked, so a console
+# cannot log in until a credential exists. PSYCHE_ROOT_PASSWORD_HASH is the only
+# password that ever reaches the image; without it the field stays locked and
+# the consoles remain unusable by design.
+if [ -n "${ROOT_PASSWORD_HASH:-}" ]; then
+    python3 - "$ROOTFS/etc/shadow" "$ROOT_PASSWORD_HASH" <<'PYROOTPW'
+import sys
+from pathlib import Path
+
+path, digest = Path(sys.argv[1]), sys.argv[2]
+if not digest.startswith("$") or ":" in digest or "\n" in digest:
+    raise SystemExit("PSYCHE_ROOT_PASSWORD_HASH is not a crypt(3) hash")
+lines = path.read_text().splitlines()
+for index, line in enumerate(lines):
+    fields = line.split(":")
+    if fields[0] == "root":
+        fields[1] = digest
+        lines[index] = ":".join(fields)
+        break
+else:
+    raise SystemExit("no root entry in /etc/shadow")
+path.write_text("\n".join(lines) + "\n")
+PYROOTPW
+fi
 chown 103:103 "$ROOTFS/var/lib/fastrpc"
 chown -R 103:103 "$ROOTFS/usr/share/qcom/sm8250/xiaomi/psyche/sensors/persist"
 chown 123:123 "$ROOTFS/var/lib/chrony" "$ROOTFS/var/log/chrony"
@@ -575,6 +661,9 @@ cat > "$ROOTFS/etc/inittab" <<'INITTAB'
 ::wait:/sbin/openrc default
 tty1::respawn:/sbin/getty 38400 tty1
 ttyMSM0::respawn:/sbin/getty -L 115200 ttyMSM0 vt100
+# The CDC ACM port only exists after psyche-usb binds the composite gadget, so
+# the wrapper waits for it instead of letting init throttle a failing getty.
+ttyGS0::respawn:/usr/local/sbin/psyche-serial-console
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/sbin/openrc shutdown
 ::reboot:/sbin/openrc shutdown
@@ -592,7 +681,7 @@ iface usb0 inet static
 	netmask 255.255.255.0
 NET
 
-# Keep NetworkManager off the USB RNDIS debug interface (172.16.42.1)
+# Keep NetworkManager off the USB RNDIS interface (172.16.42.1)
 cat > "$ROOTFS/etc/NetworkManager/conf.d/10-unmanaged-usb0.conf" <<'NMCONF'
 [keyfile]
 unmanaged-devices=interface-name:usb0
@@ -604,6 +693,38 @@ install -D -m 0644 "$overlays/network/20-wifi-mac.conf" \
 cat > "$ROOTFS/etc/udev/rules.d/90-psyche-usb0.rules" <<'UDEVUSB'
 ACTION=="add|change", SUBSYSTEM=="net", KERNEL=="usb0", RUN+="/sbin/ip addr replace 172.16.42.1/24 dev usb0", RUN+="/sbin/ip link set usb0 up"
 UDEVUSB
+
+# Composite USB gadget: the RNDIS network above, a CDC ACM console and the
+# FunctionFS MTP responder. The initramfs binds an RNDIS-only gadget so a broken
+# rootfs keeps its rescue network; psyche-usb replaces that gadget once the
+# rootfs is up and restores it when any new function cannot be brought up.
+install -D -m 0755 "$shared/usr/local/sbin/psyche-usb-gadget" \
+    "$ROOTFS/usr/local/sbin/psyche-usb-gadget"
+install -D -m 0755 "$shared/usr/local/sbin/psyche-serial-console" \
+    "$ROOTFS/usr/local/sbin/psyche-serial-console"
+install -D -m 0644 "$shared/etc/umtprd/umtprd.conf" \
+    "$ROOTFS/etc/umtprd/umtprd.conf"
+# Only the supervisor is distribution specific; Alpine uses this OpenRC script
+# and the Debian adapter installs the equivalent systemd units.
+install -D -m 0755 "$services/openrc/etc/init.d/psyche-usb" \
+    "$ROOTFS/etc/init.d/psyche-usb"
+
+# Container runtime. The engine itself comes from PSYCHE_APK_CACHE; this only
+# installs the daemon configuration and the boot-time prerequisite check, and
+# creates the data root the daemon expects to own.
+if [[ $CONTAINERS == 1 ]]; then
+    # The daemon configuration is distribution independent: the cgroup driver
+    # is auto-detected, so the same file serves OpenRC and systemd images.
+    install -D -m 0644 "$shared/etc/docker/daemon.json" \
+        "$ROOTFS/etc/docker/daemon.json"
+    install -D -m 0644 "$overlays/containers/etc/conf.d/docker" \
+        "$ROOTFS/etc/conf.d/docker"
+    install -D -m 0755 "$overlays/containers/usr/local/sbin/psyche-containers-check" \
+        "$ROOTFS/usr/local/sbin/psyche-containers-check"
+    install -D -m 0755 "$overlays/containers/etc/local.d/containers.start" \
+        "$ROOTFS/etc/local.d/containers.start"
+    install -d -m 0710 -o 0 -g 0 "$ROOTFS/var/lib/docker"
+fi
 
 cat > "$ROOTFS/etc/udev/rules.d/10-fastrpc.rules" <<'UDEVRPC'
 KERNEL=="fastrpc-*", GROUP="fastrpc", MODE="0660"
@@ -717,7 +838,16 @@ enable_svc() {
 }
 for s in devfs dmesg udev udev-trigger hwdrivers; do enable_svc sysinit "$s"; done
 for s in modules sysctl hostname bootmisc syslog; do enable_svc boot "$s"; done
-for s in local networking sshd chronyd dbus polkit seatd psyche-keyd psyche-charge-guard bluetooth tqftpserv hexagonrpcd-sdsp psyche-sensor-init wpa_supplicant networkmanager; do enable_svc default "$s"; done
+for s in local networking sshd chronyd dbus polkit seatd psyche-keyd psyche-charge-guard psyche-usb bluetooth tqftpserv hexagonrpcd-sdsp psyche-sensor-init wpa_supplicant networkmanager; do enable_svc default "$s"; done
+if [[ $CONTAINERS == 1 ]]; then
+    if [[ -e "$ROOTFS/etc/init.d/docker" ]]; then
+        enable_svc default docker
+    else
+        printf '[FAIL] PSYCHE_CONTAINERS=1 but the docker service is not installed;' \
+            'add docker and containerd to PSYCHE_APK_CACHE\n' >&2
+        exit 1
+    fi
+fi
 read -r -a desktop_services <<< "$DESKTOP_SERVICES"
 for s in "${desktop_services[@]}"; do
     if [[ ! -e "$ROOTFS/etc/init.d/$s" ]]; then

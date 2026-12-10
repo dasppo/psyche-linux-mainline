@@ -21,7 +21,15 @@ work=$(mktemp -d "$parent/.assemble.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 desktop=${DESKTOP:-${PSYCHE_DESKTOP:-kde}}
+distro=${DISTRO:-${PSYCHE_DISTRO:-alpine}}
 python3 "$root/tools/desktop_profile.py" validate "$desktop"
+# The kernel bundle is distribution independent; the rootfs adapter is not.
+# Refuse an unsupported distribution here as well so a direct invocation cannot
+# skip the check the Makefile performs, and take the assembler from the registry
+# instead of hard-coding one distribution's script.
+python3 "$root/tools/distro_profile.py" require-buildable "$distro"
+rootfs_builder=$(python3 "$root/tools/distro_profile.py" property "$distro" rootfs_builder)
+[[ -f $rootfs_builder ]] || { echo "[FAIL] Missing rootfs assembler: $rootfs_builder" >&2; exit 1; }
 userspace_commit=${PSYCHE_USERSPACE_COMMIT:-}
 if [[ -z "$userspace_commit" ]] && git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
     userspace_commit=$(git -C "$root" rev-parse HEAD)
@@ -36,7 +44,7 @@ fi
 python3 "$root/tools/audit_mainline_dtb.py" "$bundle/sm8250-xiaomi-psyche.dtb"
 bash "$root/tools/build_mainline_initramfs.sh" "$bundle" "$work"
 bash "$root/tools/pack_mainline_boot.sh" "$bundle" "$work"
-DESKTOP="$desktop" bash "$root/tools/build_mainline_rootfs.sh" "$bundle" "$work"
+DISTRO="$distro" DESKTOP="$desktop" bash "$rootfs_builder" "$bundle" "$work"
 rm -f -- "$work/psyche-initramfs.cpio.gz"
 install -m 0600 "$bundle/source.commit" "$work/"
 sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1 > "$work/kernel-bundle.id"
@@ -51,6 +59,7 @@ python3 "$root/tools/release_manifest.py" create \
     --desktop-profile "$work/desktop-profile.json" \
     --userspace-commit "$userspace_commit" \
     --userspace-source-id "$userspace_id" \
+    --distro "$distro" \
     --output "$work/compatibility.json" >/dev/null
 python3 "$root/tools/release_manifest.py" verify "$work/compatibility.json" --bundle "$bundle"
 (cd "$work" && sha256sum psyche-boot-v2.img psyche-rootfs.img compatibility.json \
