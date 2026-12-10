@@ -45,19 +45,17 @@ def snapshot(family, distro, inputs):
     """Build the record document, sorted so the file is stable byte for byte."""
     if not inputs:
         raise ValueError("A build record needs at least one input")
-    # Two caches can hold the same index file: the same name and content is one
-    # input, but the same name with different content would make the record
-    # ambiguous, so that is an error instead of a silent overwrite.
-    seen = {}
+    # Two package caches can hold a copy of the same index file, and an index
+    # signed with the same key keeps its name across snapshots: identical name
+    # and content is one input, while the same name with different content is a
+    # second snapshot and belongs in the record as its own entry.
+    seen = set()
     documents = []
     for item in inputs:
-        key = (item["role"], item["file"])
+        key = (item["role"], item["file"], item["sha256"])
         if key in seen:
-            if seen[key] != item["sha256"]:
-                raise ValueError(f"Input listed twice with different content: "
-                                 f"{item['role']} {item['file']}")
             continue
-        seen[key] = item["sha256"]
+        seen.add(key)
         documents.append(item)
     return {"schema": SCHEMA, "family": family, "distro": distro,
             "inputs": sorted(documents, key=lambda item: (item["role"], item["file"]))}

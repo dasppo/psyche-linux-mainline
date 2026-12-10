@@ -47,19 +47,21 @@ class BuildInputs(unittest.TestCase):
                                              [f"index={first}", f"index={copy}"]))
         self.assertEqual(len(document["inputs"]), 1)
 
-    def test_one_name_with_two_contents_is_refused(self):
-        # A record that lists two different files under one name cannot be
-        # compared against a later build, so it must fail instead of picking one.
-        first = self.write("Packages", b"one")
+    def test_two_snapshots_of_one_index_name_are_both_recorded(self):
+        # An APKINDEX keeps its name as long as the signing key does, so two
+        # caches can supply different snapshots of it; the hash tells them apart.
+        first = self.write("APKINDEX.3cace40b.tar.gz", b"older")
         second = self.base / "other"
         second.mkdir()
-        conflict = second / first.name
-        conflict.write_bytes(b"two")
-        with self.assertRaises(ValueError) as raised:
-            build_inputs.snapshot("dpkg", "debian",
-                                  build_inputs.parse_inputs(
-                                      [f"index={first}", f"index={conflict}"]))
-        self.assertIn("different content", str(raised.exception))
+        snapshot = second / first.name
+        snapshot.write_bytes(b"newer")
+        document = build_inputs.snapshot("alpine", "alpine",
+                                         build_inputs.parse_inputs(
+                                             [f"index={first}", f"index={snapshot}"]))
+        hashes = sorted(item["sha256"] for item in document["inputs"])
+        self.assertEqual(len(hashes), 2)
+        self.assertEqual(hashes, sorted([build_inputs.digest(first),
+                                         build_inputs.digest(snapshot)]))
 
     def test_an_unknown_role_is_refused(self):
         with self.assertRaises(ValueError):

@@ -871,10 +871,16 @@ EOF
 # package versions apk may pick and the minirootfs supplies everything the
 # overlays do not, so both are named here for a later build to compare against.
 input_arguments=(--input "base=$minirootfs_tgz")
+# The first cache wins on duplicate file names, so an index the extra cache only
+# holds as an older copy of the same name was not the one apk read.
+declare -A recorded_indexes=()
 for cache_source in "$cache_base" "${PSYCHE_APK_EXTRA_CACHE:-}"; do
     [[ -n $cache_source && -d $cache_source ]] || continue
     for index_file in "$cache_source"/APKINDEX.*.tar.gz; do
         [[ -f $index_file ]] || continue
+        index_name=${index_file##*/}
+        [[ -z ${recorded_indexes[$index_name]:-} ]] || continue
+        recorded_indexes[$index_name]=1
         input_arguments+=(--input "index=$index_file")
     done
 done
