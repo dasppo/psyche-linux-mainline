@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Assemble the composite gadget and mount FunctionFS before the MTP responder
+# starts. The gadget is not bound to a controller here: FunctionFS has to
+# receive its interface and endpoint descriptors first, so binding is a
+# separate unit that runs after umtprd.service.
+[Unit]
+Description=Prepare the composite USB gadget (RNDIS, CDC ACM, FunctionFS)
+DefaultDependencies=no
+After=sysinit.target local-fs.target
+Before=umtprd.service psyche-usb-bind.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/psyche-usb-gadget prepare
+ExecStop=/usr/local/sbin/psyche-usb-gadget remove
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Hand the composite gadget to the USB device controller. This is the unit that
+# replaces the RNDIS-only rescue gadget the initramfs bound, so the host sees
+# one disconnect and reconnect as the rootfs takes over. A failed swap leaves
+# the rescue network in place; psyche-usb-gadget bind restores it explicitly.
+[Unit]
+Description=Bind the composite USB gadget to the device controller
+DefaultDependencies=no
+After=psyche-usb-prepare.service umtprd.service
+Requires=psyche-usb-prepare.service
+Wants=umtprd.service
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/psyche-usb-gadget bind
+ExecStop=/usr/local/sbin/psyche-usb-gadget unbind
+
+[Install]
+WantedBy=multi-user.target

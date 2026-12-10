@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Hand the CDC ACM gadget port to getty once the composite gadget is bound.
+#
+# inittab starts this before the gadget service has bound the controller, so
+# wait for the tty rather than exiting: a process that dies immediately makes
+# init throttle the respawn entry, which leaves the console dead until reboot.
+attempt=0
+while [ ! -c /dev/ttyGS0 ]; do
+	attempt=$((attempt + 1))
+	if [ "$attempt" -ge 60 ]; then
+		exit 0
+	fi
+	sleep 1
+done
+exec /sbin/getty -L 115200 ttyGS0 vt100

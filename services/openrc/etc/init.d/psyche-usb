@@ -1,0 +1,63 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: GPL-3.0-only
+
+name="psyche-usb"
+description="Composite USB gadget: RNDIS network, CDC ACM console and MTP responder"
+
+pidfile="/run/umtprd.pid"
+
+depend() {
+	need devfs
+	before networking
+}
+
+start() {
+	ebegin "Starting the composite USB gadget"
+	# The responder publishes the MTP interface and endpoint descriptors, and
+	# FunctionFS rejects a bind that happens before they exist, so assemble the
+	# gadget first, start the responder, and attach the controller last.
+	if ! /usr/local/sbin/psyche-usb-gadget prepare; then
+		eend 1
+		return 1
+	fi
+	# The Alpine package installs /bin/umtprd; a merged-/usr image exposes the
+	# same file as /usr/bin/umtprd, and a source build lands there. Resolve the
+	# responder instead of assuming one layout.
+	responder=
+	for candidate in /usr/bin/umtprd /bin/umtprd; do
+		if [ -x "$candidate" ]; then
+			responder=$candidate
+			break
+		fi
+	done
+	if [ -n "$responder" ] && /usr/local/sbin/psyche-usb-gadget mtp-supported; then
+		start-stop-daemon --start --background --make-pidfile \
+			--pidfile "$pidfile" --exec "$responder" \
+			--output /var/log/umtprd.log --error /var/log/umtprd.log ||
+			logger -t psyche-usb "the MTP responder did not start"
+	fi
+	if ! /usr/local/sbin/psyche-usb-gadget bind; then
+		eend 1
+		return 1
+	fi
+	eend 0
+}
+
+stop() {
+	ebegin "Stopping the composite USB gadget"
+	/usr/local/sbin/psyche-usb-gadget unbind
+	if [ -f "$pidfile" ]; then
+		start-stop-daemon --stop --pidfile "$pidfile" --retry TERM/5/KILL/5
+		rm -f "$pidfile"
+	fi
+	/usr/local/sbin/psyche-usb-gadget remove
+	eend 0
+}
+
+status() {
+	controller=$(/usr/local/sbin/psyche-usb-gadget status) || {
+		einfo "not bound"
+		return 3
+	}
+	einfo "bound to $controller"
+}

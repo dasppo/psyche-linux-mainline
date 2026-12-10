@@ -11,3 +11,6 @@ msm-modem-uim-selection-13-r1.apk
 msm-modem-uim-selection-openrc-13-r1.apk
 msm-modem-wwan-port-13-r1.apk
 msm-modem-wwan-port-openrc-13-r1.apk
+# USB MTP responder. Only the daemon is used: psyche-usb owns the gadget and
+# starts it, so umtprd-openrc is deliberately not installed.
+umtprd-1.6.8-r4.apk

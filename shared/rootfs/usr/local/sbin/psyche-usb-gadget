@@ -1,0 +1,255 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Build the composite USB gadget: RNDIS network, CDC ACM console and MTP.
+#
+# The initramfs binds an RNDIS-only gadget named "psyche" before switch_root so
+# that a rootfs which never reaches its services still offers a rescue network.
+# That gadget keeps the controller until this configuration is complete; the UDC
+# then moves over in one step, and a failed swap restores the RNDIS-only gadget.
+# A kernel without CDC ACM or FunctionFS support therefore still yields the
+# network, with a logged reason for the missing function.
+set -u
+
+CONFIGFS=/sys/kernel/config
+COMPOSITE=$CONFIGFS/usb_gadget/psyche-usb
+RESCUE=$CONFIGFS/usb_gadget/psyche
+CONFIGURATION=configs/c.1
+FFS_DIR=/dev/ffs-mtp
+RNDIS_DEV_ADDR=02:12:42:00:00:01
+RNDIS_HOST_ADDR=02:12:42:00:00:02
+ADDRESS=172.16.42.1/24
+INTERFACE=usb0
+
+log() {
+	printf 'psyche-usb: %s\n' "$*" >&2
+	logger -t psyche-usb "$*" 2>/dev/null || true
+}
+
+mounted() {
+	awk -v target="$1" '$2 == target { found = 1 } END { exit !found }' /proc/mounts
+}
+
+mount_configfs() {
+	mounted "$CONFIGFS" && return 0
+	mount -t configfs configfs "$CONFIGFS" 2>/dev/null
+	mounted "$CONFIGFS"
+}
+
+wait_for() {
+	attempt=0
+	while [ "$attempt" -lt "$2" ]; do
+		[ -e "$1" ] && return 0
+		attempt=$((attempt + 1))
+		sleep 1
+	done
+	return 1
+}
+
+udc_name() {
+	attempt=0
+	while [ "$attempt" -lt 30 ]; do
+		for device in /sys/class/udc/*; do
+			if [ -e "$device" ]; then
+				printf '%s\n' "${device##*/}"
+				return 0
+			fi
+		done
+		attempt=$((attempt + 1))
+		sleep 1
+	done
+	return 1
+}
+
+# configfs reports a PAGE_SIZE read for an unbound UDC, so test the content.
+bound_udc() {
+	cat "$1/UDC" 2>/dev/null || true
+}
+
+unbind() {
+	[ -d "$1" ] || return 0
+	[ -e "$1/UDC" ] || return 0
+	[ -n "$(bound_udc "$1")" ] || return 0
+	printf '\n' > "$1/UDC"
+}
+
+# The link target is resolved by configfs relative to the caller's directory,
+# so the link is created from inside the gadget exactly as the initramfs does.
+link_function() {
+	( cd "$1" && ln -s "functions/$2" "$CONFIGURATION/$2" )
+}
+
+remove_gadget() {
+	gadget=$1
+	[ -d "$gadget" ] || return 0
+	unbind "$gadget" || return 1
+	for link in "$gadget/$CONFIGURATION"/*; do
+		[ -L "$link" ] && rm -f "$link"
+	done
+	for function in "$gadget"/functions/*; do
+		[ -d "$function" ] && rmdir "$function" 2>/dev/null
+	done
+	for configuration in "$gadget"/configs/*; do
+		[ -d "$configuration" ] || continue
+		for strings in "$configuration"/strings/*; do
+			[ -d "$strings" ] && rmdir "$strings" 2>/dev/null
+		done
+		rmdir "$configuration/strings" 2>/dev/null
+		rmdir "$configuration" 2>/dev/null
+	done
+	for strings in "$gadget"/strings/*; do
+		[ -d "$strings" ] && rmdir "$strings" 2>/dev/null
+	done
+	rmdir "$gadget/strings" 2>/dev/null
+	rmdir "$gadget" 2>/dev/null
+	[ ! -d "$gadget" ]
+}
+
+umount_ffs() {
+	mounted "$FFS_DIR" || return 0
+	umount "$FFS_DIR" || return 1
+	! mounted "$FFS_DIR"
+}
+
+address_network() {
+	if ! wait_for "/sys/class/net/$INTERFACE" 10; then
+		log "$INTERFACE has not appeared yet"
+		return 0
+	fi
+	ip address replace "$ADDRESS" dev "$INTERFACE" 2>/dev/null || true
+	ip link set "$INTERFACE" up 2>/dev/null || true
+	return 0
+}
+
+create_rescue_gadget() {
+	[ -d "$RESCUE" ] && return 0
+	mkdir -p "$RESCUE/strings/0x409" "$RESCUE/$CONFIGURATION/strings/0x409" || return 1
+	printf '0x1d6b\n' > "$RESCUE/idVendor" || return 1
+	printf '0x0104\n' > "$RESCUE/idProduct" || return 1
+	printf 'Psyche Nura/Linux\n' > "$RESCUE/strings/0x409/product" || return 1
+	printf 'RNDIS\n' > "$RESCUE/$CONFIGURATION/strings/0x409/configuration" || return 1
+	mkdir "$RESCUE/functions/rndis.usb0" || return 1
+	printf '%s\n' "$RNDIS_DEV_ADDR" > "$RESCUE/functions/rndis.usb0/dev_addr" || return 1
+	printf '%s\n' "$RNDIS_HOST_ADDR" > "$RESCUE/functions/rndis.usb0/host_addr" || return 1
+	link_function "$RESCUE" rndis.usb0
+}
+
+# Last resort: the RNDIS-only gadget the initramfs binds. It preserves the
+# network recovery link when the composite gadget cannot be brought up.
+rescue() {
+	mount_configfs || return 1
+	create_rescue_gadget || return 1
+	unbind "$COMPOSITE" || true
+	udc=$(udc_name) || { log 'no USB device controller is available'; return 1; }
+	printf '%s\n' "$udc" > "$RESCUE/UDC" || return 1
+	if [ -z "$(bound_udc "$RESCUE")" ]; then
+		log 'the RNDIS-only gadget did not bind'
+		return 1
+	fi
+	address_network
+	return 0
+}
+
+prepare() {
+	mount_configfs || { log 'configfs is not available'; return 1; }
+	# Unmount before removing the function: a mounted FunctionFS instance keeps
+	# its endpoint files open and blocks the instance from being removed.
+	umount_ffs || { log 'FunctionFS is still mounted'; return 1; }
+	if [ -d "$COMPOSITE" ]; then
+		remove_gadget "$COMPOSITE" ||
+			{ log 'a previous composite gadget is still in use'; return 1; }
+	fi
+	mkdir -p "$COMPOSITE/strings/0x409" "$COMPOSITE/$CONFIGURATION/strings/0x409" ||
+		{ log 'cannot create the composite gadget'; return 1; }
+	printf '0x1d6b\n' > "$COMPOSITE/idVendor" || return 1
+	printf '0x0104\n' > "$COMPOSITE/idProduct" || return 1
+	printf 'Nura\n' > "$COMPOSITE/strings/0x409/manufacturer" || return 1
+	printf 'Psyche Nura/Linux\n' > "$COMPOSITE/strings/0x409/product" || return 1
+	printf 'RNDIS + ACM + MTP\n' > "$COMPOSITE/$CONFIGURATION/strings/0x409/configuration" ||
+		return 1
+	mkdir "$COMPOSITE/functions/rndis.usb0" || return 1
+	printf '%s\n' "$RNDIS_DEV_ADDR" > "$COMPOSITE/functions/rndis.usb0/dev_addr" || return 1
+	printf '%s\n' "$RNDIS_HOST_ADDR" > "$COMPOSITE/functions/rndis.usb0/host_addr" || return 1
+	link_function "$COMPOSITE" rndis.usb0 || return 1
+	if mkdir "$COMPOSITE/functions/acm.gser" 2>/dev/null; then
+		link_function "$COMPOSITE" acm.gser || return 1
+	else
+		log 'this kernel has no CDC ACM gadget function; the serial console stays off'
+	fi
+	if mkdir "$COMPOSITE/functions/ffs.mtp" 2>/dev/null; then
+		mkdir -p "$FFS_DIR" || return 1
+		if mount -t functionfs mtp "$FFS_DIR"; then
+			return 0
+		fi
+		log 'FunctionFS did not mount; continuing without MTP'
+		rmdir "$COMPOSITE/functions/ffs.mtp" 2>/dev/null || true
+	else
+		log 'this kernel has no FunctionFS gadget function; continuing without MTP'
+	fi
+	return 0
+}
+
+mtp_supported() {
+	[ -d "$COMPOSITE/functions/ffs.mtp" ] || return 1
+	mounted "$FFS_DIR"
+}
+
+bind() {
+	[ -d "$COMPOSITE" ] || { log 'the composite gadget was not prepared'; return 1; }
+	udc=$(udc_name) || { log 'no USB device controller is available'; return 1; }
+	if [ -d "$COMPOSITE/functions/ffs.mtp" ]; then
+		# FunctionFS only enumerates when the responder published its interface
+		# and endpoint descriptors, so drop the function instead of binding an
+		# interface the host cannot use.
+		if wait_for "$FFS_DIR/ep1" 5; then
+			link_function "$COMPOSITE" ffs.mtp ||
+				{ log 'cannot link the MTP function'; return 1; }
+		else
+			log 'the MTP responder did not publish its endpoints; binding without MTP'
+			rm -f "$COMPOSITE/$CONFIGURATION/ffs.mtp"
+		fi
+	fi
+	[ -L "$COMPOSITE/$CONFIGURATION/rndis.usb0" ] ||
+		{ log 'the RNDIS function is not linked'; return 1; }
+	# Two gadgets cannot share one controller, and a host that never observes a
+	# disconnect keeps the old descriptors. Unbind, let the port settle, bind.
+	unbind "$RESCUE" || { log 'cannot unbind the RNDIS-only gadget'; return 1; }
+	sleep 1
+	if ! printf '%s\n' "$udc" > "$COMPOSITE/UDC"; then
+		log 'the composite gadget did not accept the controller'
+		rescue
+		return 1
+	fi
+	if [ -z "$(bound_udc "$COMPOSITE")" ]; then
+		log 'the composite gadget did not bind'
+		rescue
+		return 1
+	fi
+	address_network
+	remove_gadget "$RESCUE" || log 'the RNDIS-only gadget is still present'
+	return 0
+}
+
+status() {
+	[ -d "$COMPOSITE" ] || return 1
+	bound=$(bound_udc "$COMPOSITE")
+	[ -n "$bound" ] || return 1
+	printf '%s\n' "$bound"
+}
+
+case "${1:-}" in
+	prepare) prepare ;;
+	bind) bind ;;
+	unbind) unbind "$COMPOSITE" ;;
+	remove)
+		umount_ffs || log 'FunctionFS is still mounted'
+		remove_gadget "$COMPOSITE" || log 'the composite gadget is still present'
+		;;
+	rescue) rescue ;;
+	mtp-supported) mtp_supported ;;
+	status) status ;;
+	*)
+		printf 'usage: %s prepare|bind|unbind|remove|rescue|mtp-supported|status\n' \
+			"${0##*/}" >&2
+		exit 2
+		;;
+esac

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# MTP responder on the FunctionFS instance that psyche-usb-prepare mounted.
+# It publishes the MTP interface and endpoint descriptors, which is why the
+# controller is only bound afterwards by psyche-usb-bind.service.
+[Unit]
+Description=MTP responder on the psyche FunctionFS gadget
+After=psyche-usb-prepare.service
+Requires=psyche-usb-prepare.service
+Before=psyche-usb-bind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/umtprd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
