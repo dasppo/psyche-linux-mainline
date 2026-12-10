@@ -71,6 +71,25 @@ def stanza(deb):
     return "".join(f"{key}: {value}\n" for key, value in ordered.items())
 
 
+def extract_payload(deb, rootfs):
+    """Extract the data archive with its own owners and modes.
+
+    ``dpkg-deb --extract`` throws the archive's ownership away because it cannot
+    chown as an unprivileged process, which would leave every unpacked package
+    owned by root:root in the image. ``--fsys-tarfile`` hands back the data
+    archive itself, so extracting it inside the assembler's fakeroot session
+    keeps the numeric owners and the setuid/setgid modes.
+    """
+    archive = subprocess.run(["dpkg-deb", "--fsys-tarfile", str(deb)], check=True,
+                             capture_output=True)
+    with tempfile.TemporaryFile() as handle:
+        handle.write(archive.stdout)
+        handle.seek(0)
+        subprocess.run(["tar", "-xpf", "-", "-C", str(rootfs), "--numeric-owner",
+                        "--delay-directory-restore"],
+                       stdin=handle, check=True, capture_output=True)
+
+
 def unpack(rootfs, deb):
     """Extract one archive's payload and record it in the dpkg database."""
     rootfs = Path(rootfs)
@@ -96,8 +115,7 @@ def unpack(rootfs, deb):
         md5sums = control / "md5sums"
         if md5sums.is_file():
             shutil.copy2(md5sums, info / f"{package}.md5sums")
-    subprocess.run(["dpkg-deb", "--extract", str(deb), str(rootfs)], check=True,
-                   capture_output=True)
+    extract_payload(deb, rootfs)
     with status.open("a") as handle:
         handle.write("\n" + stanza(deb))
     return package

@@ -9,6 +9,15 @@
 # image's dpkg database and the first-boot unit finishes them on the device.
 set -euo pipefail
 umask 022
+# Ownership and modes in a rootfs image belong to the distribution, not to the
+# builder: the whole assembly runs inside one fakeroot session so that the base
+# tarball's numeric owners, the packages' setuid/setgid modes and the files this
+# script creates all reach mkfs.ext4 -d unchanged. A plain extraction cannot do
+# this: Arch ships usr/lib/dbus-daemon-launch-helper as mode 0710 root:dbus,
+# which an unprivileged builder cannot even read.
+if [[ -z ${FAKEROOTKEY:-} ]]; then
+    exec env FAKEROOTDONTTRYCHOWN=1 fakeroot -- bash "${BASH_SOURCE[0]}" "$@"
+fi
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 shared="$root/shared/rootfs"
@@ -82,12 +91,19 @@ if (( preflight )); then
 fi
 
 work=$(mktemp -d "$output/.dpkg.XXXXXX")
-trap 'rm -rf -- "$work"' EXIT
+# A base tarball can carry read-only directories, and removing a file needs
+# write permission on its directory: make the staging tree writable first.
+trap 'chmod -R u+w -- "$work" 2>/dev/null; rm -rf -- "$work"' EXIT
 rootfs="$work/root"
 mkdir -p "$rootfs"
 # The base tarball is extracted as the builder: ownership is normalised to root
 # in the image-building step, which is the only place that can set it.
-tar -xpf "$base" -C "$rootfs" --no-same-owner --numeric-owner
+# --delay-directory-restore: a base tarball can carry a read-only directory
+# (Arch ships /etc/ca-certificates/extracted as 0555) whose children would
+# then fail to extract before the directory mode is restored. Owners and
+# modes are applied to the fakeroot database, not to the real files, so a
+# file the distribution marks unreadable still reaches the image.
+tar -xpf "$base" -C "$rootfs" --numeric-owner --delay-directory-restore
 [[ -f "$rootfs/var/lib/dpkg/status" ]] || {
     printf '[FAIL] %s is not a dpkg rootfs: no var/lib/dpkg/status\n' "$base" >&2; exit 1; }
 
@@ -145,8 +161,14 @@ printf 'Xiaomi 12X (psyche / SM8250-AC) - %s mainline Linux %s\n' "$distro" "$re
     > "$rootfs/etc/motd"
 
 # /lib is a symlink to usr/lib on a merged-/usr base, so the module tree lands
-# where the kernel looks for it and the audit compares the same path.
-test ! -e "$rootfs/lib/modules"
+# where the kernel looks for it and the audit compares the same path. A base
+# tarball may ship its own kernel's module metadata (Arch Linux ARM does); the
+# image boots the bundle, so that tree is replaced instead of merged with it.
+if [[ -e $rootfs/lib/modules ]]; then
+    printf '[INFO] replacing the base module tree: %s\n' \
+        "$(find "$rootfs/lib/modules" -mindepth 1 -maxdepth 1 -printf '%f ')" >&2
+    rm -rf -- "$rootfs/lib/modules"
+fi
 cp -a -- "$bundle/modules/lib/modules" "$rootfs/lib/"
 
 # Supervision: systemd resolves the units offline through --root, which writes
@@ -171,15 +193,14 @@ if [[ $containers == 1 ]]; then
     systemctl --root="$rootfs" enable docker.service
 fi
 
-FAKEROOTDONTTRYCHOWN=1 fakeroot bash -euo pipefail -c '
-    chown -R 0:0 "$1"
-    chmod 0755 "$1"
-    chmod 1777 "$1/tmp"
-    chmod 0700 "$1/root"
-    chmod 0600 "$1/root/.ssh/authorized_keys"
-    chmod 0640 "$1/etc/shadow" 2>/dev/null || true
-    mkfs.ext4 -q -F -b 4096 -L "psyche-$2" -d "$1" "$3" "$4"
-' _ "$rootfs" "$distro" "$image" "$img_size"
+# The base tarball already carries the distribution's owners and modes; only the
+# paths this script owns are normalised, and everything happens in the fakeroot
+# session opened at the top of this script.
+chmod 0755 "$rootfs"
+chmod 1777 "$rootfs/tmp"
+chmod 0700 "$rootfs/root"
+chmod 0600 "$rootfs/root/.ssh/authorized_keys"
+mkfs.ext4 -q -F -b 4096 -L "psyche-$distro" -d "$rootfs" "$image" "$img_size"
 
 e2fsck -fn "$image"
 python3 "$root/tools/audit_dpkg_rootfs.py" "$image" "$bundle" \
