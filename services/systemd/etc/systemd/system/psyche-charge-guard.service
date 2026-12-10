@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Verify input current ceilings and battery charge inhibition through
+# power_supply. It is a supervisor-style daemon: the OpenRC script uses
+# supervise-daemon with a respawn delay cap, which is Restart=always here.
+[Unit]
+Description=Input current ceiling and charge inhibition guard
+After=systemd-udevd.service local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/psyche-charge-guard
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

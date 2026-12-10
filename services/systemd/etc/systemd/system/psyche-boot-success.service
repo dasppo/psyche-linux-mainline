@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Confirm the configured B-slot desktop boot. Without a deployment
+# configuration there is nothing to confirm, so the unit is skipped rather than
+# failed; the state directory is created by systemd with the mode the helper
+# expects.
+[Unit]
+Description=Confirm the configured B-slot desktop boot
+ConditionPathExists=/etc/psyche-boot-success.json
+After=psyche-keyd.service psyche-charge-guard.service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StateDirectory=psyche-boot-success
+StateDirectoryMode=0700
+ExecStart=/usr/local/sbin/psyche-boot-success --config /etc/psyche-boot-success.json --state-directory /var/lib/psyche-boot-success
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

@@ -15,7 +15,7 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER = ROOT / "nura_pmaports/rootfs/boot/usr/local/sbin/reboot-bootloader"
+HELPER = ROOT / "shared/rootfs/usr/local/sbin/reboot-bootloader"
 loader = importlib.machinery.SourceFileLoader("orderly_reboot", str(HELPER))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 reboot = importlib.util.module_from_spec(spec)

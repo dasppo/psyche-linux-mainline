@@ -9,7 +9,7 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-KEYD = ROOT / "nura_pmaports/rootfs/input/usr/local/sbin/psyche-keyd"
+KEYD = ROOT / "shared/rootfs/usr/local/sbin/psyche-keyd"
 
 
 def load_keyd():
@@ -212,7 +212,7 @@ class HardwareKeyContract(unittest.TestCase):
         self.assertEqual(keyd["parse_config"]("volume_step_percent=4\n")["backlight_min_brightness"], 20)
         self.assertEqual(keyd["parse_config"]("backlight_min_brightness=30\n")["backlight_min_brightness"], 30)
         self.assertEqual(keyd["parse_config"]("backlight_min_brightness=-1\n")["backlight_min_brightness"], 0)
-        overlay = ROOT / "nura_pmaports/rootfs/input/etc/psyche-keyd.conf"
+        overlay = ROOT / "shared/rootfs/etc/psyche-keyd.conf"
         self.assertEqual(keyd["parse_config"](overlay.read_text())["backlight_min_brightness"], 20)
 
     def test_backlight_toggle_recovers_a_zero_panel_after_a_restart(self):
@@ -540,8 +540,8 @@ class HardwareKeyContract(unittest.TestCase):
 
     def test_key_daemon_is_installed_and_enabled(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
-        service = (ROOT / "nura_pmaports/rootfs/input/etc/init.d/psyche-keyd").read_text()
-        switch = (ROOT / "nura_pmaports/rootfs/input/usr/local/sbin/psyche-session-switch").read_text()
+        service = (ROOT / "services/openrc/etc/init.d/psyche-keyd").read_text()
+        switch = (ROOT / "shared/rootfs/usr/local/sbin/psyche-session-switch").read_text()
         keyd = KEYD.read_text()
         self.assertIn("psyche-keyd", build)
         self.assertIn("psyche-session-switch", build)
@@ -550,14 +550,14 @@ class HardwareKeyContract(unittest.TestCase):
         # membership has to be proven from the loop itself, not from a substring
         # somewhere in the build script.
         self.assertIn("psyche-keyd", default_runlevel_services(build))
-        self.assertTrue((ROOT / "nura_pmaports/rootfs/input/etc/init.d/psyche-keyd").is_file())
+        self.assertTrue((ROOT / "services/openrc/etc/init.d/psyche-keyd").is_file())
         self.assertIn("command_background=true", service)
         self.assertIn('pidfile="/run/psyche-keyd.pid"', service)
         self.assertIn("rc-service", switch)
         self.assertIn("chvt", switch)
         self.assertIn('SERVICE=$(sed -n \'s/^service=//p\'', switch)
         self.assertIn("mode_switch_command", keyd)
-        subprocess.run(["sh", "-n", str(ROOT / "nura_pmaports/rootfs/input/usr/local/sbin/psyche-session-switch")], check=True)
+        subprocess.run(["sh", "-n", str(ROOT / "shared/rootfs/usr/local/sbin/psyche-session-switch")], check=True)
         self.assertIn("EVIOCGRAB", keyd)
         self.assertIn("SAFE_ALSA_CONTROLS", keyd)
         self.assertIn("session_lock_command", keyd)
@@ -658,7 +658,7 @@ esac
         (self.state / "sessions" / name).write_text(self.properties(**kwargs))
 
     def switch(self, mode="toggle", check=True):
-        switch = ROOT / "nura_pmaports/rootfs/input/usr/local/sbin/psyche-session-switch"
+        switch = ROOT / "shared/rootfs/usr/local/sbin/psyche-session-switch"
         return subprocess.run([str(switch), mode], env=self.env, check=check,
                               capture_output=True, text=True, timeout=5)
 

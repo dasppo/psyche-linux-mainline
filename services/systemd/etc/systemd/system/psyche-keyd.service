@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Three-button policy daemon. It owns the built-in power and volume devices so
+# the display manager and the daemon cannot apply the same key action twice, so
+# it has to be up before the session starts.
+[Unit]
+Description=Hardware key and backlight policy for the built-in buttons
+After=systemd-udevd.service local-fs.target psyche-eventd.service
+Before=display-manager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/psyche-keyd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

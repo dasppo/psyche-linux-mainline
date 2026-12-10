@@ -416,22 +416,22 @@ fi
 
 # Three-button policy daemon. It owns the built-in power and volume devices so
 # the display manager and the daemon cannot apply the same key action twice.
-install -D -m 0755 "$overlays/input/usr/local/sbin/psyche-keyd" \
+install -D -m 0755 "$shared/usr/local/sbin/psyche-keyd" \
     "$rootfs/usr/local/sbin/psyche-keyd"
-install -D -m 0755 "$overlays/input/usr/local/sbin/psyche-session-switch" \
+install -D -m 0755 "$shared/usr/local/sbin/psyche-session-switch" \
     "$rootfs/usr/local/sbin/psyche-session-switch"
-install -D -m 0755 "$overlays/input/etc/init.d/psyche-keyd" \
+install -D -m 0755 "$services/openrc/etc/init.d/psyche-keyd" \
     "$rootfs/etc/init.d/psyche-keyd"
-install -D -m 0644 "$overlays/input/etc/psyche-keyd.conf" \
+install -D -m 0644 "$shared/etc/psyche-keyd.conf" \
     "$rootfs/etc/psyche-keyd.conf"
 
 install -D -m 0644 "$root/tools/qcom_boot_success.py" \
     "$rootfs/usr/local/lib/psyche/qcom_boot_success.py"
-install -D -m 0755 "$overlays/boot/usr/local/sbin/psyche-boot-success" \
+install -D -m 0755 "$shared/usr/local/sbin/psyche-boot-success" \
     "$rootfs/usr/local/sbin/psyche-boot-success"
-install -D -m 0755 "$overlays/boot/etc/init.d/psyche-boot-success" \
+install -D -m 0755 "$services/openrc/etc/init.d/psyche-boot-success" \
     "$rootfs/etc/init.d/psyche-boot-success"
-install -D -m 0755 "$overlays/boot/usr/local/sbin/reboot-bootloader" \
+install -D -m 0755 "$shared/usr/local/sbin/reboot-bootloader" \
     "$rootfs/usr/local/sbin/reboot-bootloader"
 if [[ -n ${PSYCHE_BOOT_SUCCESS_CONFIG:-} ]]; then
     require_file "$PSYCHE_BOOT_SUCCESS_CONFIG"
@@ -766,11 +766,11 @@ qrtr_smd
 qcom_pd_mapper
 MODS
 
-install -D -m 0755 "$overlays/power/usr/local/sbin/psyche-charge-guard" \
+install -D -m 0755 "$shared/usr/local/sbin/psyche-charge-guard" \
     "$ROOTFS/usr/local/sbin/psyche-charge-guard"
 install -D -m 0755 "$ROOT_DIR/tools/nfc_genl.py" "$ROOTFS/usr/local/sbin/psyche-nfc"
 
-install -D -m 0755 "$overlays/power/etc/init.d/psyche-charge-guard" \
+install -D -m 0755 "$services/openrc/etc/init.d/psyche-charge-guard" \
     "$ROOTFS/etc/init.d/psyche-charge-guard"
 
 cat > "$ROOTFS/etc/local.d/05-psyche-partlabels.start" <<'PARTLBL'

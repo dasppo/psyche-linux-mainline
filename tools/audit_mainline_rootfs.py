@@ -168,20 +168,24 @@ def audit(image, bundle, hardware):
     install_event_logging.audit(read)
 
     require(read("cat", "/etc/psyche-keyd.conf") ==
-            (ROOT / "nura_pmaports/rootfs/input/etc/psyche-keyd.conf").read_bytes(),
-            "Hardware key and backlight policy differs from its overlay")
+            (ROOT / "shared/rootfs/etc/psyche-keyd.conf").read_bytes(),
+            "Hardware key and backlight policy differs from shared/")
     for key_daemon in ("/usr/local/sbin/psyche-keyd", "/etc/init.d/psyche-keyd"):
+        source = (ROOT / "services/openrc" if key_daemon.startswith("/etc/init.d/")
+                  else ROOT / "shared/rootfs")
         require(read("cat", key_daemon) ==
-                (ROOT / "nura_pmaports/rootfs/input" / key_daemon.lstrip("/")).read_bytes(),
-                f"Key daemon differs from its overlay: {key_daemon}")
+                (source / key_daemon.lstrip("/")).read_bytes(),
+                f"Key daemon differs from its source: {key_daemon}")
         require(re.search(rb"Mode:\s+0755\b", read("stat", key_daemon)),
                 f"Key daemon is not executable: {key_daemon}")
     require("psyche-keyd" in names("/etc/runlevels/default"), "Key daemon is not enabled")
 
     for charge_guard in ("/usr/local/sbin/psyche-charge-guard", "/etc/init.d/psyche-charge-guard"):
+        source = (ROOT / "services/openrc" if charge_guard.startswith("/etc/init.d/")
+                  else ROOT / "shared/rootfs")
         require(read("cat", charge_guard) ==
-                (ROOT / "nura_pmaports/rootfs/power" / charge_guard.lstrip("/")).read_bytes(),
-                f"Charge guard differs from its overlay: {charge_guard}")
+                (source / charge_guard.lstrip("/")).read_bytes(),
+                f"Charge guard differs from its source: {charge_guard}")
         require(re.search(rb"Mode:\s+0755\b", read("stat", charge_guard)),
                 f"Charge guard is not executable: {charge_guard}")
     require("psyche-charge-guard" in names("/etc/runlevels/default"),
@@ -284,11 +288,11 @@ def audit(image, bundle, hardware):
     boot_files = {
         "/usr/local/lib/psyche/qcom_boot_success.py": (ROOT / "tools/qcom_boot_success.py", b"0644"),
         "/usr/local/sbin/psyche-boot-success":
-            (ROOT / "nura_pmaports/rootfs/boot/usr/local/sbin/psyche-boot-success", b"0755"),
+            (ROOT / "shared/rootfs/usr/local/sbin/psyche-boot-success", b"0755"),
         "/etc/init.d/psyche-boot-success":
-            (ROOT / "nura_pmaports/rootfs/boot/etc/init.d/psyche-boot-success", b"0755"),
+            (ROOT / "services/openrc/etc/init.d/psyche-boot-success", b"0755"),
         "/usr/local/sbin/reboot-bootloader":
-            (ROOT / "nura_pmaports/rootfs/boot/usr/local/sbin/reboot-bootloader", b"0755"),
+            (ROOT / "shared/rootfs/usr/local/sbin/reboot-bootloader", b"0755"),
         "/usr/local/libexec/psyche-reboot-raw": (bundle / "reboot-bootloader", b"0755"),
     }
     for installed, (source, mode) in boot_files.items():

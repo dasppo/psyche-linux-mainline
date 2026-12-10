@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-DAEMON = ROOT / 'nura_pmaports/rootfs/events/usr/local/sbin/psyche-eventd'
+DAEMON = ROOT / 'shared/rootfs/usr/local/sbin/psyche-eventd'
 sys.path.insert(0, str(ROOT / 'tools'))
 
 
@@ -28,7 +28,7 @@ class EventLogging(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.events = load_script(DAEMON, 'eventd_test')
-        cls.keyd = load_script(ROOT / 'nura_pmaports/rootfs/input/usr/local/sbin/psyche-keyd',
+        cls.keyd = load_script(ROOT / 'shared/rootfs/usr/local/sbin/psyche-keyd',
                                'event_keyd_test')
 
     def test_key_notifications_are_observational_and_ignore_repeats(self):
@@ -205,7 +205,7 @@ class EventLogging(unittest.TestCase):
 
 
     def test_viewer_reads_selected_log_and_validates_line_count(self):
-        viewer = ROOT / 'nura_pmaports/rootfs/events/usr/local/bin/psyche-events'
+        viewer = ROOT / 'shared/rootfs/usr/local/bin/psyche-events'
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'events with spaces.log'
             path.write_text('12:00:00 [USB] connected\n12:00:01 [KEY] Power pressed\n')

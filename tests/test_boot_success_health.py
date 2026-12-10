@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER = ROOT / "nura_pmaports/rootfs/boot/usr/local/sbin/psyche-boot-success"
+HELPER = ROOT / "shared/rootfs/usr/local/sbin/psyche-boot-success"
 loader = importlib.machinery.SourceFileLoader("boot_success_health", str(HELPER))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 health = importlib.util.module_from_spec(spec)
@@ -220,7 +220,7 @@ class BootSuccessHealth(unittest.TestCase):
 
     def test_service_creates_state_directory_and_passes_configuration(self):
         patch.stopall()
-        service = HELPER.parents[3] / "etc/init.d/psyche-boot-success"
+        service = ROOT / "services/openrc/etc/init.d/psyche-boot-success"
         script = service.read_text()
         for name in ("/etc", "/usr/local/sbin", "/var/lib"):
             script = script.replace(name, str(self.root / name.lstrip("/")))

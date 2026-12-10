@@ -307,10 +307,15 @@ supervision assets, so adding a distribution does not fork the build or the
 services.
 
 Supervision lives in [services/](services/): `services/openrc` holds the Alpine
-`psyche-usb` script and `services/systemd` holds `psyche-usb-prepare.service`,
-`umtprd.service` and `psyche-usb-bind.service`, shared by Debian, Ubuntu and
-Arch, plus `psyche-dpkg-configure.service`, which finishes on first boot the
-packages an offline image could only unpack.
+scripts (`psyche-usb`, `psyche-keyd`, `psyche-charge-guard`, `psyche-eventd`,
+`psyche-boot-success`) and `services/systemd` holds the units shared by Debian,
+Ubuntu and Arch (`psyche-usb-prepare.service`, `umtprd.service`,
+`psyche-usb-bind.service`, `psyche-eventd.service`, `psyche-keyd.service`,
+`psyche-charge-guard.service`, `psyche-boot-success.service`) plus
+`psyche-dpkg-configure.service`, which finishes on first boot the packages an
+offline image could only unpack. The payload those services run lives in
+`shared/rootfs/`, so both families install the same daemons and only the
+supervision differs.
 
 ### The dpkg family
 

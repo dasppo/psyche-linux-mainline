@@ -7,12 +7,21 @@ import re
 import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
-OVERLAY = ROOT / 'nura_pmaports/rootfs/events'
+# The collector itself is board userspace and lives in shared/; its OpenRC unit
+# is supervision and lives in services/openrc, so both families can reuse the
+# payload while each init system keeps its own service definition.
+SHARED = ROOT / 'shared/rootfs'
+SERVICES = ROOT / 'services/openrc'
 FILES = {
     'etc/init.d/psyche-eventd': 0o755,
     'usr/local/sbin/psyche-eventd': 0o755,
     'usr/local/bin/psyche-events': 0o755,
 }
+
+
+def source(path):
+    """Return the checkout path a rootfs file is installed from."""
+    return (SERVICES if path.startswith('etc/init.d/') else SHARED) / path
 SERVICE_LINK = 'etc/runlevels/default/psyche-eventd'
 DEPTREE = 'var/cache/rc/deptree'
 
@@ -30,7 +39,7 @@ def install(root):
     for path, mode in FILES.items():
         target = root / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(OVERLAY / path, target)
+        shutil.copyfile(source(path), target)
         target.chmod(mode)
     link = root / SERVICE_LINK
     link.parent.mkdir(parents=True, exist_ok=True)
@@ -49,14 +58,14 @@ def install(root):
 
 def audit(read):
     for path, mode in FILES.items():
-        if read('cat', '/' + path) != (OVERLAY / path).read_bytes():
+        if read('cat', '/' + path) != source(path).read_bytes():
             raise ValueError(f'event logging payload mismatch: {path}')
         if not re.search(fr'Mode:\s+0{mode:o}\b'.encode(), read('stat', '/' + path)):
             raise ValueError(f'event logging permissions mismatch: {path}')
     if b'Fast link dest: "/etc/init.d/psyche-eventd"' not in read('stat', '/' + SERVICE_LINK):
         raise ValueError('event collector is not enabled')
     keyd = 'usr/local/sbin/psyche-keyd'
-    if read('cat', '/' + keyd) != (ROOT / 'nura_pmaports/rootfs/input' / keyd).read_bytes():
+    if read('cat', '/' + keyd) != (SHARED / keyd).read_bytes():
         raise ValueError('hardware key event sender mismatch')
 
 

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Hardware event log: USB, the three built-in buttons and the touchscreen.
+# It runs before the key daemon so a button press is recorded whether or not the
+# policy daemon has started, which is the same order the OpenRC script declares.
+[Unit]
+Description=Selected USB, hardware key and touchscreen event log
+After=systemd-udevd.service local-fs.target
+Before=psyche-keyd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/psyche-eventd
+UMask=0022
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

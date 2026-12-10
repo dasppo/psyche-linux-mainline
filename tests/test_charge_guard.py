@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-GUARD = ROOT / "nura_pmaports/rootfs/power/usr/local/sbin/psyche-charge-guard"
+GUARD = ROOT / "shared/rootfs/usr/local/sbin/psyche-charge-guard"
 
 
 def load_guard():
@@ -745,16 +745,17 @@ class ChargeGuardTests(unittest.TestCase):
 
     def test_openrc_entry_uses_the_tested_guard_for_every_desktop(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
-        self.assertIn('install -D -m 0755 "$overlays/power/usr/local/sbin/psyche-charge-guard"',
+        self.assertIn('install -D -m 0755 "$shared/usr/local/sbin/psyche-charge-guard"',
                       build)
-        service = ROOT / "nura_pmaports/rootfs/power/etc/init.d/psyche-charge-guard"
-        self.assertIn('install -D -m 0755 "$overlays/power/etc/init.d/psyche-charge-guard"',
+        service = ROOT / "services/openrc/etc/init.d/psyche-charge-guard"
+        self.assertIn('install -D -m 0755 "$services/openrc/etc/init.d/psyche-charge-guard"',
                       build)
-        start = build.index('install -D -m 0755 "$overlays/power/etc/init.d/psyche-charge-guard"')
+        start = build.index('install -D -m 0755 "$services/openrc/etc/init.d/psyche-charge-guard"')
         install = build[start:build.index("\n\n", start)]
         assembled = self.root / "assembled"
-        subprocess.run(["bash", "-ec", 'overlays=$1; ROOTFS=$2; ' + install, "bash",
-                        str(ROOT / "nura_pmaports/rootfs"), str(assembled)], check=True)
+        subprocess.run(["bash", "-ec", 'overlays=$1; services=$2; ROOTFS=$3; ' + install,
+                        "bash", str(ROOT / "nura_pmaports/rootfs"),
+                        str(ROOT / "services"), str(assembled)], check=True)
         installed = assembled / "etc/init.d/psyche-charge-guard"
         self.assertEqual(installed.read_bytes(), service.read_bytes())
         self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
