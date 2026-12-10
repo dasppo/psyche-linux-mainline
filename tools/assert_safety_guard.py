@@ -26,10 +26,28 @@ REQUIRED_CONFIGS = [
     "CONFIG_DRM_PANEL_XIAOMI_PSYCHE_CSOT_L3A=y",
     "CONFIG_USB_DWC3_QCOM=y",
     "CONFIG_USB_CONFIGFS_RNDIS=y",
+    "CONFIG_USB_CONFIGFS_ACM=y",
+    "CONFIG_USB_CONFIGFS_F_FS=y",
     "CONFIG_BLK_DEV_INITRD=y",
     "CONFIG_EXT4_FS=y",
     "CONFIG_BLK_DEV_LOOP=y",
     "CONFIG_F2FS_FS=m",
+    # Container runtime. Only the settings a container engine cannot start
+    # without are required here; the rest of the block is still verified against
+    # the resolved .config, which is where an upstream rename surfaces.
+    "CONFIG_NAMESPACES=y",
+    "CONFIG_NET_NS=y",
+    "CONFIG_PID_NS=y",
+    "CONFIG_USER_NS=y",
+    "CONFIG_CGROUPS=y",
+    "CONFIG_MEMCG=y",
+    "CONFIG_CGROUP_PIDS=y",
+    "CONFIG_OVERLAY_FS=y",
+    "CONFIG_VETH=y",
+    "CONFIG_BRIDGE=y",
+    "CONFIG_NF_TABLES=y",
+    "CONFIG_SECCOMP_FILTER=y",
+    "CONFIG_KEYS=y",
     'CONFIG_LOCALVERSION="-psyche"',
 ]
 
@@ -65,7 +83,8 @@ def check_forbidden_writes(repo_root: Path) -> list[str]:
     errors = []
     compiled = [re.compile(pat, re.IGNORECASE) for pat in DANGEROUS_WRITE_PATTERNS]
 
-    scan_dirs = [repo_root / "tools", repo_root / "nura_pmaports", repo_root / "Makefile", repo_root / "kernel/initramfs"]
+    scan_dirs = [repo_root / "tools", repo_root / "shared", repo_root / "services",
+                 repo_root / "nura_pmaports", repo_root / "Makefile", repo_root / "kernel/initramfs"]
     files_to_scan = []
     for item in scan_dirs:
         if item.is_file():
