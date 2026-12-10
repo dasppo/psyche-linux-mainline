@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+import audit_rootfs_common
 import desktop_profile
 import install_event_logging
 from install_modem_quarantine import AUTOSTART
@@ -149,6 +150,10 @@ def audit(image, bundle, hardware):
             return None
         require(not diagnostics, f"debugfs {operation} failed for {path}: {diagnostics!r}")
         return result.stdout
+
+    # The initramfs boots this image only through /bin/sh and a BusyBox init
+    # equality test, so audit exactly that pair here rather than on the device.
+    audit_rootfs_common.require_handoff(image)
 
     def names(path):
         entries = [line.split(b"/")[5].decode() for line in read("ls -p", path).splitlines() if line]

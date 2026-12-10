@@ -9,6 +9,7 @@ supervise it, an enabled serial console, a locked root account and no OpenRC
 leftovers. Only the package database and its first-boot story differ per family,
 so those stay in the family auditor and everything else lives here.
 """
+import posixpath
 import re
 import subprocess
 from pathlib import Path
@@ -70,6 +71,58 @@ def link_target(image, path):
     return match.group(1).decode().strip().strip('"') if match else None
 
 
+def resolve(image, path, limit=8):
+    """Follow symlinks inside the image and return the final path.
+
+    A handoff target such as /sbin/init is a symlink on every image here, so the
+    mode of the symlink says nothing about whether the kernel can execute it.
+    """
+    for _ in range(limit):
+        target = link_target(image, path)
+        if target is None:
+            return path if read_image(image, "stat", path, allow_missing=True) else None
+        if target.startswith("/"):
+            path = target
+        else:
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+    return None
+
+
+def handoff_error(shell_mode, init_mode, init_path, busybox_present):
+    """Why the initramfs cannot hand off to this image, or None when it can.
+
+    ``kernel/initramfs/init`` runs the rootfs /bin/sh inside the chroot and then
+    follows the init the image actually ships: a rootfs with /bin/busybox must
+    boot that binary, any other rootfs only needs an executable /sbin/init. The
+    same facts decide whether the boot reaches switch_root or falls back to the
+    rescue shell, so the audit has to agree with the initramfs before an image
+    ships.
+    """
+    if shell_mode is None or not shell_mode & 0o111:
+        return "rootfs /bin/sh is missing or not executable"
+    if init_path is None:
+        return "rootfs /sbin/init does not resolve to a file"
+    if not init_mode & 0o111:
+        return f"rootfs init is not executable: {init_path}"
+    if busybox_present and init_path != "/bin/busybox":
+        return f"rootfs ships /bin/busybox but /sbin/init resolves to {init_path}"
+    if not busybox_present and init_path == "/bin/busybox":
+        return "rootfs /sbin/init points at a missing /bin/busybox"
+    return None
+
+
+def require_handoff(image):
+    """Check the rootfs against what the initramfs needs before switch_root."""
+    shell_path = resolve(image, "/bin/sh")
+    shell = stat_mode(image, shell_path, allow_missing=True) if shell_path else None
+    init_path = resolve(image, "/sbin/init")
+    init = stat_mode(image, init_path, allow_missing=True) if init_path else None
+    busybox = stat_mode(image, "/bin/busybox", allow_missing=True) is not None
+    error = handoff_error(shell[0] if shell else None, init[0] if init else 0,
+                          init_path, busybox)
+    require(error is None, error or "")
+
+
 def require_enabled(image, unit):
     """A unit is enabled when its multi-user symlink points at the unit itself."""
     target = link_target(image, f"/etc/systemd/system/multi-user.target.wants/{unit}")
@@ -95,6 +148,10 @@ def audit_board(image, bundle, distro, containers, root_password_hash):
             file_digest(bundle / "SHA256SUMS"), "Rootfs build ID differs from kernel bundle")
     require(read_image(image, "cat", "/etc/psyche-distro").decode().strip() == distro,
             f"Rootfs distribution label is not {distro}")
+
+    # The initramfs decides whether this image can boot before it hands off, so
+    # the same contract is checked here instead of on the device.
+    require_handoff(image)
 
     modules = f"/lib/modules/{release}"
     require(names(image, "/lib/modules") == {release}, "Unexpected rootfs module release directories")
