@@ -145,7 +145,14 @@ inside the rootfs as `/etc/psyche-desktop-profile.json`.
 
 Each assembled directory also contains `compatibility.json`, which binds the
 kernel bundle, boot image, rootfs image, desktop profile, userspace source ID,
-cmdline and hashes. Verify a saved pair later with:
+cmdline and hashes.
+It also contains `build-inputs.json`: the base rootfs image, the package indexes
+or sync databases and the package files the resolver selected, each with its
+role, size and SHA-256. A rolling distribution publishes different versions of
+the same package list every week, so this record is what makes a later build
+comparable with a released one. `compatibility.json` binds the record by hash
+and the manifest verifies it, and the record hashes into `SHA256SUMS` as well, so
+a modified record fails the same way a modified image does. Verify a saved pair later with:
 
 ```sh
 make release-verify MANIFEST=/path/to/psyche/compatibility.json \
