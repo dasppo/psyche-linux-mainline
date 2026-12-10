@@ -21,7 +21,6 @@ def squash_pil(mdt_path: Path, out_path: Path) -> None:
 
     prefix = mdt_path.with_suffix("")
     segments = []
-    total_size = len(mdt)
 
     for idx in range(e_phnum):
         off = e_phoff + idx * e_phentsize
@@ -38,21 +37,45 @@ def squash_pil(mdt_path: Path, out_path: Path) -> None:
         if len(seg_data) != p_filesz:
             raise ValueError(f"{seg_file}: size {len(seg_data)} != ELF p_filesz {p_filesz}")
         segments.append((p_offset, seg_data))
-        total_size = max(total_size, p_offset + p_filesz)
 
-    # The .mdt carries the ELF header and the program headers, so it has to be
-    # the head of the squashed image; zero-filling that range produced an image
-    # no loader could parse even though the tool reported success.
+    # The .mdt carries the ELF header and the program headers, so they have to
+    # be the head of the squashed image; zero-filling that range produced an
+    # image no loader could parse even though the tool reported success.
+    #
+    # Only the part of the .mdt that no segment claims belongs at the head. A
+    # split image repeats that header block in its first segment (slpi.b00 and
+    # adsp.b00 are byte-identical to the start of their .mdt), and the hash
+    # table that follows the program headers sits past the first segment's
+    # offset, so copying the whole .mdt would overwrite segment data.
+    segments.sort()
+    head = min(len(mdt), segments[0][0]) if segments else len(mdt)
+    total_size = max([head] + [p_offset + len(data) for p_offset, data in segments])
+
     out_buf = bytearray(total_size)
-    out_buf[: len(mdt)] = mdt
-    end = len(mdt)
-    for p_offset, seg_data in sorted(segments):
+    out_buf[:head] = mdt[:head]
+    end = head
+    for p_offset, seg_data in segments:
+        stop = p_offset + len(seg_data)
         if p_offset < end:
-            raise ValueError(
-                f"{out_path}: segment at {p_offset:#x} overlaps data ending at {end:#x}"
-            )
-        end = p_offset + len(seg_data)
-        out_buf[p_offset:end] = seg_data
+            shared = min(stop, end) - p_offset
+            if bytes(out_buf[p_offset:p_offset + shared]) != seg_data[:shared]:
+                raise ValueError(
+                    f"{out_path}: segment at {p_offset:#x} overlaps data ending at {end:#x}"
+                )
+            if stop <= end:
+                continue
+            out_buf[end:stop] = seg_data[shared:]
+        else:
+            out_buf[p_offset:stop] = seg_data
+        end = stop
+
+    # Whoever supplied the head, the loader parses the .mdt header and program
+    # headers first, so the image must still carry them verbatim.
+    header_end = min(len(mdt), e_phoff + e_phentsize * e_phnum)
+    if bytes(out_buf[:header_end]) != mdt[:header_end]:
+        raise ValueError(
+            f"{out_path}: squashed image does not keep the .mdt header and program headers"
+        )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(out_buf)

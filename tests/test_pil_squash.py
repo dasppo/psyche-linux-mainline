@@ -93,11 +93,49 @@ class SquashPil(unittest.TestCase):
         self.assertIn("!= ELF p_filesz 4", result.stderr)
         self.assertFalse((self.root / "modem.mbn").exists())
 
-    def test_segment_overlapping_the_header_is_rejected(self):
-        mdt = self.stage([(0x10, 4)], {0: b"aaaa"})
+    def test_overlapping_segments_with_different_data_are_rejected(self):
+        mdt = self.stage([(0x100, 4), (0x102, 4)], {0: b"aaaa", 1: b"bbbb"})
         result = self.run_tool(mdt, self.root / "modem.mbn")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("overlaps data ending", result.stderr)
+        self.assertFalse((self.root / "modem.mbn").exists())
+
+    def test_hash_table_beyond_the_first_segment_is_dropped(self):
+        # slpi.mdt and adsp.mdt are longer than the offset of their first data
+        # segment: the tail is a hash table the image does not carry, and the
+        # first segment repeats the header block the loader parses.
+        mdt = self.stage([(0x00, 0xB0), (0x100, 4)], {1: b"aaaa"})
+        header = mdt.read_bytes()
+        (self.root / "modem.b00").write_bytes(header)
+        with mdt.open("ab") as handle:
+            handle.write(b"hash-table")
+        out = self.root / "modem.mbn"
+        result = self.run_tool(mdt, out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        image = out.read_bytes()
+        self.assertEqual(len(image), 0x104)
+        self.assertEqual(image[: len(header)], header)
+        self.assertEqual(image[0x100:0x104], b"aaaa")
+        self.assertNotIn(b"hash-table", image)
+
+    def test_header_repeated_by_the_first_segment_is_accepted(self):
+        # Real split images ship slpi.b00/adsp.b00 as an exact copy of the .mdt
+        # header block, so that overlap has to squash cleanly.
+        mdt = self.stage([(0x00, 0xB0), (0x100, 4)], {1: b"aaaa"})
+        header = mdt.read_bytes()
+        (self.root / "modem.b00").write_bytes(header[:0xB0])
+        out = self.root / "modem.mbn"
+        result = self.run_tool(mdt, out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        image = out.read_bytes()
+        self.assertEqual(image[: len(header)], header)
+        self.assertEqual(image[0x100:0x104], b"aaaa")
+
+    def test_segment_replacing_the_header_is_rejected(self):
+        mdt = self.stage([(0x00, 0xB0)], {0: b"\xff" * 0xB0})
+        result = self.run_tool(mdt, self.root / "modem.mbn")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not keep the .mdt header", result.stderr)
         self.assertFalse((self.root / "modem.mbn").exists())
 
     def test_non_elf_input_is_rejected(self):
