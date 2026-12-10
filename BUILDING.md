@@ -292,7 +292,7 @@ service supervision.
 | `alpine` (default) | supported | `alpine` | OpenRC | `apk` | `nura_pmaports/rootfs`, `tools/build_mainline_rootfs.sh` |
 | `debian` | preview | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
 | `ubuntu` | preview | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
-| `arch` | scaffold | `arch` | systemd | `pacman` | assembler outstanding |
+| `arch` | preview | `arch` | systemd | `pacman` | `tools/build_mainline_rootfs_pacman.sh` |
 
 [tools/distro_profile.py](tools/distro_profile.py) is the registry.
 `make distro-profile DISTRO=<name>` validates an entry and prints whether the
@@ -340,9 +340,43 @@ tolerating them. Enabling `psyche-usb-bind.service` pulls the other two in the o
 described below; the serial console uses the distribution's own
 `serial-getty@ttyGS0.service`.
 
-Only the Alpine adapter assembles an image today. `compatibility.json` records
-the distribution that produced the rootfs, so two images built from the same
-kernel bundle stay distinguishable after they leave this checkout.
+### The pacman family
+
+`tools/build_mainline_rootfs_pacman.sh` assembles Arch Linux ARM from the same
+kind of operator inputs: an aarch64 base rootfs tarball
+(`PSYCHE_PACMAN_BASE_ROOTFS`), an arm64 `umtprd` (`PSYCHE_UMTPRD_BINARY`) and,
+when extra packages are requested, a flat package directory plus the sync
+databases (`PSYCHE_PACMAN_CACHE`, `PSYCHE_PACMAN_DB`, `PSYCHE_PACMAN_PACKAGES`).
+Nothing is fetched at build time either.
+
+pacman refuses a foreign-architecture package and its hooks are target
+binaries, so `tools/pacman_unpack.py` extracts the payload, skips `.INSTALL` and
+writes the local-database entry itself; the packages' own `sysusers.d` and
+`tmpfiles.d` files are applied by systemd on the device, so no first-boot unit
+is needed. The recorded entry holds `desc` and `files`, not `mtree`, so
+`pacman -Q` works on the device while `pacman -Qkk`'s per-file verification does
+not; an upgrade that needs `mtree` has to reinstall the package. `tools/pacman_closure.py` resolves `%DEPENDS%` through `%PROVIDES%`
+against the base rootfs's local database, and verifies every package against the
+`%SHA256SUM%` the sync database published before anything is unpacked. The Arch
+base tarball ships a root password; the assembler locks the account unless
+`PSYCHE_ROOT_PASSWORD_HASH` supplies one.
+
+Two fidelity limits of the base tarball are worth knowing before debugging an
+Arch image: its file capabilities travel as libarchive pax headers
+(`LIBARCHIVE.xattr.*`), which GNU tar ignores, so `ping` and similar tools need
+root instead of `cap_net_raw`; and the read-only directories the tarball ships
+need `tar --delay-directory-restore` for an unprivileged builder, which the
+assembler passes.
+
+`tools/audit_pacman_rootfs.py` reads the image back and requires the shared board
+contract plus a consistent local database (every unpacked package recorded under
+its `name-version` directory, no `db.lck` left behind). Both systemd-family
+auditors take the board checks from `tools/audit_rootfs_common.py`, so the two
+packaging models cannot drift apart on what an image must contain.
+
+`compatibility.json` records the distribution that produced the rootfs, so
+images built from the same kernel bundle stay distinguishable after they leave
+this checkout.
 
 ## Containers
 
@@ -362,13 +396,28 @@ and enables the `docker` service:
 PSYCHE_CONTAINERS=1 make assemble ...
 ```
 
-The engine packages are pinned in
+On Alpine the engine packages are pinned in
 [nura_pmaports/rootfs/containers/cached-packages.txt](nura_pmaports/rootfs/containers/cached-packages.txt)
 and only read when the switch is on, so a default build does not require them.
 Put those exact APKs into `PSYCHE_APK_CACHE`; their own dependencies have to be
 in the cache or in `PSYCHE_APK_EXTRA_CACHE` as well, because assembly runs with
 `--no-network`. Assembly fails rather than shipping a switch that enables
 nothing when the service is absent.
+
+On the package-managed families the engine is part of the same request that
+fills the image, so the closure resolver has to be able to see it:
+
+```sh
+PSYCHE_CONTAINERS=1 PSYCHE_DPKG_PACKAGES="systemd systemd-sysv dbus docker.io" \
+  make assemble DISTRO=ubuntu ...
+PSYCHE_CONTAINERS=1 PSYCHE_PACMAN_PACKAGES="docker" \
+  make assemble DISTRO=arch ...
+```
+
+`docker.io` on the dpkg family and `docker` on Arch pull containerd, runc and
+the netfilter userland in with them; the auditor then requires
+`docker.service` to be enabled, so a request that resolves but cannot start the
+daemon fails the build instead of shipping a dead switch.
 
 The pinned list covers the engine, CLI, the buildx and compose plugins, the
 OpenRC script, containerd, runc, tini and iptables. Assembly reports every
