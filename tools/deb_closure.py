@@ -110,7 +110,7 @@ def _candidates(packages, name, arch):
     return usable
 
 
-def resolve(packages, installed, requested, arch, pool):
+def resolve(packages, installed, requested, arch, pool, allow_missing_pool=False):
     """Return (files, plan) for the requested names.
 
     ``files`` is a sorted list of pool paths, ``plan`` maps each selected name to
@@ -136,7 +136,7 @@ def resolve(packages, installed, requested, arch, pool):
         if not filename:
             raise ResolutionError(f"{name}: the index entry has no Filename field")
         deb = pool / Path(filename).name
-        if not deb.is_file():
+        if not deb.is_file() and not allow_missing_pool:
             raise ResolutionError(f"{name}: {deb} is not in the pool")
         selected[name] = deb
         reason[name] = why
@@ -152,7 +152,8 @@ def resolve(packages, installed, requested, arch, pool):
                         f"none of which is installed or in the pool")
                 queue.append((choice, name))
     files = sorted(str(deb) for deb in selected.values())
-    plan = {name: {"deb": selected[name].name, "reason": reason[name]}
+    plan = {name: {"deb": selected[name].name, "reason": reason[name],
+                   "filename": packages[name][0].get("Filename", "")}
             for name in sorted(selected)}
     return files, plan
 
@@ -166,12 +167,15 @@ def main(argv=None):
     parser.add_argument("--request", action="append", default=[],
                         help="package name to install; repeatable")
     parser.add_argument("--plan", help="write the resolution plan as JSON here")
+    parser.add_argument("--allow-missing-pool", action="store_true",
+                        help="resolve names only; the pool may still be empty")
     arguments = parser.parse_args(argv)
     try:
         packages = parse_index(_open_text(arguments.index))
         installed = installed_packages(arguments.status)
         files, plan = resolve(packages, installed, arguments.request,
-                              arguments.arch, arguments.pool)
+                              arguments.arch, arguments.pool,
+                              arguments.allow_missing_pool)
     except (ResolutionError, OSError) as error:
         print(f"[FAIL] {error}", file=sys.stderr)
         return 1

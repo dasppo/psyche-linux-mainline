@@ -14,8 +14,8 @@ import desktop_profile
 import distro_profile
 
 
-DEBIAN_FAMILY_ADAPTERS = ["tools/build_mainline_rootfs_debian.sh",
-                          "tools/audit_debian_rootfs.py"]
+DEBIAN_FAMILY_ADAPTERS = ["tools/build_mainline_rootfs_dpkg.sh",
+                          "tools/audit_dpkg_rootfs.py"]
 ARCH_ADAPTERS = ["tools/build_mainline_rootfs_arch.sh",
                  "tools/audit_arch_rootfs.py"]
 
@@ -87,9 +87,7 @@ class DistroRegistry(unittest.TestCase):
         self.assertIn("unsupported distribution", str(caught.exception))
 
     def test_scaffolds_cannot_assemble_and_name_what_is_missing(self):
-        expected = {"debian": DEBIAN_FAMILY_ADAPTERS,
-                    "ubuntu": DEBIAN_FAMILY_ADAPTERS,
-                    "arch": ARCH_ADAPTERS}
+        expected = {"arch": ARCH_ADAPTERS}
         for name, adapters in expected.items():
             with self.subTest(distro=name):
                 self.assertFalse(distro_profile.buildable(name))
@@ -138,11 +136,18 @@ class DistroCommandLine(unittest.TestCase):
         listed = {entry["name"]: entry for entry in json.loads(result.stdout)}
         self.assertEqual(set(listed), {"alpine", "debian", "ubuntu", "arch"})
         self.assertTrue(listed["alpine"]["buildable"])
-        for name in ("debian", "ubuntu", "arch"):
+        self.assertEqual(listed["alpine"]["status"], "supported")
+        for name in ("debian", "ubuntu"):
             with self.subTest(distro=name):
-                self.assertFalse(listed[name]["buildable"])
-                self.assertTrue(listed[name]["missing_adapters"])
+                self.assertTrue(listed[name]["buildable"])
+                self.assertEqual(listed[name]["status"], "preview")
+                self.assertEqual(listed[name]["missing_adapters"], [])
                 self.assertEqual(listed[name]["init_system"], "systemd")
+        with self.subTest(distro="arch"):
+            self.assertFalse(listed["arch"]["buildable"])
+            self.assertEqual(listed["arch"]["status"], "scaffold")
+            self.assertTrue(listed["arch"]["missing_adapters"])
+            self.assertEqual(listed["arch"]["init_system"], "systemd")
 
     def test_property_returns_resolved_paths(self):
         for key in ("service_assets", "rootfs_builder", "rootfs_auditor", "usb_service"):
@@ -152,12 +157,36 @@ class DistroCommandLine(unittest.TestCase):
                 self.assertTrue(result.stdout.strip().startswith(str(ROOT)))
 
     def test_require_buildable_exits_nonzero_for_every_scaffold(self):
-        for name in ("debian", "ubuntu", "arch"):
+        for name in ("arch",):
             with self.subTest(distro=name):
                 result = self.run_cli("require-buildable", name)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("[FAIL]", result.stderr)
         self.assertEqual(self.run_cli("require-buildable", "alpine").returncode, 0)
+
+    def test_preview_assembles_but_states_what_it_does_not_claim(self):
+        for name in ("debian", "ubuntu"):
+            with self.subTest(distro=name):
+                self.assertTrue(distro_profile.buildable(name))
+                self.assertEqual(distro_profile.missing_adapters(name), [])
+                result = self.run_cli("require-buildable", name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("preview", result.stderr)
+                self.assertIn("board services", result.stderr)
+
+    def test_a_preview_adapter_still_has_to_exist(self):
+        # The whole family points at the absent assembler: a single member would
+        # be rejected by the family-consistency rule instead, which is a
+        # different (also correct) failure.
+        broken = {name: dict(distro_profile.DISTROS[name],
+                             rootfs_builder="tools/build_mainline_rootfs_absent.sh")
+                  for name in ("debian", "ubuntu")}
+        with mock.patch.dict(distro_profile.DISTROS, broken):
+            with self.assertRaises(ValueError) as caught:
+                distro_profile.validate("ubuntu")
+            self.assertIn("missing tools/build_mainline_rootfs_absent.sh",
+                          str(caught.exception))
+            self.assertFalse(distro_profile.buildable("ubuntu"))
 
     def test_validate_reports_the_state_so_a_scaffold_is_not_mistaken_for_ready(self):
         supported = self.run_cli("validate", "alpine")

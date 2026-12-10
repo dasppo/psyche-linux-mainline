@@ -290,15 +290,18 @@ service supervision.
 | `DISTRO` | State | Family | Init | Packages | Adapter |
 | --- | --- | --- | --- | --- | --- |
 | `alpine` (default) | supported | `alpine` | OpenRC | `apk` | `nura_pmaports/rootfs`, `tools/build_mainline_rootfs.sh` |
-| `debian` | scaffold | `debian` | systemd | `dpkg` | assembler outstanding |
-| `ubuntu` | scaffold | `debian` | systemd | `dpkg` | assembler outstanding |
+| `debian` | preview | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
+| `ubuntu` | preview | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
 | `arch` | scaffold | `arch` | systemd | `pacman` | assembler outstanding |
 
 [tools/distro_profile.py](tools/distro_profile.py) is the registry.
 `make distro-profile DISTRO=<name>` validates an entry and prints whether the
-distribution is `supported` or still a `scaffold`, and `make assemble` refuses a
-scaffold, naming the adapter files it still needs, instead of falling back to
-another distribution. Members of one family share a single assembler and
+distribution is `supported`, `preview` or still a `scaffold`, and `make assemble`
+refuses a scaffold, naming the adapter files it still needs, instead of falling
+back to another distribution. `preview` means the assembler and auditor exist and
+an image builds and reads back, but the desktop session wiring and the board
+services (charge guard, keyed input policy, boot-success marker, sensors, NFC)
+are not implemented for that family yet; the build prints that on every use. Members of one family share a single assembler and
 auditor, and every distribution using the same init system installs the same
 supervision assets, so adding a distribution does not fork the build or the
 services.
@@ -306,7 +309,29 @@ services.
 Supervision lives in [services/](services/): `services/openrc` holds the Alpine
 `psyche-usb` script and `services/systemd` holds `psyche-usb-prepare.service`,
 `umtprd.service` and `psyche-usb-bind.service`, shared by Debian, Ubuntu and
-Arch. Enabling `psyche-usb-bind.service` pulls the other two in the order
+Arch, plus `psyche-dpkg-configure.service`, which finishes on first boot the
+packages an offline image could only unpack.
+
+### The dpkg family
+
+`tools/build_mainline_rootfs_dpkg.sh` assembles Debian and Ubuntu from three
+operator inputs: an arm64 base rootfs tarball (`PSYCHE_DPKG_BASE_ROOTFS`), an
+arm64 `umtprd` (`PSYCHE_UMTPRD_BINARY`) and, when extra packages are requested,
+a flat `.deb` pool plus a `Packages` index (`PSYCHE_DEB_CACHE`,
+`PSYCHE_DEB_INDEX`, `PSYCHE_DPKG_PACKAGES`). Nothing is fetched at build time.
+
+Assembly is cross-architecture, so no package maintainer script can run: the
+payload and the database entry are written by `tools/deb_unpack.py`, the package
+stays `unpacked`, and `psyche-dpkg-configure.service` runs `dpkg --configure -a`
+on the device before the USB gadget comes up. The dependency set is resolved
+from the index and the base rootfs's own dpkg database by
+`tools/deb_closure.py`; the host's package state is never consulted.
+
+`tools/audit_dpkg_rootfs.py` reads the image back without mounting it and
+requires the same board contract as the Alpine auditor (exact module payload,
+gadget helper, MTP responder and its configuration, locked root account) plus
+the systemd enablement symlinks, and it rejects OpenRC leftovers instead of
+tolerating them. Enabling `psyche-usb-bind.service` pulls the other two in the order
 described below; the serial console uses the distribution's own
 `serial-getty@ttyGS0.service`.
 

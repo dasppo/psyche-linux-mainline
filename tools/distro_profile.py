@@ -16,10 +16,13 @@ distributions is split along two axes:
     are shared by every distribution that uses the same init system, so adding a
     systemd distribution does not fork the USB units.
 
-An adapter is ``supported`` only when its assembler and auditor exist. A
-``scaffold`` adapter has published its service contract but cannot assemble an
-image yet; asking for it is an error that names what is missing, never a silent
-fallback to the default distribution.
+An adapter is ``supported`` only when its assembler and auditor exist and an
+image built by it has been read back end to end. ``preview`` means the adapter
+exists and assembles, but the desktop closure and the board services have not
+reached parity with the default distribution yet; asking for it succeeds and
+prints exactly that. A ``scaffold`` adapter has published its service contract
+but cannot assemble an image at all; asking for it is an error that names what
+is missing, never a silent fallback to the default distribution.
 """
 import argparse
 import json
@@ -32,7 +35,11 @@ import desktop_profile
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DISTRO = "alpine"
-STATUSES = ("supported", "scaffold")
+# What a preview adapter does not claim. Printed on every use so a preview image
+# is never mistaken for one at parity with the deployed distribution.
+PREVIEW_NOTE = ("desktop session wiring and the board services (charge guard, keyd, "
+                "boot success, sensors, NFC) are not implemented for this family")
+STATUSES = ("supported", "preview", "scaffold")
 INIT_SYSTEMS = ("openrc", "systemd")
 PACKAGE_MANAGERS = ("apk", "dpkg", "pacman")
 NAME_RE = re.compile(r"[a-z][a-z0-9-]*")
@@ -62,12 +69,12 @@ DISTROS = {
         "label": "Debian",
         "manifest_label": "debian",
         "family": "debian",
-        "status": "scaffold",
+        "status": "preview",
         "init_system": "systemd",
         "package_manager": "dpkg",
         "service_assets": "services/systemd",
-        "rootfs_builder": "tools/build_mainline_rootfs_debian.sh",
-        "rootfs_auditor": "tools/audit_debian_rootfs.py",
+        "rootfs_builder": "tools/build_mainline_rootfs_dpkg.sh",
+        "rootfs_auditor": "tools/audit_dpkg_rootfs.py",
         "usb_service": "etc/systemd/system/psyche-usb-bind.service",
         "desktops": ("kde", "xfce", "gnome"),
     },
@@ -75,12 +82,12 @@ DISTROS = {
         "label": "Ubuntu",
         "manifest_label": "ubuntu",
         "family": "debian",
-        "status": "scaffold",
+        "status": "preview",
         "init_system": "systemd",
         "package_manager": "dpkg",
         "service_assets": "services/systemd",
-        "rootfs_builder": "tools/build_mainline_rootfs_debian.sh",
-        "rootfs_auditor": "tools/audit_debian_rootfs.py",
+        "rootfs_builder": "tools/build_mainline_rootfs_dpkg.sh",
+        "rootfs_auditor": "tools/audit_dpkg_rootfs.py",
         "usb_service": "etc/systemd/system/psyche-usb-bind.service",
         "desktops": ("kde", "xfce", "gnome"),
     },
@@ -161,7 +168,7 @@ def missing_adapters(name):
 
 def buildable(name):
     entry = _entry(name)
-    return entry["status"] == "supported" and not missing_adapters(name)
+    return entry["status"] in ("supported", "preview") and not missing_adapters(name)
 
 
 def validate(name):
@@ -212,7 +219,7 @@ def validate(name):
     unknown = set(listed) - set(desktop_profile.PROFILES)
     if unknown:
         raise ValueError(f"{name}: unknown desktops {', '.join(sorted(unknown))}")
-    if entry["status"] == "supported":
+    if entry["status"] in ("supported", "preview"):
         outstanding = missing_adapters(name)
         if outstanding:
             raise ValueError(f"{name}: supported distribution is missing "
@@ -223,13 +230,15 @@ def validate(name):
 def require_buildable(name):
     """Fail with the concrete reason an image cannot be assembled."""
     entry = validate(name)
-    if entry["status"] != "supported":
+    if entry["status"] == "scaffold":
         raise ValueError(f"{name}: the {entry['init_system']}/{entry['package_manager']} "
                          f"adapter is a scaffold, not a supported build target; "
                          f"assemble {DEFAULT_DISTRO} or finish the adapter first")
     outstanding = missing_adapters(name)
     if outstanding:
         raise ValueError(f"{name}: cannot assemble without {', '.join(outstanding)}")
+    if entry["status"] == "preview":
+        print(f"[WARN] {name}: preview adapter; {PREVIEW_NOTE}", file=sys.stderr)
     return entry
 
 
@@ -257,9 +266,13 @@ def main(argv=None):
             # Validation only checks that the entry describes a real adapter.
             # Print the buildability so a scaffold cannot be mistaken for a
             # distribution that is ready to assemble an image.
-            if buildable(arguments.distro):
+            if buildable(arguments.distro) and entry["status"] == "supported":
                 print(f"[OK] {arguments.distro}: {entry['family']}/"
                       f"{entry['init_system']}/{entry['package_manager']}, supported")
+            elif buildable(arguments.distro):
+                print(f"[OK] {arguments.distro}: {entry['family']}/"
+                      f"{entry['init_system']}/{entry['package_manager']}, preview "
+                      f"({PREVIEW_NOTE})")
             else:
                 print(f"[OK] {arguments.distro}: {entry['family']}/"
                       f"{entry['init_system']}/{entry['package_manager']}, scaffold "

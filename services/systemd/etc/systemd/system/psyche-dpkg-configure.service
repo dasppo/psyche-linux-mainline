@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Finish the dpkg database on the device.
+#
+# Cross-architecture assembly cannot run a package's maintainer scripts: they
+# are target binaries. Packages installed on top of the base rootfs are
+# therefore unpacked and left in that state, and this unit configures them on
+# first boot, before the USB gadget and the serial console come up. An image
+# with nothing left to configure does not install this unit at all.
+[Unit]
+Description=Configure packages that image assembly could only unpack
+ConditionPathExists=/var/lib/dpkg/status
+DefaultDependencies=no
+After=local-fs.target
+Before=psyche-usb-prepare.service getty.target
+Requires=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/dpkg --configure -a
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target
