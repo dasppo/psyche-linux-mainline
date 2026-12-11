@@ -239,9 +239,9 @@ volume input devices:
 Session locking is disabled by default with `session_lock_enabled=0`, because
 the desktop profile currently has no password-capable lock UI. When enabled,
 the daemon requests `session_lock_command` or `loginctl lock-sessions` before
-blanking. A KDE image without that verified path also disables automatic idle
-blank, suspend and screen lock; a single touch or the Power key remains the
-explicit way to toggle the display.
+blanking. Automatic suspend and screen lock remain disabled. The KDE profile
+turns off the display after five minutes of inactivity on AC, battery, and low
+battery power. A short Power press toggles the display through the DPMS path.
 
 ## Windows Remote Desktop
 

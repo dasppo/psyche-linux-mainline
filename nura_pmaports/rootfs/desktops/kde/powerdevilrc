@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
-# Keep the panel awake until KDE idle blank/suspend and panel wake have passed
-# a dedicated hardware test. psyche-keyd owns the built-in Power key.
+# Turn off the display after five idle minutes without suspending the system.
+# psyche-keyd owns the built-in Power key.
 [AC][Display]
 DimDisplayWhenIdle=false
-TurnOffDisplayWhenIdle=false
+TurnOffDisplayWhenIdle=true
 LockBeforeTurnOffDisplay=false
-TurnOffDisplayIdleTimeoutSec=0
+TurnOffDisplayIdleTimeoutSec=300
 
 [AC][SuspendAndShutdown]
 AutoSuspendAction=0
@@ -16,9 +16,9 @@ PowerDownAction=0
 
 [Battery][Display]
 DimDisplayWhenIdle=false
-TurnOffDisplayWhenIdle=false
+TurnOffDisplayWhenIdle=true
 LockBeforeTurnOffDisplay=false
-TurnOffDisplayIdleTimeoutSec=0
+TurnOffDisplayIdleTimeoutSec=300
 
 [Battery][SuspendAndShutdown]
 AutoSuspendAction=0
@@ -28,9 +28,9 @@ PowerDownAction=0
 
 [LowBattery][Display]
 DimDisplayWhenIdle=false
-TurnOffDisplayWhenIdle=false
+TurnOffDisplayWhenIdle=true
 LockBeforeTurnOffDisplay=false
-TurnOffDisplayIdleTimeoutSec=0
+TurnOffDisplayIdleTimeoutSec=300
 
 [LowBattery][SuspendAndShutdown]
 AutoSuspendAction=0
