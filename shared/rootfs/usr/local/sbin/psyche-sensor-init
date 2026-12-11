@@ -85,11 +85,23 @@ def initialize():
 
     # Sensor Core must be present before resetting the FastRPC filesystem server.
     # Stop a proxy activated by udev before the reset so it can rediscover SSC.
-    service("stop", PROXY)
-    service("restart", SDSP)
-    service("is-active", SDSP)
-    time.sleep(3)
-    service("start", PROXY)
+    proxy_needs_start = True
+    try:
+        service("stop", PROXY)
+        service("restart", SDSP)
+        service("is-active", SDSP)
+        time.sleep(3)
+        service("start", PROXY)
+        proxy_needs_start = False
+    finally:
+        # A timed-out systemctl client may leave its stop job queued. Submit a
+        # matching start even if that request or the SDSP restart failed.
+        if proxy_needs_start:
+            try:
+                service("start", PROXY)
+            except InitializationError as error:
+                print(f"psyche-sensor-init: cannot restore sensor proxy: {error}",
+                      file=sys.stderr)
     wait_for("accelerometer", ACCELEROMETER_QUERY, ACCELEROMETER_TIMEOUT,
              lambda output: output == "(<true>,)")
 

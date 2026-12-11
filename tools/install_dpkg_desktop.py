@@ -421,7 +421,7 @@ def sensor_service_program(read, stat_info, children, link_target, unit, overrid
                     (section == "Unit" and (key, value) in (
                         ("StartLimitIntervalSec", "60"), ("StartLimitBurst", "3"))) or
                     (section == "Service" and (key, value) in (
-                        ("Restart", "on-failure"), ("RestartSec", "5"))))
+                        ("Restart", "always"), ("RestartSec", "5"))))
                 require(recovery or
                         (section == "Unit" and key in ("Description", "Documentation")) or
                         (unit in SENSOR_UNITS and section == "Service" and key in public_dropin_fields),
