@@ -1,0 +1,26 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+soc: qcom: smp2p: retain inbound state until a remote restart
+
+Only clear cached inbound values when the remote restart-done flag differs
+from the acknowledged state. Clearing them on every notification replays
+already asserted rising-edge signals even when the remote state is
+unchanged.
+
+Keep the existing reset before notification and acknowledgment ordering for
+a real subsystem restart.
+
+---
+diff --git a/drivers/soc/qcom/smp2p.c b/drivers/soc/qcom/smp2p.c
+--- a/drivers/soc/qcom/smp2p.c
++++ b/drivers/soc/qcom/smp2p.c
+@@ -194,6 +194,9 @@ static bool qcom_smp2p_check_ssr(struct qcom_smp2p *smp2p)
+ 
+ 	restart_done = in->flags & BIT(SMP2P_FLAGS_RESTART_DONE_BIT);
+ 	restart = restart_done != smp2p->ssr_ack;
++	if (!restart)
++		return false;
++
+ 	list_for_each_entry(entry, &smp2p->inbound, node) {
+ 		if (!entry->value)
+ 			continue;

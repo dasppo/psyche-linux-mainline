@@ -35,6 +35,7 @@ PATCHES = (
     "0019-clk-qcom-dispcc-release-init-pins.patch",
     "0020-drm-msm-dsi-report-frame-transfer.patch",
     "0021-usb-typec-qcom-pmic-disable-pdphy-on-stop.patch",
+    "0022-soc-qcom-smp2p-preserve-state-unless-restarted.patch",
 )
 
 
