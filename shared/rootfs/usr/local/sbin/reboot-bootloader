@@ -17,6 +17,12 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 INIT = Path("/proc/1/exe")
 INITTAB = Path("/etc/inittab")
 REBOOT = "/sbin/reboot"
+SYSTEMCTL = "/usr/bin/systemctl"
+SYSTEMD_RUNTIME = Path("/run/systemd/system")
+SYSTEMD_UNIT = Path("/etc/systemd/system/psyche-reboot-prepare.service")
+SYSTEMD_ENABLED = Path("/etc/systemd/system/reboot.target.wants/psyche-reboot-prepare.service")
+SYSTEMD_REBOOT_ARGUMENT = Path("/run/systemd/reboot-param")
+SYSTEMD_PREPARE_ACTION = "/usr/local/sbin/reboot-bootloader --prepare-systemd"
 RAW_REBOOT = "/usr/local/libexec/psyche-reboot-raw"
 SHUTDOWN_ACTION = "/sbin/openrc shutdown"
 FINISH_ACTION = "/usr/local/sbin/reboot-bootloader --finish"
@@ -52,7 +58,23 @@ def trace(stage, detail=""):
     return written
 
 
+def init_system():
+    return "systemd" if INIT.resolve().name == "systemd" else "openrc"
+
+
 def check_init():
+    if init_system() == "systemd":
+        if not SYSTEMD_RUNTIME.is_dir() or not os.access(SYSTEMCTL, os.X_OK):
+            raise ValueError("systemd PID1 and systemctl must be available")
+        required = ("DefaultDependencies=no", "After=shutdown.target umount.target",
+                    "Before=final.target systemd-reboot.service", "Type=oneshot",
+                    "ExecStart=" + SYSTEMD_PREPARE_ACTION)
+        lines = SYSTEMD_UNIT.read_text().splitlines()
+        if (not all(line in lines for line in required) or
+                not SYSTEMD_ENABLED.is_symlink() or
+                SYSTEMD_ENABLED.resolve() != SYSTEMD_UNIT.resolve()):
+            raise ValueError("The late systemd reboot preparation unit must be installed and enabled")
+        return
     if REBOOT_ACTIONS not in INIT.read_bytes():
         raise ValueError("BusyBox init must support the separate reboot action")
     actions = []
@@ -81,7 +103,7 @@ def remove_request(directory):
         pass
 
 
-def finish(directory):
+def finish(directory, systemd=False):
     try:
         descriptor = os.open("request", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                              dir_fd=directory)
@@ -97,9 +119,14 @@ def finish(directory):
     expected = (BOOT_ID.read_text().strip() + "\nbootloader\n").encode()
     if reason != expected:
         raise ValueError("Discarded an invalid or stale bootloader request")
-    # Failure returns to init's ordinary reboot after consuming the request.
+    # Consume the request once; systemd retains its reboot argument on failure.
     trace("finish-validated")
+    if systemd and SYSTEMD_REBOOT_ARGUMENT.read_text().strip() != "bootloader":
+        raise ValueError("systemd reboot argument does not match the bootloader request")
     unbind_usb_controllers()
+    if systemd:
+        trace("systemd-prepared", "returning to PID1")
+        return
     trace("raw-exec", "reason=bootloader")
     os.execv(RAW_REBOOT, [RAW_REBOOT, "bootloader"])
 
@@ -153,11 +180,11 @@ def unbind_usb_controllers():
         trace("usb-settle-done")
     trace("usb-unbind-complete", f"unbound={unbound} errors={len(errors)}")
     if errors:
-        raise ValueError("USB controller teardown failed, leaving ordinary reboot to init\n"
+        raise ValueError("USB controller teardown failed before PID1 completed the requested reboot\n"
                          + "\n".join(errors))
 
 
-def request_reboot(directory, bootloader):
+def request_reboot(directory, bootloader, systemd=False):
     remove_request(directory)
     try:
         if bootloader:
@@ -169,7 +196,10 @@ def request_reboot(directory, bootloader):
                 os.fsync(request.fileno())
             trace("request-ready", "reason=bootloader")
         trace("pid1-signal")
-        subprocess.run([REBOOT], check=True)
+        command = [SYSTEMCTL, "reboot"] if systemd else [REBOOT]
+        if systemd and bootloader:
+            command.append("--reboot-argument=bootloader")
+        subprocess.run(command, check=True)
     except (OSError, subprocess.CalledProcessError):
         remove_request(directory)
         raise
@@ -178,14 +208,22 @@ def request_reboot(directory, bootloader):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reason", nargs="?", choices=("bootloader",))
-    parser.add_argument("--finish", action="store_true", help=argparse.SUPPRESS)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--finish", action="store_true", help=argparse.SUPPRESS)
+    modes.add_argument("--prepare-systemd", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args(argv)
-    if arguments.finish and arguments.reason:
-        parser.error("--finish does not take a reboot reason")
+    finishing = arguments.finish or arguments.prepare_systemd
+    if finishing and arguments.reason:
+        parser.error("Shutdown preparation does not take a reboot reason")
     try:
         if os.geteuid() != 0:
             raise ValueError("Reboot requires root")
-        trace("finish-enter" if arguments.finish else "request-enter")
+        trace("finish-enter" if finishing else "request-enter")
+        systemd = init_system() == "systemd"
+        if arguments.finish and systemd:
+            raise ValueError("systemd must use --prepare-systemd and let PID1 perform the reboot")
+        if arguments.prepare_systemd and not systemd:
+            raise ValueError("--prepare-systemd requires systemd PID1")
         if arguments.reason:
             check_init()
         STATE_DIRECTORY.mkdir(mode=0o700, exist_ok=True)
@@ -197,14 +235,14 @@ def main(argv=None):
             with os.fdopen(lock, "r+b") as handle:
                 check_private(os.fstat(handle.fileno()))
                 fcntl.flock(handle, fcntl.LOCK_EX)
-                if arguments.finish:
-                    finish(directory)
+                if finishing:
+                    finish(directory, systemd=arguments.prepare_systemd)
                 else:
-                    request_reboot(directory, arguments.reason == "bootloader")
+                    request_reboot(directory, arguments.reason == "bootloader", systemd=systemd)
         finally:
             os.close(directory)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        trace("finish-error" if arguments.finish else "request-error", str(error))
+        trace("finish-error" if finishing else "request-error", str(error))
         print(f"reboot-bootloader: {error}", file=sys.stderr)
         return 1
     return 0

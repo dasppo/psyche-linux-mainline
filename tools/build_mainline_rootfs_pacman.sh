@@ -156,7 +156,7 @@ install -D -m 0755 "$umtprd_binary" "$rootfs/usr/bin/umtprd"
 install -d -m 0755 "$rootfs/etc/systemd/system"
 for unit in psyche-usb-prepare.service umtprd.service psyche-usb-bind.service \
             psyche-eventd.service psyche-keyd.service psyche-charge-guard.service \
-            psyche-boot-success.service; do
+            psyche-boot-success.service psyche-reboot-prepare.service; do
     install -m 0644 "$services/etc/systemd/system/$unit" "$rootfs/etc/systemd/system/$unit"
 done
 if [[ -n ${PSYCHE_BOOT_SUCCESS_CONFIG:-} ]]; then
@@ -206,7 +206,7 @@ cp -a -- "$bundle/modules/lib/modules" "$rootfs/lib/"
 # the same enablement symlinks a running system would.
 enable_units=(psyche-usb-prepare.service umtprd.service psyche-usb-bind.service
               psyche-eventd.service psyche-keyd.service psyche-charge-guard.service
-              psyche-boot-success.service)
+              psyche-boot-success.service psyche-reboot-prepare.service)
 SYSTEMCTL_SKIP_SYSV=1 systemctl --root="$rootfs" enable "${enable_units[@]}"
 # getty@ starts when the gadget creates the tty, so the serial console needs no
 # wrapper process on this family: systemd's own template binds to the device.

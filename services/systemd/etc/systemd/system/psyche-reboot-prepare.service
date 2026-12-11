@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[Unit]
+Description=Prepare the USB controller for an orderly bootloader reboot
+DefaultDependencies=no
+After=shutdown.target umount.target
+Before=final.target systemd-reboot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/reboot-bootloader --prepare-systemd
+TimeoutStartSec=15
+
+[Install]
+WantedBy=reboot.target

@@ -160,11 +160,11 @@ def require_handoff(image):
     require(error is None, error or "")
 
 
-def require_enabled(image, unit):
-    """A unit is enabled when its multi-user symlink points at the unit itself."""
-    target = link_target(image, f"/etc/systemd/system/multi-user.target.wants/{unit}")
-    require(target == f"/etc/systemd/system/{unit}",
-            f"Unit is not enabled: {unit} ({target!r})")
+def require_enabled(image, unit, target="multi-user.target"):
+    """Require the enablement link under the unit's installation target."""
+    actual = link_target(image, f"/etc/systemd/system/{target}.wants/{unit}")
+    require(actual == f"/etc/systemd/system/{unit}",
+            f"Unit is not enabled: {unit} ({actual!r})")
 
 
 def require_shared(image, relative, mode):
@@ -247,6 +247,14 @@ def audit_board(image, bundle, distro, containers, root_password_hash, desktop=N
                 (ROOT / "services/systemd/etc/systemd/system" / unit).read_bytes(),
                 f"Unit differs from services/systemd: {unit}")
         require_enabled(image, unit)
+
+    # The reboot preparation runs during shutdown, so its installation target
+    # differs from the board daemons started at multi-user.target.
+    reboot_unit = "psyche-reboot-prepare.service"
+    require(read_image(image, "cat", f"/etc/systemd/system/{reboot_unit}") ==
+            (ROOT / "services/systemd/etc/systemd/system" / reboot_unit).read_bytes(),
+            "Orderly reboot preparation unit differs from services/systemd")
+    require_enabled(image, reboot_unit, "reboot.target")
 
     # systemd's own getty template is the serial console on this family: it
     # starts when the gadget creates the tty, so no wrapper process is needed.
