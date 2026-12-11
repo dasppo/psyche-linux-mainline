@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 import distro_profile
 from audit_rootfs_common import (ROOT, audit_board, link_target, names, read_image,
                                  require_enabled, stat_mode)
+from install_dpkg_containers import audit_containers
 from install_dpkg_desktop import audit_desktop, desktop_account, rootfs_path
 from verify_kernel_bundle import require
 
@@ -59,6 +60,20 @@ class ImageTree:
     def stat(self, path):
         return stat_mode(self.image, self.path(path), allow_missing=True)
 
+    def is_file(self, path):
+        data = read_image(self.image, "stat", self.path(path), allow_missing=True)
+        kind = re.search(rb"Type:\s+(\S+)", data) if data is not None else None
+        return kind is not None and kind.group(1) == b"regular"
+
+    def is_single_link_file(self, path):
+        data = read_image(self.image, "stat", self.path(path), allow_missing=True)
+        if data is None:
+            return False
+        kind = re.search(rb"Type:\s+(\S+)", data)
+        links = re.search(rb"Links:\s+([0-9]+)", data)
+        return (kind is not None and kind.group(1) == b"regular" and
+                links is not None and int(links.group(1)) == 1)
+
     def link(self, path):
         parent = self.path(str(PurePosixPath(path).parent))
         return self._link(str(PurePosixPath(parent) / PurePosixPath(path).name))
@@ -93,6 +108,10 @@ def audit(image, bundle, distro, containers, root_password_hash, desktop=None):
         require(read_image(image, "cat", f"/etc/systemd/system/{FIRST_BOOT}") ==
                 (ROOT / "services/systemd/etc/systemd/system" / FIRST_BOOT).read_bytes(),
                 f"{FIRST_BOOT} differs from services/systemd")
+
+    if containers:
+        tree = ImageTree(image)
+        audit_containers(tree, tree.is_file, tree.is_single_link_file)
 
     print(f"[PASS] {distro} rootfs: {facts['release']}, {facts['modules']} exact module payloads, "
           f"systemd units enabled, {len(status)} dpkg records"

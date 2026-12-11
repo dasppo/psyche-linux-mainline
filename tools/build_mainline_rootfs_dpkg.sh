@@ -203,6 +203,7 @@ SYSTEMCTL_SKIP_SYSV=1 systemctl --root="$rootfs" enable "${enable_units[@]}"
 SYSTEMCTL_SKIP_SYSV=1 systemctl --root="$rootfs" enable serial-getty@ttyGS0.service
 
 if [[ $containers == 1 ]]; then
+    python3 "$root/tools/install_dpkg_containers.py" "$rootfs"
     if [[ ! -e "$rootfs/usr/lib/systemd/system/docker.service" &&
           ! -e "$rootfs/lib/systemd/system/docker.service" ]]; then
         printf '[FAIL] PSYCHE_CONTAINERS=1 but docker.service is not installed in the base rootfs\n' >&2

@@ -445,29 +445,59 @@ in the cache or in `PSYCHE_APK_EXTRA_CACHE` as well, because assembly runs with
 `--no-network`. Assembly fails rather than shipping a switch that enables
 nothing when the service is absent.
 
-On the package-managed families the engine is part of the same request that
-fills the image, so the closure resolver has to be able to see it:
+On Debian 13 (trixie), `docker-cli` is a separate package: installing `docker.io`
+alone does not supply `/usr/bin/docker`. For a Debian console image, explicitly
+request the daemon, CLI and IPv4 legacy backend alongside the base services:
 
 ```sh
-PSYCHE_CONTAINERS=1 PSYCHE_DPKG_PACKAGES="systemd systemd-sysv dbus docker.io" \
-  make assemble DISTRO=ubuntu ...
+PSYCHE_CONTAINERS=1 PSYCHE_DPKG_PACKAGES="systemd systemd-sysv dbus docker.io docker-cli iptables" \
+  make assemble DISTRO=debian DESKTOP=console ...
 PSYCHE_CONTAINERS=1 PSYCHE_PACMAN_PACKAGES="docker" \
   make assemble DISTRO=arch ...
 ```
 
-`docker.io` on the dpkg family and `docker` on Arch pull containerd, runc and
-the netfilter userland in with them; the auditor then requires
-`docker.service` to be enabled, so a request that resolves but cannot start the
-daemon fails the build instead of shipping a dead switch.
+Ubuntu's package split varies by release; its `docker.io` may already include
+the CLI, so use that release's index to provide `/usr/bin/docker` and `iptables`
+rather than requiring a package named `docker-cli` on every Ubuntu base. A KDE
+configured base must have the daemon, CLI and legacy iptables backend installed
+with native apt before export; KDE assembly does not configure offline debs.
+`docker.io` on the dpkg family and `docker` on Arch pull containerd and runc in
+with them. Assembly also requires and enables `docker.service`.
 
-The pinned list covers the engine, CLI, the buildx and compose plugins, the
+For dpkg images, `tools/install_dpkg_containers.py` requires an executable
+regular Docker CLI and three IPv4 legacy entries (`iptables-legacy`,
+`iptables-legacy-save`, `iptables-legacy-restore`) resolving inside the rootfs
+to the literal `/usr/sbin/xtables-legacy-multi` executable regular file. When
+offline unpacking has not created the `iptables` alternatives group, the helper
+writes a minimal legacy registration directly into the target-root database and
+creates the generic and selected links. An existing complete legacy registration
+is switched to manual mode while preserving its priority, choice order, extra
+slaves and legacy extra-slave targets; an incomplete registration fails closed.
+An extra slave with an empty legacy target has both its generic and selected
+links removed.
+This manual state survives first-boot postinst registering the higher-priority
+nft backend. The dpkg auditor checks the CLI, all three generic and alternatives
+links, the selected legacy targets, and the manual alternatives database on
+image readback.
+
+All database and link paths are resolved with target-root semantics. The helper
+preflights parents and conflicts before writing, requires any existing database
+to be a non-symlink single-link regular file, and replaces it through one
+same-directory temporary file plus `os.replace`. It never invokes host
+`update-alternatives`, runs target programs, or executes package maintainer
+scripts. A missing CLI/backend or selected nonempty extra-slave target must be
+provided by the base or offline package closure.
+
+The pinned Alpine list covers the engine, CLI, the buildx and compose plugins, the
 OpenRC script, containerd, runc, tini and iptables. Assembly reports every
 missing file in one run instead of stopping at the first one.
 
 `/etc/docker/daemon.json` comes from `shared/rootfs/etc/docker/daemon.json` and
 is shared by every distribution: it selects the `overlay2` storage driver,
-`live-restore` and a size-capped `local` log driver, and deliberately leaves the
-cgroup driver unset. Docker then picks `systemd` when systemd is PID 1 and
+`live-restore` and a size-capped `local` log driver, disables Docker's IPv6
+iptables management with `ip6tables=false`, and deliberately leaves the
+cgroup driver unset. This dpkg selection changes only IPv4; the existing IPv6
+alternatives selection is retained. Docker then picks `systemd` when systemd is PID 1 and
 `cgroupfs` otherwise, so the same file is correct for the OpenRC and the systemd
 distributions instead of pinning one and breaking the other. `/usr/local/sbin/psyche-containers-check` reports each
 prerequisite and runs once per boot from `/etc/local.d/containers.start`, so a
