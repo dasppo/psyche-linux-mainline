@@ -192,9 +192,9 @@ enable_units=(psyche-usb-prepare.service umtprd.service psyche-usb-bind.service
               psyche-boot-success.service psyche-reboot-prepare.service)
 (( unpacked )) && enable_units+=(psyche-dpkg-configure.service)
 SYSTEMCTL_SKIP_SYSV=1 systemctl --root="$rootfs" enable "${enable_units[@]}"
-# getty@ starts when the gadget creates the tty, so the serial console needs no
-# wrapper process on this family: systemd's own template binds to the device.
-SYSTEMCTL_SKIP_SYSV=1 systemctl --root="$rootfs" enable getty@ttyGS0.service
+# serial-getty uses a serial line rather than getty@'s virtual-console flags.
+# The template binds to the gadget tty when it appears.
+SYSTEMCTL_SKIP_SYSV=1 systemctl --root="$rootfs" enable serial-getty@ttyGS0.service
 
 if [[ $containers == 1 ]]; then
     if [[ ! -e "$rootfs/usr/lib/systemd/system/docker.service" &&

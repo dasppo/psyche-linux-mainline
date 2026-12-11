@@ -256,11 +256,17 @@ def audit_board(image, bundle, distro, containers, root_password_hash, desktop=N
             "Orderly reboot preparation unit differs from services/systemd")
     require_enabled(image, reboot_unit, "reboot.target")
 
-    # systemd's own getty template is the serial console on this family: it
-    # starts when the gadget creates the tty, so no wrapper process is needed.
-    require(link_target(image, "/etc/systemd/system/getty.target.wants/getty@ttyGS0.service")
-            == "/usr/lib/systemd/system/getty@.service",
-            "Serial console unit getty@ttyGS0.service is not enabled")
+    # Serial terminals need serial-getty's terminal setup, rather than the
+    # virtual-console reset and VT handling in getty@. Debian uses that template;
+    # other family adapters retain their existing contract.
+    serial = distro_profile.family(distro) == "debian"
+    template = "serial-getty" if serial else "getty"
+    require(link_target(image, f"/etc/systemd/system/getty.target.wants/{template}@ttyGS0.service")
+            == f"/usr/lib/systemd/system/{template}@.service",
+            f"Serial console unit {template}@ttyGS0.service is not enabled")
+    if serial:
+        require(stat_mode(image, "/usr/lib/systemd/system/serial-getty@.service") is not None,
+                "Serial console template is missing")
 
     shadow = read_image(image, "cat", "/etc/shadow").decode().splitlines()
     root_line = next((line for line in shadow if line.startswith("root:")), "")
