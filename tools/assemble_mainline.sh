@@ -56,7 +56,8 @@ sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1 > "$work/kernel-bundle.id"
 printf '%s\n' "$userspace_commit" > "$work/userspace.commit"
 printf '%s\n' "$userspace_id" > "$work/userspace.id"
 printf '%s\n' "$desktop" > "$work/desktop"
-python3 "$root/tools/desktop_profile.py" manifest "$desktop" "$work/desktop-profile.json" >/dev/null
+family=$(python3 "$root/tools/distro_profile.py" property "$distro" family)
+python3 "$root/tools/desktop_profile.py" --family "$family" manifest "$desktop" "$work/desktop-profile.json" >/dev/null
 python3 "$root/tools/release_manifest.py" create \
     --bundle "$bundle" \
     --boot "$work/psyche-boot-v2.img" \

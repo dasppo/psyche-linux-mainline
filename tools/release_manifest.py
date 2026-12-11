@@ -170,7 +170,7 @@ def create(bundle, boot, rootfs, desktop_profile, userspace_commit, userspace_id
     require(desktop.get("schema") == SCHEMA and isinstance(desktop_name, str) and desktop_name,
             "Invalid desktop profile")
     distro_profile.validate_desktop(distro, desktop_name)
-    require(desktop == desktop_profile_module.manifest(desktop_name),
+    require(desktop == desktop_profile_module.manifest(desktop_name, distro_profile.family(distro)),
             "Desktop profile does not match the registered profile")
     boot_name = sibling(boot, output, "Boot image")
     rootfs_name = sibling(rootfs, output, "Rootfs image")
@@ -262,7 +262,7 @@ def verify(manifest_path, bundle=None):
                 "Build input record hash mismatch")
     profile = require_object(load_json(profile_path), "Desktop profile")
     require(profile.get("desktop") == rootfs["desktop"], "Desktop profile name mismatch")
-    require(profile == desktop_profile_module.manifest(desktop_name),
+    require(profile == desktop_profile_module.manifest(desktop_name, distro_profile.family(distro_name)),
             "Desktop profile does not match the registered profile")
     require(boot["initramfs_source_id"] == source_id(INITRAMFS_SOURCES),
             "Initramfs source ID mismatch")

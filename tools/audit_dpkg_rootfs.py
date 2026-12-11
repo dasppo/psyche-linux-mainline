@@ -2,17 +2,20 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Read back a Debian-family ext4 image without mounting or modifying it.
 
-The board contract is the same one the Alpine auditor checks and lives in
-``audit_rootfs_common``. What this auditor adds is the dpkg story: packages are
-unpacked, never configured, so an image with unfinished packages must carry the
-first-boot unit that finishes them on the device.
+The board contract is shared with the other systemd-family auditor. KDE also
+requires a fully configured native package database and validates the complete
+Wayland session contract. Console images may defer newly unpacked packages to
+the target's first-boot configuration unit.
 """
 import argparse
+import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import distro_profile
-from audit_rootfs_common import ROOT, audit_board, read_image, require_enabled
+from audit_rootfs_common import (ROOT, audit_board, link_target, names, read_image,
+                                 require_enabled, stat_mode)
+from install_dpkg_desktop import audit_desktop, desktop_account, rootfs_path
 from verify_kernel_bundle import require
 
 
@@ -33,16 +36,59 @@ def parse_status(text):
     return records
 
 
+class ImageTree:
+    """Expose the same root-relative readers used by the staged desktop audit."""
+    def __init__(self, image):
+        self.image = image
+        self.links = {}
+        self.paths = {}
+
+    def _link(self, path):
+        if path not in self.links:
+            self.links[path] = link_target(self.image, path)
+        return self.links[path]
+
+    def path(self, path):
+        if path not in self.paths:
+            self.paths[path] = rootfs_path(path, self._link)
+        return self.paths[path]
+
+    def read(self, path):
+        return read_image(self.image, "cat", self.path(path), allow_missing=True)
+
+    def stat(self, path):
+        return stat_mode(self.image, self.path(path), allow_missing=True)
+
+    def link(self, path):
+        parent = self.path(str(PurePosixPath(path).parent))
+        return self._link(str(PurePosixPath(parent) / PurePosixPath(path).name))
+
+    def children(self, path):
+        resolved = self.path(path)
+        data = read_image(self.image, "stat", resolved, allow_missing=True)
+        require(data is not None, f"Missing inode during sensor audit: {path}")
+        kind = re.search(rb"Type:\s+(\S+)", data)
+        require(kind is not None, f"Cannot determine sensor inode type: {path}")
+        if kind.group(1) == b"directory":
+            return tuple(sorted(names(self.image, resolved)))
+        links = re.search(rb"Links:\s+([0-9]+)", data)
+        require(kind.group(1) == b"regular" and links is not None and int(links.group(1)) == 1,
+                f"Sensor audit refuses special files or hardlinked regular files: {path}")
+        return None
+
+
 def audit(image, bundle, distro, containers, root_password_hash, desktop=None):
+    desktop = desktop or distro_profile.default_desktop(distro)
+    distro_profile.validate_desktop(distro, desktop)
     facts = audit_board(image, bundle, distro, containers, root_password_hash, desktop)
     status = parse_status(read_image(image, "cat", "/var/lib/dpkg/status").decode())
     require(status, "The image has no dpkg database")
     unfinished = [name for name, state in status
-                  if state.split()[-1:] not in (["installed"],)]
-    if unfinished:
-        # Packages are unpacked, never configured: their maintainer scripts are
-        # the target architecture. The first-boot unit finishes the job on the
-        # device, so an image with unpacked packages must carry it.
+                  if state.split()[-1:] not in (["installed"], ["config-files"], ["not-installed"])]
+    if distro == "debian" and desktop == "kde":
+        tree = ImageTree(image)
+        audit_desktop(tree.read, tree.stat, tree.link, desktop_account(), root_password_hash, tree.children)
+    elif unfinished:
         require_enabled(image, FIRST_BOOT)
         require(read_image(image, "cat", f"/etc/systemd/system/{FIRST_BOOT}") ==
                 (ROOT / "services/systemd/etc/systemd/system" / FIRST_BOOT).read_bytes(),
@@ -50,6 +96,7 @@ def audit(image, bundle, distro, containers, root_password_hash, desktop=None):
 
     print(f"[PASS] {distro} rootfs: {facts['release']}, {facts['modules']} exact module payloads, "
           f"systemd units enabled, {len(status)} dpkg records"
+          + (", KDE Plasma Wayland configuration audited" if desktop == "kde" else "")
           + (f", {len(unfinished)} pending first-boot configuration" if unfinished else "")
           + (", container engine enabled" if containers else ""))
 

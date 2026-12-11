@@ -1,0 +1,108 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Initialize Qualcomm Sensor Core and verify its accelerometer with systemd."""
+
+import subprocess
+import sys
+import time
+
+
+SDSP = "hexagonrpcd-sdsp.service"
+PROXY = "iio-sensor-proxy.service"
+SERVICE_TIMEOUT = 15
+PROBE_TIMEOUT = 2
+POLKIT_TIMEOUT = 10
+SENSOR_CORE_TIMEOUT = 30
+ACCELEROMETER_TIMEOUT = 20
+
+POLKIT_PING = (
+    "gdbus", "call", "--system", "--dest", "org.freedesktop.PolicyKit1",
+    "--object-path", "/org/freedesktop/PolicyKit1/Authority",
+    "--method", "org.freedesktop.DBus.Peer.Ping",
+)
+ACCELEROMETER_QUERY = (
+    "gdbus", "call", "--system", "--dest", "net.hadess.SensorProxy",
+    "--object-path", "/net/hadess/SensorProxy",
+    "--method", "org.freedesktop.DBus.Properties.Get",
+    "net.hadess.SensorProxy", "HasAccelerometer",
+)
+
+
+class InitializationError(RuntimeError):
+    pass
+
+
+def run_command(arguments, timeout):
+    try:
+        return subprocess.run(arguments, capture_output=True, text=True,
+                              timeout=timeout, check=False)
+    except OSError as error:
+        raise InitializationError(f"cannot execute {arguments[0]}: {error}") from error
+
+
+def service(action, unit):
+    arguments = ("systemctl", "--no-ask-password", action, unit)
+    timeout = PROBE_TIMEOUT if action == "is-active" else SERVICE_TIMEOUT
+    try:
+        result = run_command(arguments, timeout)
+    except subprocess.TimeoutExpired as error:
+        raise InitializationError(
+            f"systemctl {action} {unit} exceeded {timeout} seconds"
+        ) from error
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise InitializationError(f"systemctl {action} {unit} failed: {detail}")
+
+
+def wait_for(description, arguments, budget, accepts=lambda output: True):
+    deadline = time.monotonic() + budget
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            result = run_command(arguments, min(PROBE_TIMEOUT, remaining))
+        except subprocess.TimeoutExpired:
+            result = None
+        if result is not None and result.returncode == 0 and accepts(result.stdout.strip()):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(1, remaining))
+    raise InitializationError(f"{description} did not become ready within {budget} seconds")
+
+
+def has_sensor_core(output):
+    return any(fields and fields[0] == "400"
+               for fields in (line.split() for line in output.splitlines()))
+
+
+def initialize():
+    # Do not order either managed service after this oneshot: their synchronous
+    # start/restart jobs must be allowed to finish while this helper is running.
+    service("start", SDSP)
+    service("is-active", SDSP)
+    wait_for("polkit", POLKIT_PING, POLKIT_TIMEOUT)
+    wait_for("QRTR Sensor Core service 400", ("qrtr-lookup",),
+             SENSOR_CORE_TIMEOUT, has_sensor_core)
+
+    # Sensor Core must be present before resetting the FastRPC filesystem server.
+    # Stop a proxy activated by udev before the reset so it can rediscover SSC.
+    service("stop", PROXY)
+    service("restart", SDSP)
+    service("is-active", SDSP)
+    time.sleep(3)
+    service("start", PROXY)
+    wait_for("accelerometer", ACCELEROMETER_QUERY, ACCELEROMETER_TIMEOUT,
+             lambda output: output == "(<true>,)")
+
+
+def main():
+    try:
+        initialize()
+    except InitializationError as error:
+        print(f"psyche-sensor-init: {error}", file=sys.stderr)
+        return 1
+    print("psyche-sensor-init: Sensor Core and accelerometer are ready")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

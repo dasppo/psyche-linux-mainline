@@ -115,8 +115,11 @@ def healthy_boot(config, root=Path("/")):
         raise ValueError("The running rootfs differs from the configured backing file")
 
     desktop = json.loads(read("etc/psyche-desktop-profile.json"))
+    systemd = (root / "run/systemd/system").is_dir()
     for service in ("sshd", "psyche-keyd", "psyche-charge-guard", desktop["service"]):
-        result = subprocess.run(["rc-service", service, "status"], capture_output=True, timeout=5)
+        command = (["systemctl", "is-active", "--quiet", f"{service}.service"] if systemd
+                   else ["rc-service", service, "status"])
+        result = subprocess.run(command, capture_output=True, timeout=5)
         if result.returncode:
             raise RuntimeError("A required desktop boot service is unavailable")
     user_id = pwd.getpwnam(config["desktop_user"]).pw_uid

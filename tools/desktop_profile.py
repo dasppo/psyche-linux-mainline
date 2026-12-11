@@ -93,6 +93,22 @@ PROFILES = {
         },
     },
 }
+# Debian's SDDM maintainer scripts allocate its account dynamically. Never copy
+# Alpine's numeric daemon IDs into a dpkg rootfs.
+FAMILY_PROFILES = {
+    "alpine": PROFILES,
+    "debian": {
+        "console": PROFILES["console"],
+        "kde": {
+            "label": "KDE Plasma", "session": "plasma.desktop",
+            "display_manager": "sddm", "service": "sddm",
+            "rootfs_size": "8192M",
+            "daemon_account": {"user": "sddm", "group": "sddm",
+                               "home": "/var/lib/sddm", "managed_by": "sddm"},
+        },
+    },
+    "arch": {"console": PROFILES["console"]},
+}
 PACKAGE_RE = re.compile(r"[a-z0-9][a-z0-9+_.-]*")
 SERVICE_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
 
@@ -102,65 +118,67 @@ def _lines(path):
             if line.strip() and not line.lstrip().startswith("#")]
 
 
-def validate(name):
-    if name not in PROFILES:
-        raise ValueError(f"unsupported desktop {name!r}; choose from {', '.join(PROFILES)}")
-    if name == "console":
-        return profile_data(name)
+def profile_directory(name, family="alpine"):
+    profile_data(name, family)
     directory = PROFILE_ROOT / name
-    packages = _lines(directory / "packages.txt")
-    services = _lines(directory / "services.txt")
-    if not packages or len(packages) != len(set(packages)):
-        raise ValueError(f"{name}: package list is empty or contains duplicates")
-    if not services or len(services) != len(set(services)):
-        raise ValueError(f"{name}: service list is empty or contains duplicates")
-    for package in packages:
-        if not PACKAGE_RE.fullmatch(package):
-            raise ValueError(f"{name}: invalid package name {package!r}")
-    for service in services:
-        if not SERVICE_RE.fullmatch(service):
-            raise ValueError(f"{name}: invalid service name {service!r}")
-    profile = profile_data(name)
-    if profile["service"] not in services:
+    return directory if family == "alpine" else directory / family
+
+
+def validate(name, family="alpine"):
+    profile = profile_data(name, family)
+    if name == "console":
+        return profile
+    directory = profile_directory(name, family)
+    package_list = _lines(directory / "packages.txt")
+    service_list = _lines(directory / "services.txt")
+    for kind, values, expression in (("package", package_list, PACKAGE_RE),
+                                      ("service", service_list, SERVICE_RE)):
+        if not values or len(values) != len(set(values)):
+            raise ValueError(f"{family}/{name}: {kind} list is empty or contains duplicates")
+        for value in values:
+            if not expression.fullmatch(value):
+                raise ValueError(f"{family}/{name}: invalid {kind} name {value!r}")
+    if profile["service"] not in service_list:
         raise ValueError(f"{name}: display manager service is missing from services.txt")
-    account = daemon_account(name)
-    if not account["user"] or not account["group"] or not account["primary_group"]:
+    account = daemon_account(name, family)
+    if not account["user"] or not account["group"]:
         raise ValueError(f"{name}: display manager account is incomplete")
     if not account["home"].startswith("/var/lib/"):
         raise ValueError(f"{name}: display manager home must be under /var/lib")
-    for field in ("uid", "gid", "primary_gid"):
-        if not isinstance(account[field], int) or not 0 < account[field] < 1000:
-            raise ValueError(f"{name}: invalid daemon account {field}")
+    if family == "alpine":
+        if not account["primary_group"]:
+            raise ValueError(f"{name}: display manager account is incomplete")
+        for field in ("uid", "gid", "primary_gid"):
+            if not isinstance(account[field], int) or not 0 < account[field] < 1000:
+                raise ValueError(f"{name}: invalid daemon account {field}")
     return profile
 
 
-def profile_data(name):
-    if name not in PROFILES:
-        raise ValueError(f"unsupported desktop {name!r}; choose from {', '.join(PROFILES)}")
-    return {"desktop": name, **PROFILES[name]}
+def profile_data(name, family="alpine"):
+    if family not in FAMILY_PROFILES:
+        raise ValueError(f"unsupported desktop family {family!r}")
+    profiles = FAMILY_PROFILES[family]
+    if name not in profiles:
+        raise ValueError(f"unsupported desktop {name!r} for {family}; "
+                         f"choose from {', '.join(profiles)}")
+    return {"desktop": name, **profiles[name]}
 
 
-def daemon_account(name):
-    if name not in PROFILES:
-        raise ValueError(f"unsupported desktop {name!r}; choose from {', '.join(PROFILES)}")
-    account = PROFILES[name]["daemon_account"]
+def daemon_account(name, family="alpine"):
+    account = profile_data(name, family)["daemon_account"]
     if account is None:
         raise ValueError(f"{name}: the console profile has no display manager account")
     return dict(account)
 
 
-def packages(name):
-    validate(name)
-    if name == "console":
-        return []
-    return _lines(PROFILE_ROOT / name / "packages.txt")
+def packages(name, family="alpine"):
+    validate(name, family)
+    return [] if name == "console" else _lines(profile_directory(name, family) / "packages.txt")
 
 
-def services(name):
-    validate(name)
-    if name == "console":
-        return []
-    return _lines(PROFILE_ROOT / name / "services.txt")
+def services(name, family="alpine"):
+    validate(name, family)
+    return [] if name == "console" else _lines(profile_directory(name, family) / "services.txt")
 
 
 def write_document(output, document):
@@ -172,9 +190,10 @@ def write_document(output, document):
         file.write(document)
 
 
-def manifest(name):
-    profile = validate(name)
+def manifest(name, family="alpine"):
+    profile = validate(name, family)
     return {
+        **({"family": family} if family != "alpine" else {}),
         "schema": 1,
         "desktop": name,
         "label": profile["label"],
@@ -182,9 +201,9 @@ def manifest(name):
         "display_manager": profile["display_manager"],
         "service": profile["service"],
         "rootfs_size": profile["rootfs_size"],
-        "daemon_account": daemon_account(name) if PROFILES[name]["daemon_account"] else None,
-        "packages": packages(name),
-        "services": services(name),
+        "daemon_account": daemon_account(name, family) if profile["daemon_account"] else None,
+        "packages": packages(name, family),
+        "services": services(name, family),
     }
 
 
@@ -193,37 +212,38 @@ def main():
     parser.add_argument("command", choices=("validate", "packages", "services", "property", "account", "manifest"))
     parser.add_argument("desktop", choices=tuple(PROFILES))
     parser.add_argument("argument", nargs="?")
+    parser.add_argument("--family", choices=tuple(FAMILY_PROFILES), default="alpine")
     args = parser.parse_args()
     try:
         if args.command == "validate":
             if args.argument is not None:
                 parser.error("validate takes only DESKTOP")
-            profile = validate(args.desktop)
+            profile = validate(args.desktop, args.family)
             print(f"[PASS] Desktop profile: {profile['label']} ({args.desktop})")
         elif args.command == "packages":
             if args.argument is not None:
                 parser.error("packages takes only DESKTOP")
-            print("\n".join(packages(args.desktop)))
+            print("\n".join(packages(args.desktop, args.family)))
         elif args.command == "services":
             if args.argument is not None:
                 parser.error("services takes only DESKTOP")
-            print("\n".join(services(args.desktop)))
+            print("\n".join(services(args.desktop, args.family)))
         elif args.command == "property":
             allowed = {"rootfs_size", "session", "display_manager", "service"}
             if args.argument not in allowed:
                 parser.error("property requires one of: rootfs_size, session, display_manager, service")
-            print(profile_data(args.desktop)[args.argument])
+            print(profile_data(args.desktop, args.family)[args.argument])
         elif args.command == "account":
             if args.argument is not None:
                 parser.error("account takes only DESKTOP")
-            print(json.dumps(daemon_account(args.desktop), sort_keys=True))
+            print(json.dumps(daemon_account(args.desktop, args.family), sort_keys=True))
         else:
             if not args.argument:
                 parser.error("manifest requires OUTPUT")
             output = Path(args.argument)
             output.parent.mkdir(parents=True, exist_ok=True)
             write_document(output,
-                           json.dumps(manifest(args.desktop), indent=2, sort_keys=True) + "\n")
+                           json.dumps(manifest(args.desktop, args.family), indent=2, sort_keys=True) + "\n")
             print(output)
     except (OSError, ValueError) as error:
         parser.exit(1, f"[FAIL] {error}\n")

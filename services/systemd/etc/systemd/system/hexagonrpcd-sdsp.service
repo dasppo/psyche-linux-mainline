@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Board-specific replacement for the packaged hexagonrpcd-sdsp unit.
+# Registry contents are provisioned separately and must be writable by fastrpc.
+# Keep sensors/persist itself writable: SSC creates temporary files there and
+# renames them into sensors/persist/registry. The legacy backend is optional.
+[Unit]
+Description=FastRPC filesystem server for Qualcomm SDSP on Xiaomi psyche
+ConditionPathExists=/dev/fastrpc-sdsp
+ConditionPathIsDirectory=|/usr/share/qcom/sm8250/xiaomi/psyche/sensors/persist/registry
+ConditionPathIsDirectory=|/usr/share/qcom/sm8250/xiaomi/psyche/sensors/registry
+
+[Service]
+ExecStart=/usr/bin/hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /usr/share/qcom/sm8250/xiaomi/psyche
+User=fastrpc
+Group=fastrpc
+UMask=0007
+Restart=always
+RestartSec=3
+TimeoutStartSec=15
+TimeoutStopSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/usr/share/qcom/sm8250/xiaomi/psyche/sensors/persist -/usr/share/qcom/sm8250/xiaomi/psyche/sensors/registry
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_QIPCRTR
+
+[Install]
+WantedBy=multi-user.target

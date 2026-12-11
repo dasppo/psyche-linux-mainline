@@ -4,9 +4,9 @@
 #
 # The kernel bundle, the board userspace in shared/ and the systemd units in
 # services/systemd are the same ones the Alpine image uses; what this script
-# replaces is the packaging model. It never runs a package's maintainer script,
-# because those are target-architecture binaries: packages are unpacked into the
-# image's dpkg database and the first-boot unit finishes them on the device.
+# replaces is the packaging model. KDE requires an already configured arm64 base
+# exported after native apt installation. Console profiles may additionally unpack
+# offline packages and configure those packages through their first-boot unit.
 set -euo pipefail
 umask 022
 # Ownership and modes in a rootfs image belong to the distribution, not to the
@@ -38,7 +38,7 @@ authorized_keys=${PSYCHE_AUTHORIZED_KEYS:?Set PSYCHE_AUTHORIZED_KEYS}
 pool=${PSYCHE_DEB_CACHE:-}
 index=${PSYCHE_DEB_INDEX:-}
 requested=${PSYCHE_DPKG_PACKAGES:-}
-img_size=${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" property "$desktop" rootfs_size)}
+img_size=${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" --family debian property "$desktop" rootfs_size)}
 containers=${PSYCHE_CONTAINERS:-0}
 root_password_hash=${PSYCHE_ROOT_PASSWORD_HASH:-}
 case $containers in
@@ -109,6 +109,8 @@ tar -xpf "$base" -C "$rootfs" --numeric-owner --delay-directory-restore \
 [[ -f "$rootfs/var/lib/dpkg/status" ]] || {
     printf '[FAIL] %s is not a dpkg rootfs: no var/lib/dpkg/status\n' "$base" >&2; exit 1; }
 
+python3 "$root/tools/rootfs_hardware.py" install "$hardware" "$rootfs"
+
 unpacked=0
 if [[ -n $requested ]]; then
     mapfile -t debs < <(python3 "$root/tools/deb_closure.py" \
@@ -116,6 +118,10 @@ if [[ -n $requested ]]; then
         --arch arm64 --plan "$work/deb-plan.json" \
         $(printf -- '--request %s ' $requested))
     if (( ${#debs[@]} )); then
+        if [[ $desktop != console ]]; then
+            printf '[FAIL] KDE needs a configured arm64 base; install requested packages with native apt before export\n' >&2
+            exit 1
+        fi
         # dpkg --unpack runs preinst, which is a target binary: it either cannot
         # chroot or cannot exec. Unpack the payload and the database entry
         # directly and leave the package unpacked, which is what the first-boot
@@ -205,6 +211,13 @@ if [[ $containers == 1 ]]; then
     install -D -m 0644 "$shared/etc/docker/daemon.json" "$rootfs/etc/docker/daemon.json"
     install -d -m 0710 "$rootfs/var/lib/docker"
     SYSTEMCTL_SKIP_SYSV=1 systemctl --root="$rootfs" enable docker.service
+fi
+
+# Settings/account installation runs even when no new deb was unpacked: native
+# apt bases already contain configured KDE packages and their system accounts.
+python3 "$root/tools/install_dpkg_desktop.py" "$rootfs" --desktop "$desktop"
+if [[ $desktop == kde ]]; then
+    python3 "$root/tools/install_dpkg_desktop.py" "$rootfs" --desktop kde --check
 fi
 
 # The base tarball already carries the distribution's owners and modes; only the

@@ -6,6 +6,8 @@ import os
 import shutil
 from pathlib import Path, PurePosixPath
 
+from install_dpkg_desktop import rootfs_path
+
 
 SENSOR_ROOT = 'usr/share/qcom/sm8250/xiaomi/psyche'
 SENSOR_SUBDIR = f'{SENSOR_ROOT}/sensors'
@@ -79,21 +81,41 @@ def install(source, dest):
     if not dest.is_dir() or dest.is_symlink():
         raise ValueError('Expected a rootfs staging directory')
     dest = dest.resolve()
+
+    def readlink(path):
+        candidate = dest / path.lstrip('/')
+        return candidate.readlink().as_posix() if candidate.is_symlink() else None
+
     for entry in entries:
         rel = entry.relative_to(source)
-        target = dest / rel
-        if not target.parent.resolve().is_relative_to(dest):
-            raise ValueError(f'Unsafe rootfs destination: {rel}')
-        if target.is_symlink():
-            if not entry.is_file() or str(rel) not in SENSOR_PROGRAMS:
-                raise ValueError(f'Unsafe rootfs destination: {rel}')
-            # A package may install a SONAME symlink. Never follow it when overriding the payload.
-            target.unlink()
-        if entry.is_dir():
-            target.mkdir(exist_ok=True)
-        else:
-            shutil.copyfile(entry, target)
-            target.chmod(0o755 if str(rel) in SENSOR_PROGRAMS else 0o644)
+        try:
+            parent = dest / rootfs_path('/' + rel.parent.as_posix(), readlink).lstrip('/')
+            target = parent / rel.name
+            if entry.is_dir():
+                # Resolve absolute as well as relative directory links inside
+                # the image root, never against the builder's filesystem.
+                if target.is_symlink():
+                    target = dest / rootfs_path('/' + rel.as_posix(), readlink).lstrip('/')
+                    if not target.is_dir():
+                        raise ValueError('Missing linked rootfs directory')
+                target.mkdir(exist_ok=True)
+            else:
+                if target.is_symlink():
+                    if str(rel) not in SENSOR_PROGRAMS:
+                        raise ValueError('Unexpected rootfs file link')
+                    # Replace a package SONAME link rather than its target.
+                    target.unlink()
+                # A configured base may already assign writable sensor state to
+                # its service account. Refresh bytes without resetting that mode
+                # or ownership; new payload files still use the safe defaults.
+                writable_state = any(rel.is_relative_to(PurePosixPath(tree)) for tree in (
+                    f'{SENSOR_SUBDIR}/persist', 'mnt/vendor/persist/sensors'))
+                mode = (target.stat().st_mode & 0o777 if writable_state and target.is_file()
+                        else 0o755 if str(rel) in SENSOR_PROGRAMS else 0o644)
+                shutil.copyfile(entry, target)
+                target.chmod(mode)
+        except ValueError as exc:
+            raise ValueError(f'Unsafe rootfs destination: {rel}') from exc
 
 
 def main():

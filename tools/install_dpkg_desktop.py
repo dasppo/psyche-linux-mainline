@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Install Debian KDE settings into an already configured arm64 rootfs.
+
+This tool never executes target binaries or package maintainer scripts. Supply
+PSYCHE_DESKTOP_USER/UID/GID and optional PSYCHE_DESKTOP_PASSWORD_HASH through the
+environment; absent password hashes lock the corresponding account. Root uses
+PSYCHE_ROOT_PASSWORD_HASH. Run under the assembler's fakeroot session to preserve
+numeric ownership.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import stat
+import struct
+import sys
+import time
+from pathlib import Path, PurePosixPath
+
+import desktop_profile
+from deb_closure import parse_index
+from verify_kernel_bundle import require
+
+
+ROOT = Path(__file__).resolve().parents[1]
+KDE = desktop_profile.PROFILE_ROOT / "kde"
+GROUPS = ("video", "render", "input", "audio")
+USER_UNITS = ("pipewire.service", "pipewire-pulse.service", "wireplumber.service")
+LOCKED = ("!", "!!", "*")
+
+
+def password_field(value):
+    if not value:
+        return "!"
+    require(re.fullmatch(r"\$[A-Za-z0-9][A-Za-z0-9./$=,+_-]*", value) is not None,
+            "Password input must be a crypt hash without whitespace or account delimiters")
+    return value
+
+
+def desktop_account(environ=None):
+    environ = os.environ if environ is None else environ
+    user = environ.get("PSYCHE_DESKTOP_USER", "psyche")
+    require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user) is not None and
+            user not in ("root", "sddm", "nobody"), "Invalid regular desktop user name")
+    uid = int(environ.get("PSYCHE_DESKTOP_UID", "1000"))
+    gid = int(environ.get("PSYCHE_DESKTOP_GID", "1000"))
+    require(1000 <= uid < 60000 and 1000 <= gid < 60000,
+            "Desktop UID and GID must be regular account IDs (1000..59999)")
+    return {"user": user, "uid": uid, "gid": gid, "home": f"/home/{user}",
+            "password": password_field(environ.get("PSYCHE_DESKTOP_PASSWORD_HASH", ""))}
+
+
+def account_records(text, fields):
+    result = {}
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        row = line.split(":")
+        require(len(row) == fields and row[0] not in result,
+                "Malformed or duplicate account record")
+        result[row[0]] = row
+    return result
+
+
+def configured_package_errors(text):
+    """Require configured native packages, including completed trigger state."""
+    records = parse_index(text)
+    errors = []
+    for name, entries in records.items():
+        if len(entries) != len({entry.get("Architecture", "") for entry in entries}):
+            errors.append(f"duplicate dpkg records: {name}")
+        for entry in entries:
+            state = entry.get("Status", "")
+            if state.endswith((" config-files", " not-installed")):
+                continue
+            if state != "install ok installed":
+                errors.append(f"package not configured: {name} ({state})")
+            if entry.get("Architecture") not in ("arm64", "all"):
+                errors.append(f"non-arm64 package: {name}")
+            if entry.get("Triggers-Pending") or entry.get("Triggers-Awaited"):
+                errors.append(f"package triggers unfinished: {name}")
+    for name in desktop_profile.packages("kde", "debian"):
+        if not any(entry.get("Status") == "install ok installed" and
+                   entry.get("Architecture") in ("arm64", "all")
+                   for entry in records.get(name, [])):
+            errors.append(f"required Debian KDE package missing or unconfigured: {name}")
+    return errors
+
+
+def rootfs_path(path, readlink):
+    """Resolve both parent and final symlinks using chroot path semantics."""
+    require(path.startswith("/"), "Rootfs paths must be absolute")
+    pending = list(PurePosixPath(path).parts)
+    parts = []
+    followed = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("/", ".", ""):
+            continue
+        if part == "..":
+            require(bool(parts), "Rootfs path escapes its root")
+            parts.pop()
+            continue
+        candidate = "/" + "/".join((*parts, part))
+        target = readlink(candidate)
+        if target is None:
+            parts.append(part)
+        else:
+            followed += 1
+            require(followed <= 40, "Rootfs symlink loop")
+            if target.startswith("/"):
+                parts = []
+            pending = list(PurePosixPath(target).parts) + pending
+    return "/" + "/".join(parts)
+
+
+class RootTree:
+    """Read and write a staged rootfs without following links on the host."""
+    def __init__(self, root):
+        self.root = Path(root).resolve(strict=True)
+
+    def path(self, path):
+        def readlink(candidate):
+            file = self.root / candidate.lstrip("/")
+            return file.readlink().as_posix() if file.is_symlink() else None
+        return self.root / rootfs_path(path, readlink).lstrip("/")
+
+    def read(self, path):
+        file = self.path(path)
+        return file.read_bytes() if file.is_file() else None
+
+    def stat(self, path):
+        file = self.path(path)
+        if not file.exists():
+            return None
+        data = file.stat()
+        return stat.S_IMODE(data.st_mode), data.st_uid, data.st_gid
+
+    def link(self, path):
+        # Resolve the parent only, so the final symlink remains observable.
+        file = self.path(str(PurePosixPath(path).parent)) / PurePosixPath(path).name
+        return file.readlink().as_posix() if file.is_symlink() else None
+
+    def children(self, path):
+        file = self.path(path)
+        metadata = file.stat()
+        if stat.S_ISDIR(metadata.st_mode):
+            return tuple(sorted(entry.name for entry in file.iterdir()))
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1,
+                f"Sensor audit refuses special files or hardlinked regular files: {path}")
+        return None
+
+    def write(self, path, data, mode=0o644, owner=(0, 0)):
+        parent = self.path(str(PurePosixPath(path).parent))
+        parent.mkdir(parents=True, exist_ok=True)
+        file = parent / PurePosixPath(path).name
+        require(not file.is_symlink(), f"Refusing to replace a rootfs symlink: {path}")
+        file.write_bytes(data.encode() if isinstance(data, str) else data)
+        os.chmod(file, mode)
+        os.chown(file, *owner)
+
+    def directory(self, path, mode, owner):
+        file = self.path(path)
+        file.mkdir(parents=True, exist_ok=True)
+        os.chmod(file, mode)
+        os.chown(file, *owner)
+
+    def symlink(self, path, target):
+        parent = self.path(str(PurePosixPath(path).parent))
+        parent.mkdir(parents=True, exist_ok=True)
+        file = parent / PurePosixPath(path).name
+        if file.is_symlink():
+            file.unlink()
+        else:
+            require(not file.exists(), f"Refusing to replace a regular rootfs file: {path}")
+        file.symlink_to(target)
+        os.lchown(file, 0, 0)
+
+
+def text(read, path):
+    data = read(path)
+    require(data is not None, f"Missing Debian KDE file: {path}")
+    return data.decode("utf-8", "strict")
+
+
+def active_lines(value):
+    return "\n".join(line for line in value.splitlines()
+                     if line.strip() and not line.lstrip().startswith("#"))
+
+
+
+SENSOR_HELPER = "/usr/local/sbin/psyche-sensor-init"
+SENSOR_UNITS = ("hexagonrpcd-sdsp.service", "psyche-sensor-init.service")
+SENSOR_ROOT = "/usr/share/qcom/sm8250/xiaomi/psyche/sensors"
+SENSOR_STATE = (SENSOR_ROOT + "/persist", SENSOR_ROOT + "/registry")
+SENSOR_LIBRARIES = ("/usr/lib/libhexagonrpc.so.0.5", "/usr/lib/libssc.so.2")
+LIBRARY_DIRS = ("/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu",
+                "/lib", "/usr/lib", "/usr/local/lib/aarch64-linux-gnu", "/usr/local/lib")
+RUNPATH_DIRS = LIBRARY_DIRS + ("/lib/aarch64-linux-gnu/systemd",
+    "/usr/lib/aarch64-linux-gnu/systemd", "/lib/systemd", "/usr/lib/systemd")
+UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system",
+             "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
+
+
+def sensor_documents():
+    documents = {SENSOR_HELPER: (ROOT / "shared/rootfs" / SENSOR_HELPER.lstrip("/")).read_text()}
+    for unit in SENSOR_UNITS:
+        path = "/etc/systemd/system/" + unit
+        documents[path] = (ROOT / "services/systemd" / path.lstrip("/")).read_text()
+    documents["/etc/udev/rules.d/00-psyche-fastrpc.rules"] = (
+        '# SPDX-License-Identifier: GPL-3.0-only\n'
+        'KERNEL=="fastrpc-*", GROUP:="fastrpc", MODE:="0660"\n')
+    require(all("SPDX-License-Identifier: GPL-3.0-only" in value
+                for value in documents.values()), "Sensor assets must retain their GPL notices")
+    return documents
+
+
+def check_sensor_udev(read, stat_info, children, link_target):
+    """Reject final permission assignments preceding the installed final rule.
+
+    Select effective basenames before sorting; do not interpret match conditions.
+    External RUN programs and later manual permission changes need live checks.
+    """
+    own_name = "00-psyche-fastrpc.rules"
+    directories = ("/etc/udev/rules.d", "/run/udev/rules.d",
+                   "/usr/local/lib/udev/rules.d", "/usr/lib/udev/rules.d",
+                   "/lib/udev/rules.d")
+    effective = {own_name: directories[0] + "/" + own_name}
+    for directory in directories:
+        if stat_info(directory) is None:
+            continue
+        entries = children(directory)
+        require(entries is not None, f"udev rules path is not a directory: {directory}")
+        for name in entries:
+            if name.endswith(".rules"):
+                require(re.fullmatch(r"[A-Za-z0-9_.+-]+", name) is not None,
+                        f"Unsupported udev rule basename: {directory}/{name}")
+                effective.setdefault(name, directory + "/" + name)
+    for name in sorted(effective):
+        if name >= own_name:
+            break
+        path = effective[name]
+        if rootfs_path(path, link_target) == "/dev/null":
+            continue
+        require(stat_info(path) is not None and children(path) is None,
+                f"Effective udev rule must be regular or a /dev/null mask: {path}")
+        document = text(read, path).replace("\\\r\n", " ").replace("\\\n", " ")
+        for number, line in enumerate(document.splitlines(), 1):
+            if not line.lstrip().startswith("#"):
+                require(re.search(r"\b(?:GROUP|MODE)\s*:=", line) is None,
+                        f"Earlier udev final permission assignment blocks fastrpc: {path}:{number}")
+
+
+def sensor_owner(passwd, groups):
+    require("fastrpc" in passwd and "fastrpc" in groups,
+            "Configured sensor packages must create the fastrpc user and group")
+    user, group = passwd["fastrpc"], groups["fastrpc"]
+    uid, gid = int(user[2]), int(group[2])
+    require(0 < uid < 2**32 - 1 and 0 < gid < 2**32 - 1 and int(user[3]) == gid,
+            "fastrpc must have matching non-root numeric user/group IDs")
+    require(all(name == "fastrpc" or int(row[2]) != uid for name, row in passwd.items()) and
+            all(name == "fastrpc" or int(row[2]) != gid for name, row in groups.items()),
+            "fastrpc numeric IDs must not alias another account")
+    return uid, gid
+
+
+def sensor_access(metadata, owner, permission):
+    mode, uid, gid = metadata
+    shift = 6 if uid == owner[0] else 3 if gid == owner[1] else 0
+    return (mode >> shift) & permission == permission
+
+
+def elf_requirements(data, path):
+    """Read an ELF64 AArch64 dynamic closure without running target code."""
+    require(data is not None and len(data) >= 64, f"Missing/truncated sensor ELF: {path}")
+    header = struct.unpack_from("<16sHHIQQQIHHHHHH", data)
+    require(header[0][:7] == b"\x7fELF\x02\x01\x01" and header[1] in (2, 3) and
+            header[2] == 183 and header[3] == 1 and header[8] == 64 and
+            header[9] == 56 and 0 < header[10] < 4096,
+            f"Sensor runtime must be native ELF64 little-endian AArch64: {path}")
+    phoff, phnum = header[5], header[10]
+    require(phoff + phnum * 56 <= len(data), f"Truncated ELF program headers: {path}")
+    loads, dynamic, interpreters = [], [], []
+    for index in range(phnum):
+        kind, flags, offset, address, physical, size, memory, alignment = struct.unpack_from(
+            "<IIQQQQQQ", data, phoff + index * 56)
+        require(offset + size <= len(data) and memory >= size,
+                f"ELF segment outside file: {path}")
+        if kind == 1:
+            loads.append((address, offset, size))
+        elif kind == 2:
+            dynamic.append(data[offset:offset + size])
+        elif kind == 3:
+            raw = data[offset:offset + size]
+            require(raw.endswith(b"\0") and b"\0" not in raw[:-1],
+                    f"Malformed ELF interpreter: {path}")
+            interpreters.append(raw[:-1].decode("ascii", "strict"))
+    require(len(dynamic) <= 1 and len(interpreters) <= 1,
+            f"Ambiguous ELF dynamic/interpreter segments: {path}")
+    interpreter = interpreters[0] if interpreters else None
+    require(interpreter in (None, "/lib/ld-linux-aarch64.so.1"),
+            f"Unsupported sensor ELF interpreter: {path}: {interpreter}")
+    tags = []
+    if dynamic:
+        require(len(dynamic[0]) % 16 == 0, f"Malformed ELF dynamic table: {path}")
+        terminated = False
+        for offset in range(0, len(dynamic[0]), 16):
+            tag, value = struct.unpack_from("<qQ", dynamic[0], offset)
+            if tag == 0:
+                terminated = True
+                break
+            tags.append((tag, value))
+        require(terminated, f"Unterminated ELF dynamic table: {path}")
+    strings = [(tag, value) for tag, value in tags if tag in (1, 15, 29)]
+    require(not any(tag in (0x7ffffffd, 0x7fffffff) for tag, value in tags),
+            f"ELF auxiliary/filter libraries are outside the offline sensor contract: {path}")
+    require(not any(tag == 0x6ffffffb and value & 0x800 for tag, value in tags),
+            f"ELF NODEFLIB is outside the sensor search contract: {path}")
+    if not strings:
+        return interpreter, (), ()
+    addresses = [value for tag, value in tags if tag == 5]
+    lengths = [value for tag, value in tags if tag == 10]
+    require(len(addresses) == len(lengths) == 1 and lengths[0] > 0,
+            f"Missing ELF string table: {path}")
+    tables = [data[offset + addresses[0] - address:offset + addresses[0] - address + lengths[0]]
+              for address, offset, size in loads
+              if address <= addresses[0] and addresses[0] + lengths[0] <= address + size]
+    require(len(tables) == 1, f"ELF string table is outside a unique load segment: {path}")
+    needed, runpath = [], []
+    for tag, offset in strings:
+        table = tables[0]
+        require(offset < len(table) and b"\0" in table[offset:],
+                f"Invalid ELF dynamic string: {path}")
+        value = table[offset:table.index(b"\0", offset)].decode("ascii", "strict")
+        if tag == 15:
+            require(not value, f"ELF RPATH is outside the sensor contract: {path}")
+        elif tag == 29:
+            directories = value.split(":") if value else []
+            require(all(directory in RUNPATH_DIRS for directory in directories),
+                    f"Unsupported absolute sensor RUNPATH: {path}: {value}")
+            runpath.extend(directories)
+        else:
+            require(value and "/" not in value and "musl" not in value and
+                    re.fullmatch(r"[A-Za-z0-9_.+-]+", value),
+                    f"Unsupported sensor DT_NEEDED: {path}: {value}")
+            needed.append(value)
+    return interpreter, tuple(needed), tuple(runpath)
+
+
+def sensor_service_program(read, stat_info, children, link_target, unit, override=None):
+    """Resolve main unit and lexically ordered drop-ins before inspecting ExecStart."""
+    main_path = None
+    if override is not None:
+        main_path = UNIT_DIRS[0] + "/" + unit
+        value = override
+    else:
+        for directory in UNIT_DIRS:
+            candidate = directory + "/" + unit
+            if link_target(candidate) is not None or stat_info(candidate) is not None:
+                main_path, value = candidate, read(candidate)
+                break
+        require(main_path is not None and value is not None,
+                f"Missing or masked sensor prerequisite service: {unit}")
+        value = value.decode("utf-8", "strict")
+    canonical = PurePosixPath(rootfs_path(main_path, link_target)).name if override is None else unit
+    scopes = ["service.d"]
+    for name in dict.fromkeys((unit, canonical)):
+        require(name.endswith(".service"), f"Unsupported sensor unit alias: {unit}: {name}")
+        stem = name[:-8]
+        for index, char in enumerate(stem):
+            if char == "-":
+                scope = stem[:index + 1] + ".service.d"
+                if scope not in scopes:
+                    scopes.append(scope)
+        scope = name + ".d"
+        if scope not in scopes:
+            scopes.append(scope)
+    dropins = {}
+    for scope in scopes:
+        for directory in reversed(UNIT_DIRS):
+            folder = directory + "/" + scope
+            if stat_info(folder) is None:
+                continue
+            entries = children(folder)
+            require(entries is not None, f"Service drop-in path is not a directory: {folder}")
+            for name in entries:
+                if name.endswith(".conf"):
+                    require(re.fullmatch(r"[A-Za-z0-9_.+-]+", name),
+                            f"Unsafe service drop-in name: {folder}/{name}")
+                    dropins[name] = folder + "/" + name
+    documents = [(value, False)]
+    for name in sorted(dropins):
+        if rootfs_path(dropins[name], link_target) != "/dev/null":
+            documents.append((text(read, dropins[name]), True))
+    fields, commands, writable = {}, [], []
+    public_dropin_fields = {"ExecStart", "User", "Group", "ProtectSystem", "ReadWritePaths"}
+    unmodelled = {
+        "EnvironmentFile", "PassEnvironment", "ExecSearchPath", "PAMName",
+        "RootDirectory", "RootImage", "RootDirectoryStartOnly", "RootEphemeral",
+        "RootImageOptions", "MountImages", "ExtensionImages", "ExtensionDirectories",
+        "BindPaths", "BindReadOnlyPaths", "TemporaryFileSystem", "InaccessiblePaths",
+        "NoExecPaths", "ExecPaths", "ReadOnlyPaths", "PrivateUsers", "NetworkNamespacePath",
+        "JoinsNamespaceOf", "SupplementaryGroups", "ExecStartPre", "ExecStartPost",
+        "ExecCondition", "ExecStop", "ExecStopPost",
+    }
+    for document, is_dropin in documents:
+        section = ""
+        for line in document.replace("\\\n", " ").splitlines():
+            line = line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+                continue
+            require("=" in line, f"Unparseable sensor unit directive: {unit}: {line}")
+            key, value = (item.strip() for item in line.split("=", 1))
+            if is_dropin:
+                require((section == "Unit" and key in ("Description", "Documentation")) or
+                        (unit in SENSOR_UNITS and section == "Service" and key in public_dropin_fields),
+                        f"Unmodelled sensor service drop-in directive: {unit}: {section}.{key}")
+            if section == "Unit" and key not in ("Description", "Documentation", "SourcePath"):
+                require("\\" not in value and "psyche-sensor-init.service" not in shlex.split(value),
+                        f"Unsupported or circular sensor prerequisite dependency: {unit}: {key}")
+            if section != "Service":
+                continue
+            require(key not in unmodelled or not value,
+                    f"Unmodelled sensor service runtime directive: {unit}: {key}")
+            if key == "DynamicUser":
+                require(value.lower() in ("", "no", "false", "0", "off"),
+                        f"Sensor runtime requires stable configured user IDs: {unit}")
+            if key == "ReadWritePaths":
+                if value:
+                    writable.extend(shlex.split(value))
+                else:
+                    writable.clear()
+            if key == "ExecStart":
+                if value:
+                    commands.append(value)
+                else:
+                    commands.clear()
+            if key == "Environment":
+                require(not any(item.split("=", 1)[0].startswith(("LD_", "PYTHON")) or
+                                item.split("=", 1)[0] in
+                                ("PATH", "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH")
+                                for item in shlex.split(value)),
+                        f"Sensor loader/command environment is outside the offline contract: {unit}")
+            fields[key] = value
+    require(len(commands) == 1, f"Sensor service needs exactly one effective ExecStart: {unit}")
+    arguments = shlex.split(commands[0])
+    require(arguments and arguments[0].startswith("/") and
+            not any(char in arguments[0] for char in ("$", "%")),
+            f"Sensor ExecStart needs an absolute literal executable: {unit}")
+    if unit == SENSOR_UNITS[0]:
+        require(arguments == ["/usr/bin/hexagonrpcd", "-f", "/dev/fastrpc-sdsp", "-d", "sdsp",
+                              "-s", "-R", "/usr/share/qcom/sm8250/xiaomi/psyche"] and
+                fields.get("User") == fields.get("Group") == "fastrpc",
+                "SDSP service must use the public device/domain arguments and fastrpc account")
+        require(fields.get("ProtectSystem") == "strict" and len(writable) == 2 and
+                set(writable) == {"-" + path for path in SENSOR_STATE},
+                "SDSP must retain strict filesystem protection and its two writable sensor subtrees")
+        require(fields.get("Type", "simple") == "simple" and
+                fields.get("RemainAfterExit", "no").lower() in ("no", "false", "0", "off") and
+                fields.get("UMask", "0007") in ("0007", "007", "07", "7"),
+                "SDSP must retain its simple service type and group-writable UMask")
+    elif unit == SENSOR_UNITS[1]:
+        require(arguments == [SENSOR_HELPER] and fields.get("Type") == "oneshot" and
+                fields.get("User", "root") in ("", "root", "0") and
+                fields.get("Group", "root") in ("", "root", "0"),
+                "Sensor initializer must run the public helper as a root oneshot")
+    return arguments[0]
+
+
+def sensor_python_extensions(read, stat_info, link_target, children, runtime_parents, owner):
+    target = link_target("/usr/bin/python3")
+    require(target is not None and re.fullmatch(r"python3\.[0-9]+", PurePosixPath(target).name),
+            "Configured Python 3 must link to its versioned native interpreter")
+    version = PurePosixPath(target).name
+    program = "/usr/bin/" + version
+    runtime_parents("/usr/bin/python3")
+    runtime_parents(program)
+    require(read("/usr/bin/python3") == read(program) and read(program) is not None,
+            "Python launcher does not resolve to its versioned native interpreter")
+    stdlib = "/usr/lib/" + version
+    modules = (
+        "os.py", "stat.py", "posixpath.py", "genericpath.py", "abc.py", "io.py",
+        "_collections_abc.py", "_weakrefset.py", "_sitebuiltins.py", "site.py",
+        "subprocess.py", "selectors.py", "signal.py", "threading.py", "locale.py",
+        "contextlib.py", "types.py", "warnings.py", "functools.py", "operator.py",
+        "reprlib.py", "enum.py", "copyreg.py", "weakref.py", "keyword.py", "codecs.py",
+        "encodings/__init__.py", "encodings/aliases.py", "encodings/utf_8.py",
+        "collections/__init__.py", "collections/abc.py", "re/__init__.py",
+        "re/_compiler.py", "re/_parser.py", "re/_constants.py", "re/_casefix.py")
+    for module in modules:
+        path = stdlib + "/" + module
+        runtime_parents(path)
+        metadata = stat_info(path)
+        require(metadata is not None and children(path) is None and read(path) is not None and
+                sensor_access(metadata, owner, 4), f"Missing/unreadable Python sensor module: {path}")
+    folder = stdlib + "/lib-dynload"
+    runtime_parents(folder + "/probe")
+    entries = children(folder)
+    require(entries is not None, f"Missing Python native module directory: {folder}")
+    suffix = ".cpython-" + version.removeprefix("python").replace(".", "") + "-aarch64-linux-gnu.so"
+    extensions = []
+    for module in ("_posixsubprocess", "fcntl", "select", "math"):
+        name = module + suffix
+        require(name in entries, f"Missing Python native sensor module: {folder}/{name}")
+        extensions.append(folder + "/" + name)
+    return program, tuple(extensions)
+
+
+def check_sensor_base(read, stat_info, children, link_target, passwd, groups):
+    """Check static runtime inputs, not symbol versions, dlopen or live readiness.
+
+    Only the explicit library directories below are supported; ld.so.cache-only
+    paths, symbol resolution and external permission changes need live checks.
+    """
+    require(children is not None and link_target is not None,
+            "Sensor audit requires directory/type and root-relative symlink callbacks")
+    check_sensor_udev(read, stat_info, children, link_target)
+    owner = sensor_owner(passwd, groups)
+    traversable = set()
+
+    def runtime_parents(path):
+        def readlink(candidate):
+            parent = str(PurePosixPath(candidate).parent)
+            if parent not in traversable:
+                metadata = stat_info(parent)
+                require(metadata is not None and children(parent) is not None and
+                        sensor_access(metadata, owner, 1),
+                        f"Sensor runtime directory is not traversable by fastrpc: {parent} (for {path})")
+                traversable.add(parent)
+            return link_target(candidate)
+        rootfs_path(path, readlink)
+
+    assets = sensor_documents()
+    programs = {"/usr/bin/python3", "/usr/bin/systemctl", "/usr/bin/gdbus", "/usr/bin/qrtr-lookup"}
+    for unit in ("iio-sensor-proxy.service", "polkit.service", "qrtr-ns.service", "dbus.service",
+                 *SENSOR_UNITS):
+        override = assets.get("/etc/systemd/system/" + unit)
+        program = sensor_service_program(read, stat_info, children, link_target, unit, override)
+        if program != SENSOR_HELPER:
+            programs.add(program)
+    python, extensions = sensor_python_extensions(
+        read, stat_info, link_target, children, runtime_parents, owner)
+    programs.add(python)
+    overlays = {}
+    for path in SENSOR_LIBRARIES:
+        runtime_parents(path)
+        data = read(path)
+        require(data is not None, f"Missing external sensor runtime library: {path}")
+        overlays["libhexagonrpc" if "libhexagonrpc" in path else "libssc"] = data
+    pending = list(programs) + list(SENSOR_LIBRARIES) + list(extensions) + ["/lib/ld-linux-aarch64.so.1"]
+    for directory in LIBRARY_DIRS:
+        for name in ("libhexagonrpc.so", "libhexagonrpc.so.0", "libhexagonrpc.so.0.5",
+                     "libssc.so", "libssc.so.2"):
+            candidate = directory + "/" + name
+            if stat_info(candidate) is not None:
+                pending.append(candidate)
+    seen = set()
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        runtime_parents(path)
+        metadata = stat_info(path)
+        require(metadata is not None and children(path) is None and
+                sensor_access(metadata, owner, 5 if path in programs or path == "/lib/ld-linux-aarch64.so.1" else 4),
+                f"Missing or inaccessible native sensor runtime: {path}")
+        data = read(path)
+        basename = PurePosixPath(path).name
+        for prefix, expected in overlays.items():
+            if basename.startswith(prefix + ".so"):
+                require(data == expected, f"Sensor library candidates disagree with the external overlay: {path}")
+        interpreter, needed, runpath = elf_requirements(data, path)
+        if path in programs:
+            require(interpreter == "/lib/ld-linux-aarch64.so.1",
+                    f"Sensor executable must use the native glibc interpreter: {path}")
+        if interpreter:
+            pending.append(interpreter)
+        for name in needed:
+            candidates = [directory + "/" + name for directory in (*runpath, *LIBRARY_DIRS)
+                          if stat_info(directory + "/" + name) is not None]
+            require(candidates, f"Unresolved native sensor dependency: {path}: {name}")
+            pending.extend(candidates)
+
+
+def sensor_state_entries(stat_info, link_target, children, owner):
+    """Plan every writable state inode before the installer performs any write."""
+    require(children is not None, "Sensor state audit requires directory/type inspection")
+    parent = PurePosixPath(SENSOR_ROOT)
+    while True:
+        path = str(parent)
+        metadata = stat_info(path)
+        require(link_target(path) is None and metadata is not None and children(path) is not None and
+                sensor_access(metadata, owner, 1),
+                f"Sensor state ancestor must be a traversable nonsymlink directory: {path}")
+        if path == "/":
+            break
+        parent = parent.parent
+    require(stat_info(SENSOR_STATE[0]) is not None, "Sensor persist state is missing")
+    pending = []
+    for root in SENSOR_STATE:
+        if stat_info(root) is not None or link_target(root) is not None:
+            require(link_target(root) is None and children(root) is not None,
+                    f"Sensor state root must be a nonsymlink directory: {root}")
+            pending.append(root)
+    legacy = SENSOR_STATE[0] + "/registry"
+    require((link_target(legacy) is None and stat_info(legacy) is not None and children(legacy) is not None) or
+            (link_target(SENSOR_STATE[1]) is None and stat_info(SENSOR_STATE[1]) is not None and
+             children(SENSOR_STATE[1]) is not None), "Sensor registry directory is missing")
+    entries = []
+    while pending:
+        path = pending.pop()
+        require(link_target(path) is None, f"Sensor state must not contain symlinks: {path}")
+        metadata = stat_info(path)
+        require(metadata is not None, f"Sensor state disappeared during preflight: {path}")
+        names = children(path)
+        entries.append((path, metadata[0] | (0o700 if names is not None else 0o600)))
+        if names is not None:
+            for name in names:
+                require(name not in (".", "..") and re.fullmatch(r"[A-Za-z0-9_.+@=-]+", name),
+                        f"Unsafe sensor state name: {path}/{name}")
+                pending.append(path + "/" + name)
+    return tuple(entries)
+
+
+def audit_sensor_state(stat_info, link_target, children, owner):
+    for path, mode in sensor_state_entries(stat_info, link_target, children, owner):
+        require(stat_info(path) == (mode, *owner),
+                f"Sensor state must preserve modes and be writable by fastrpc: {path}")
+
+
+def check_base(read, stat_info, children=None, link_target=None):
+    release = dict(line.split("=", 1) for line in text(read, "/etc/os-release").splitlines()
+                   if "=" in line and not line.lstrip().startswith("#"))
+    require(release.get("ID", "").strip("\"'") == "debian" and
+            release.get("VERSION_CODENAME", "").strip("\"'") == "trixie",
+            "Debian KDE requires a Debian Trixie base")
+    errors = configured_package_errors(text(read, "/var/lib/dpkg/status"))
+    require(not errors, "Debian KDE needs a fully configured arm64 base: " + "; ".join(errors))
+    session = text(read, "/usr/share/wayland-sessions/plasma.desktop")
+    require(re.search(r"^Exec=.*(?:^|[ /])startplasma-wayland(?:\s|$)", session, re.M),
+            "Debian Plasma session does not start startplasma-wayland")
+    for path in ("/usr/bin/startplasma-wayland", "/usr/bin/kwin_wayland", "/usr/bin/sddm"):
+        metadata = stat_info(path)
+        require(metadata is not None and metadata[0] & 0o111, f"Missing desktop executable: {path}")
+    require("X-KDE-Wayland-VirtualKeyboard=true" in
+            text(read, "/usr/share/applications/com.github.maliit.keyboard.desktop"),
+            "Maliit Wayland keyboard desktop entry is missing")
+    require("pam_systemd.so" in active_lines(text(read, "/etc/pam.d/common-session")),
+            "PAM common-session does not create logind sessions")
+    for path in ("/etc/pam.d/sddm", "/etc/pam.d/sddm-autologin"):
+        require(re.search(r"^\s*@include\s+common-session\s*$", active_lines(text(read, path)), re.M),
+                f"SDDM PAM does not include common-session: {path}")
+    require(stat_info("/usr/lib/aarch64-linux-gnu/security/pam_systemd.so") is not None,
+            "pam_systemd module is missing")
+    for path in ("/usr/lib/systemd/system/sddm.service",
+                 "/usr/lib/systemd/system/systemd-logind.service",
+                 "/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0",
+                 "/usr/lib/aarch64-linux-gnu/libgbm.so.1",
+                 "/usr/lib/aarch64-linux-gnu/libinput.so.10"):
+        require(stat_info(path) is not None, f"Missing desktop runtime: {path}")
+    passwd = account_records(text(read, "/etc/passwd"), 7)
+    groups = account_records(text(read, "/etc/group"), 4)
+    require("sddm" in passwd and "sddm" in groups,
+            "Configured SDDM package must create its own daemon account")
+    daemon = passwd["sddm"]
+    require(0 < int(daemon[2]) < 1000 and daemon[3] == groups["sddm"][2] and
+            daemon[5] == "/var/lib/sddm" and
+            daemon[6] in ("/bin/false", "/usr/sbin/nologin", "/sbin/nologin"),
+            "SDDM daemon account differs from the Debian package contract")
+    require(all(name in groups for name in GROUPS),
+            "Configured udev/audio packages must provide video/render/input/audio groups")
+    for path in ("/usr/lib/systemd/system/user@.service",
+                 "/usr/lib/systemd/system/user-runtime-dir@.service",
+                 "/usr/lib/systemd/system/systemd-user-sessions.service",
+                 "/usr/lib/systemd/user/dbus.socket",
+                 "/usr/share/sddm/themes/breeze/metadata.desktop"):
+        require(stat_info(path) is not None, f"Missing desktop session runtime: {path}")
+    check_sensor_base(read, stat_info, children, link_target, passwd, groups)
+    return passwd, groups
+
+
+def sddm_settings(account):
+    return ("[General]\nDisplayServer=wayland\nInputMethod=\n\n"
+            "[Theme]\nCurrent=breeze\n\n"
+            "[Wayland]\nCompositorCommand=/usr/bin/kwin_wayland --drm --no-lockscreen "
+            "--no-global-shortcuts --locale1\n\n"
+            f"[Autologin]\nUser={account['user']}\nSession=plasma.desktop\nRelogin=false\n")
+
+
+def mtp_settings(account):
+    value = (ROOT / "shared/rootfs/etc/umtprd/umtprd.conf").read_text()
+    value = value.replace("default_uid 1000", f"default_uid {account['uid']}")
+    value = value.replace("default_gid 1000", f"default_gid {account['gid']}")
+    value = value.replace("/home/psyche/", account["home"] + "/")
+    return value.replace("uid (1000)", f"uid ({account['uid']})")
+
+
+def desktop_documents(account):
+    documents = {
+        "/etc/psyche-desktop-profile.json": json.dumps(
+            desktop_profile.manifest("kde", "debian"), indent=2, sort_keys=True) + "\n",
+        "/etc/psyche-desktop.conf": ("desktop=kde\nsession=plasma.desktop\n"
+                                      "display_manager=sddm\nservice=sddm\ninit_system=systemd\n"),
+        "/etc/sddm.conf": sddm_settings(account),
+        "/etc/X11/default-display-manager": "/usr/bin/sddm\n",
+        "/etc/systemd/system/sddm.service.d/90-psyche.conf": (
+            "[Unit]\nRequires=systemd-logind.service\n"
+            "After=systemd-logind.service systemd-user-sessions.service\n"),
+        "/etc/systemd/logind.conf.d/90-psyche.conf": (
+            "[Login]\nHandlePowerKey=ignore\nHandlePowerKeyLongPress=ignore\n"
+            "HandleSuspendKey=ignore\nHandleLidSwitch=ignore\nIdleAction=ignore\n"),
+        "/etc/umtprd/umtprd.conf": mtp_settings(account),
+    }
+    for basename in ("kwinrc", "powerdevilrc", "kscreenlockerrc", "kwinoutputconfig.json"):
+        source = KDE / "debian/kwinrc" if basename == "kwinrc" else KDE / basename
+        for prefix in ("/etc/skel", account["home"]):
+            documents[f"{prefix}/.config/{basename}"] = source.read_text()
+    for prefix in ("/etc/skel", account["home"]):
+        documents[f"{prefix}/.config/plasma-workspace/env/10-psyche-virtual-keyboard.sh"] = (
+            "#!/bin/sh\n# SPDX-License-Identifier: GPL-3.0-only\nexport KWIN_IM_SHOW_ALWAYS=1\n")
+    documents.update(sensor_documents())
+    return documents
+
+
+def user_directories(home):
+    return (home, home + "/MTP", home + "/Pictures", home + "/.config",
+            home + "/.config/plasma-workspace", home + "/.config/plasma-workspace/env")
+
+
+def desktop_links():
+    links = {
+        "/etc/systemd/system/default.target": "/usr/lib/systemd/system/graphical.target",
+        "/etc/systemd/system/display-manager.service": "/usr/lib/systemd/system/sddm.service",
+    }
+    for unit in USER_UNITS:
+        links[f"/etc/systemd/user/default.target.wants/{unit}"] = f"/usr/lib/systemd/user/{unit}"
+    for unit in SENSOR_UNITS:
+        links[f"/etc/systemd/system/multi-user.target.wants/{unit}"] = f"/etc/systemd/system/{unit}"
+    return links
+
+
+def write_accounts(tree, path, rows):
+    metadata = tree.stat(path)
+    require(metadata is not None, f"Missing account database: {path}")
+    tree.write(path, "".join(":".join(row) + "\n" for row in rows.values()),
+               metadata[0], metadata[1:])
+
+
+def update_shadow(tree, user, password):
+    rows = account_records(text(tree.read, "/etc/shadow"), 9)
+    row = rows.get(user, [user, "!", "", "0", "99999", "7", "", "", ""])
+    row[1:3] = [password, str(int(time.time() // 86400))]
+    rows[user] = row
+    write_accounts(tree, "/etc/shadow", rows)
+
+
+def install(rootfs, desktop, environ=None):
+    environ = os.environ if environ is None else environ
+    tree = RootTree(rootfs)
+    root_hash = password_field(environ.get("PSYCHE_ROOT_PASSWORD_HASH", ""))
+    require("root" in account_records(text(tree.read, "/etc/passwd"), 7), "Root account is absent")
+    if desktop == "console":
+        update_shadow(tree, "root", root_hash)
+        return
+    require(desktop == "kde", "Unsupported Debian desktop")
+    account = desktop_account(environ)
+    passwd, groups = check_base(tree.read, tree.stat, tree.children, tree.link)
+    sensor_ids = sensor_owner(passwd, groups)
+    sensor_plan = sensor_state_entries(tree.stat, tree.link, tree.children, sensor_ids)
+    user, uid, gid, home = (account[key] for key in ("user", "uid", "gid", "home"))
+    for name, row in passwd.items():
+        require(name == user or int(row[2]) != uid, "Desktop UID is already owned by another user")
+    for name, row in groups.items():
+        require(name == user or int(row[2]) != gid, "Desktop GID is already owned by another group")
+    if user in passwd:
+        row = passwd[user]
+        require(row[1] == "x" and (int(row[2]), int(row[3]), row[5]) == (uid, gid, home),
+                "Existing desktop account does not match the requested shadow/UID/GID/home")
+        require(row[6] in ("/bin/bash", "/bin/sh"), "Desktop user has no login shell")
+    else:
+        shell = "/bin/bash" if tree.stat("/bin/bash") else "/bin/sh"
+        passwd[user] = [user, "x", str(uid), str(gid), "Desktop user", home, shell]
+    shell = tree.stat(passwd[user][6])
+    require(shell is not None and shell[0] & 0o111, "Desktop login shell is not executable")
+    for path in user_directories(home):
+        require(tree.path(path) == tree.root / path.lstrip("/"),
+                f"Desktop directory must not be a symlink: {path}")
+    documents = desktop_documents(account)
+    links = desktop_links()
+    for path in documents:
+        require(tree.link(path) is None, f"Desktop settings must not be a symlink: {path}")
+        if tree.stat(path) is not None:
+            require(tree.children(path) is None, f"Desktop settings must be regular files: {path}")
+    for path, target in links.items():
+        require(tree.link(path) is not None or tree.stat(path) is None,
+                f"Refusing to replace a regular rootfs file: {path}")
+        require(target in documents or tree.stat(target) is not None,
+                f"Missing desktop unit: {target}")
+    require(user not in groups or int(groups[user][2]) == gid,
+            "Existing desktop group has a different GID")
+    groups.setdefault(user, [user, "x", str(gid), ""])
+    for group in GROUPS:
+        members = set(filter(None, groups[group][3].split(",")))
+        members.add(user)
+        groups[group][3] = ",".join(sorted(members))
+    gshadow = account_records(text(tree.read, "/etc/gshadow"), 4)
+    for name in (user, *GROUPS):
+        gshadow.setdefault(name, [name, "!", "", ""])[3] = groups[name][3]
+    for path, mode in sensor_plan:
+        file = tree.path(path)
+        os.chown(file, *sensor_ids)
+        os.chmod(file, mode)
+    write_accounts(tree, "/etc/passwd", passwd)
+    write_accounts(tree, "/etc/group", groups)
+    write_accounts(tree, "/etc/gshadow", gshadow)
+    update_shadow(tree, "root", root_hash)
+    update_shadow(tree, user, account["password"])
+    for path in user_directories(home):
+        existing = tree.stat(path)
+        if existing is None:
+            tree.directory(path, 0o755, (uid, gid))
+        else:
+            require(tree.path(path).is_dir() and existing[0] & 0o700 == 0o700 and
+                    existing[1:] == (uid, gid), f"Existing desktop directory has wrong ownership or mode: {path}")
+    for path, data in documents.items():
+        personal = path.startswith(home + "/")
+        if personal and tree.read(path) is not None:
+            continue
+        owner = (uid, gid) if personal else (0, 0)
+        mode = 0o755 if path == SENSOR_HELPER or path.endswith(".sh") else (0o600 if personal else 0o644)
+        tree.write(path, data, mode, owner)
+    daemon = passwd["sddm"]
+    tree.directory("/var/lib/sddm", 0o750, (int(daemon[2]), int(daemon[3])))
+    for path, target in links.items():
+        require(tree.stat(target) is not None, f"Missing desktop unit: {target}")
+        tree.symlink(path, target)
+
+
+def audit_desktop(read, stat_info, link_target, account, root_password_hash="", children=None):
+    """Use identical requirements for a staged tree and an image readback."""
+    passwd, groups = check_base(read, stat_info, children, link_target)
+    audit_sensor_state(stat_info, link_target, children, sensor_owner(passwd, groups))
+    user, uid, gid, home = (account[key] for key in ("user", "uid", "gid", "home"))
+    row = passwd.get(user)
+    require(row is not None and row[1] == "x" and
+            (int(row[2]), int(row[3]), row[5]) == (uid, gid, home) and
+            row[6] in ("/bin/bash", "/bin/sh"), "Desktop account UID/GID/home/shell mismatch")
+    shell = stat_info(row[6])
+    require(shell is not None and shell[0] & 0o111, "Desktop login shell is not executable")
+    require(user in groups and int(groups[user][2]) == gid,
+            "Desktop primary group differs from the requested GID")
+    require(all(user in groups[name][3].split(",") for name in GROUPS),
+            "Desktop user lacks video/render/input/audio permissions")
+    gshadow = account_records(text(read, "/etc/gshadow"), 4)
+    require(all(name in gshadow and gshadow[name][3] == groups[name][3]
+                for name in (user, *GROUPS)), "Desktop group and gshadow membership differ")
+    shadows = account_records(text(read, "/etc/shadow"), 9)
+    for name, expected in ((user, account["password"]),
+                           ("root", password_field(root_password_hash))):
+        actual = shadows.get(name, ["", ""])[1]
+        require(actual == expected or expected == "!" and actual in LOCKED,
+                f"{name} shadow password differs from the requested account policy")
+    for path in user_directories(home):
+        metadata = stat_info(path)
+        require(link_target(path) is None and metadata is not None and
+                metadata[0] & 0o700 == 0o700 and metadata[1:] == (uid, gid),
+                f"Desktop directory has the wrong type, mode or owner: {path}")
+    daemon = passwd["sddm"]
+    metadata = stat_info("/var/lib/sddm")
+    require(metadata == (0o750, int(daemon[2]), int(daemon[3])), "SDDM home mode/owner mismatch")
+    for path, expected in desktop_documents(account).items():
+        personal = path.startswith(home + "/")
+        actual = read(path)
+        if personal:
+            require(link_target(path) is None and actual is not None,
+                    f"Desktop user settings must be regular files: {path}")
+        else:
+            require(link_target(path) is None and children(path) is None and actual == expected.encode(),
+                    f"Debian KDE settings differ or are not regular files: {path}")
+        owner = (uid, gid) if personal else (0, 0)
+        metadata = stat_info(path)
+        modes = (0o700, 0o755) if path.endswith(".sh") else (0o600, 0o644)
+        if not personal:
+            modes = (0o755,) if path == SENSOR_HELPER or path.endswith(".sh") else (0o644,)
+        require(metadata is not None and metadata[0] in modes and metadata[1:] == owner,
+                f"Debian KDE settings mode/owner mismatch: {path}")
+    for path, target in desktop_links().items():
+        require(link_target(path) == target, f"Desktop unit is not enabled: {path}")
+        require(stat_info(target) is not None, f"Enabled desktop unit target is absent: {target}")
+    require(stat_info("/etc/systemd/system/psyche-dpkg-configure.service") is None and
+            link_target("/etc/systemd/system/multi-user.target.wants/psyche-dpkg-configure.service") is None,
+            "A configured KDE image must not defer package configuration to first boot")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("rootfs")
+    parser.add_argument("--desktop", choices=("console", "kde"), default="kde")
+    parser.add_argument("--check", action="store_true", help="validate installed settings without writing")
+    arguments = parser.parse_args(argv)
+    try:
+        if arguments.check:
+            require(arguments.desktop == "kde", "--check requires the KDE profile")
+            tree = RootTree(arguments.rootfs)
+            audit_desktop(tree.read, tree.stat, tree.link, desktop_account(),
+                          os.environ.get("PSYCHE_ROOT_PASSWORD_HASH", ""), tree.children)
+        else:
+            install(arguments.rootfs, arguments.desktop)
+    except (OSError, ValueError) as error:
+        print(f"[FAIL] {error}", file=sys.stderr)
+        return 1
+    print(f"[PASS] Debian {arguments.desktop} settings and accounts")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

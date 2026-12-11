@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Debian Trixie arm64. Install with native apt before exporting the base rootfs.
+# plasma-workspace owns wayland-sessions/plasma.desktop.
+plasma-desktop
+plasma-workspace
+kwin-wayland
+sddm
+sddm-theme-breeze
+breeze
+breeze-gtk-theme
+kscreen
+powerdevil
+polkit-kde-agent-1
+polkitd
+dbus-user-session
+libpam-systemd
+systemd-sysv
+udev
+libinput10
+libgl1-mesa-dri
+libegl-mesa0
+libgbm1
+mesa-vulkan-drivers
+xwayland
+xdg-desktop-portal-kde
+maliit-keyboard
+pipewire-audio
+wireplumber
+alsa-utils
+# Sensor initialization and its native command-line dependencies.
+python3
+libglib2.0-bin
+iio-sensor-proxy
+qrtr-tools

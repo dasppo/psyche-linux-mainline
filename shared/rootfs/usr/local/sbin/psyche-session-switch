@@ -27,7 +27,17 @@ if [ -z "$SERVICE" ]; then
     echo "psyche-session-switch: no service configured" >&2
     exit 1
 fi
-for command in rc-service chvt loginctl; do
+INIT_SYSTEM=$(sed -n 's/^init_system=//p' "$CONFIG" | sed -n '1p')
+INIT_SYSTEM=${INIT_SYSTEM:-openrc}
+case "$INIT_SYSTEM" in
+    openrc) SERVICE_COMMAND=rc-service ;;
+    systemd) SERVICE_COMMAND=systemctl ;;
+    *)
+        echo "psyche-session-switch: unsupported init system: $INIT_SYSTEM" >&2
+        exit 1
+        ;;
+esac
+for command in "$SERVICE_COMMAND" chvt loginctl; do
     if ! command -v "$command" >/dev/null 2>&1; then
         echo "psyche-session-switch: $command is required" >&2
         exit 1
@@ -52,7 +62,17 @@ if [ "$CONSOLE_TTY" -lt 1 ] || [ "$CONSOLE_TTY" -gt 63 ] ||
 fi
 
 service_running() {
-    rc-service "$SERVICE" status >/dev/null 2>&1
+    case "$INIT_SYSTEM" in
+        openrc) rc-service "$SERVICE" status >/dev/null 2>&1 ;;
+        systemd) systemctl is-active --quiet "$SERVICE.service" >/dev/null 2>&1 ;;
+    esac
+}
+
+service_start() {
+    case "$INIT_SYSTEM" in
+        openrc) rc-service "$SERVICE" start ;;
+        systemd) systemctl start "$SERVICE.service" ;;
+    esac
 }
 
 find_graphical_session() {
@@ -91,7 +111,7 @@ show_console() {
 show_desktop() {
     graphical=$(find_graphical_session) || graphical=
     if [ -z "$graphical" ] && ! service_running; then
-        if ! rc-service "$SERVICE" start; then
+        if ! service_start; then
             show_console
             return 1
         fi

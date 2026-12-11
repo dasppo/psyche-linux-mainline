@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# The helper controls SDSP and the proxy synchronously. Neither managed unit
+# may have After=psyche-sensor-init.service: that would block its start job.
+# Probe polkit in the helper rather than waiting for its start job here.
+[Unit]
+Description=Initialize Qualcomm Sensor Core before the desktop
+Requires=dbus.service
+Wants=polkit.service qrtr-ns.service
+After=dbus.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/psyche-sensor-init
+TimeoutStartSec=150
+TimeoutStopSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_QIPCRTR
+
+[Install]
+WantedBy=multi-user.target

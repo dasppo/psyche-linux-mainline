@@ -217,7 +217,15 @@ def audit_board(image, bundle, distro, containers, root_password_hash, desktop=N
     # The gadget helper and the MTP responder are the reason this image exists;
     # a missing or non-executable copy is a contract failure, not a warning.
     require_shared(image, "usr/local/sbin/psyche-usb-gadget", 0o755)
-    require_shared(image, "etc/umtprd/umtprd.conf", 0o644)
+    if desktop == "kde" and distro_profile.family(distro) == "debian":
+        from install_dpkg_desktop import desktop_account, mtp_settings
+        expected_mtp = mtp_settings(desktop_account()).encode()
+        require(read_image(image, "cat", "/etc/umtprd/umtprd.conf") == expected_mtp,
+                "MTP settings differ from the requested desktop account")
+        require(stat_mode(image, "/etc/umtprd/umtprd.conf") == (0o644, 0, 0),
+                "MTP settings mode/owner mismatch")
+    else:
+        require_shared(image, "etc/umtprd/umtprd.conf", 0o644)
     responder = stat_mode(image, "/usr/bin/umtprd")
     require(responder is not None, "MTP responder is missing: /usr/bin/umtprd")
     require(responder[0] == 0o755 and responder[1:] == (0, 0),
@@ -272,8 +280,8 @@ def audit_board(image, bundle, distro, containers, root_password_hash, desktop=N
     root_line = next((line for line in shadow if line.startswith("root:")), "")
     field = root_line.split(":")[1] if root_line.count(":") >= 1 else ""
     if root_password_hash:
-        require(field not in ("", "*", "!", "!!"),
-                "A root password hash was requested but /etc/shadow keeps root locked")
+        require(field == root_password_hash,
+                "Root shadow password differs from the requested hash")
     else:
         require(field in ("*", "!", "!!"),
                 "Root is unlocked without a supplied password hash")

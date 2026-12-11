@@ -31,8 +31,8 @@ their applicable licenses.
 distribution installs: the composite gadget helper, the serial console wrapper
 and the MTP responder configuration. [services/](services/) holds the service
 supervision assets, grouped by init system and shared by every distribution that
-uses it. [nura_pmaports/rootfs/](nura_pmaports/rootfs/) is the Alpine packaging
-adapter. All of them, and the
+uses it. [nura_pmaports/rootfs/](nura_pmaports/rootfs/) holds distribution and
+desktop packaging adapters. All of them, and the
 [distribution registry](tools/distro_profile.py), are distributed under the
 [GNU General Public License, version 3 only](LICENSES/GPL-3.0.txt)
 (`GPL-3.0-only`).

@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DISTRO = "alpine"
 # What a preview adapter does not claim. Printed on every use so a preview image
 # is never mistaken for one at parity with the deployed distribution.
-PREVIEW_NOTE = ("desktop session wiring, sensors and NFC are not implemented for "
+PREVIEW_NOTE = ("desktop runtime parity, sensors and NFC are not verified for "
                 "this family; the charge guard, keyd and boot-success services are "
                 "installed and audited")
 STATUSES = ("supported", "preview", "scaffold")
@@ -48,8 +48,8 @@ NAME_RE = re.compile(r"[a-z][a-z0-9-]*")
 PATH_KEYS = ("service_assets", "rootfs_builder", "rootfs_auditor")
 LABEL_RE = re.compile(r"[a-z][a-z0-9-]*")
 
-# Alpine retains the graphical desktop choices. Preview distributions currently
-# expose only the console until their display-manager and session wiring is built.
+# Desktop choices are distribution-specific even when adapters are shared.
+# Debian KDE accepts a natively configured Trixie base; other previews use console.
 DISTROS = {
     "alpine": {
         "label": "Alpine / Nura",
@@ -78,7 +78,7 @@ DISTROS = {
         "rootfs_builder": "tools/build_mainline_rootfs_dpkg.sh",
         "rootfs_auditor": "tools/audit_dpkg_rootfs.py",
         "usb_service": "etc/systemd/system/psyche-usb-bind.service",
-        "desktops": ("console",),
+        "desktops": ("console", "kde"),
         "default_desktop": "console",
     },
     "ubuntu": {
@@ -143,7 +143,7 @@ def validate_desktop(distro, desktop):
     if desktop not in entry["desktops"]:
         raise ValueError(f"{distro}: desktop {desktop!r} is unavailable; choose from "
                          f"{', '.join(entry['desktops'])}")
-    return desktop_profile.validate(desktop)
+    return desktop_profile.validate(desktop, entry["family"])
 
 
 def distro_for_manifest_label(label):
