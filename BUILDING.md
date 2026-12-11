@@ -5,15 +5,19 @@
 Use a Linux host with GNU make, Python 3.11 or newer, an AArch64 GCC
 cross-toolchain (including its libc development files), `curl`, `xz`, `patch`,
 `bc`, `bison`, `flex`, libelf and OpenSSL development headers, `dtc`, and `kmod`.
-Run these commands from the repository root. Boot-tool integration tests also
-require GNU `cpio`, `unpack_bootimg`, and Python bindings for libfdt.
-Panel event tests compile a small host C fixture with `cc`. Tests report a skip
-when their required tools are unavailable. `preflight` does not build the kernel:
+Run these commands from the repository root. Kernel targets run `check-source`
+for source safety and shell syntax validation; they do not run the test suite:
 
 ```sh
-make preflight
+make check-source
 make -j"$(nproc)" kernel-bundle
 ```
+
+Run `make preflight` separately to include the unit tests. Boot-tool integration
+tests also require GNU `cpio`, `unpack_bootimg`, and Python bindings for libfdt.
+Panel event tests compile a small host C fixture with `cc`. Tests report a skip
+when their required tools are unavailable. `check-source` and `preflight` do
+not build the kernel.
 
 The source archive is verified against the checksum in [kernel/](kernel/).
 The bundle in `out/psyche-kernel/` contains the kernel, device tree, modules,

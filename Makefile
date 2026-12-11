@@ -25,11 +25,12 @@ FRAGMENT := $(CURDIR)/kernel/configs/psyche.fragment
 EXTRA_FRAGMENT ?=
 KBUILD = $(MAKE) -C "$(KERNEL_SRC)" O="$(KBUILD_OUT)" ARCH=arm64 CROSS_COMPILE="$(CROSS_COMPILE)" LOCALVERSION=
 
-.PHONY: help preflight stage-kernel kernel-config kernel-dtb kernel-bundle desktop-profile distro-profile boot-image assembly-preflight assemble release-verify
+.PHONY: help check-source preflight stage-kernel kernel-config kernel-dtb kernel-bundle desktop-profile distro-profile boot-image assembly-preflight assemble release-verify
 
 help:
 	@printf '%s\n' 'Xiaomi 12X mainline Linux' \
-	  '  make preflight         Safety checks and unit tests (no kernel compilation)' \
+	  '  make check-source      Safety and shell syntax checks (no compilation or tests)' \
+	  '  make preflight         Source checks and unit tests (no kernel compilation)' \
 	  '  make stage-kernel      Verify/extract Linux and stage board sources' \
 	  '  make kernel-dtb        Build and audit the board device tree' \
 	  '  make kernel-bundle     Build and verify the ARM64 kernel bundle' \
@@ -41,17 +42,19 @@ help:
 	  '  make release-verify MANIFEST=<compatibility.json> [BUNDLE=<directory>]' \
 	  '  See BUILDING.md for requirements.'
 
-preflight:
+check-source:
 	@$(PYTHON) tools/assert_safety_guard.py
-	@$(PYTHON) -m unittest discover -s tests -v
 	@for script in tools/*.sh; do bash -n "$$script" || exit; done
 	@sh -n kernel/initramfs/init
+
+preflight: check-source
+	@$(PYTHON) -m unittest discover -s tests -v
 
 stage-kernel:
 	@bash tools/prepare_mainline_kernel_source.sh "$(SOURCE_CACHE)"
 	@$(PYTHON) tools/stage_mainline_kernel.py "$(KERNEL_SRC)"
 
-kernel-config: preflight stage-kernel
+kernel-config: check-source stage-kernel
 	@mkdir -p "$(KBUILD_OUT)"
 	+$(KBUILD) defconfig
 	@if [[ -n "$(EXTRA_FRAGMENT)" ]]; then \
