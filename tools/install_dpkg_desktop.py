@@ -206,8 +206,8 @@ UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system",
 
 def sensor_documents():
     documents = {SENSOR_HELPER: (ROOT / "shared/rootfs" / SENSOR_HELPER.lstrip("/")).read_text()}
-    for unit in SENSOR_UNITS:
-        path = "/etc/systemd/system/" + unit
+    for name in (*SENSOR_UNITS, "iio-sensor-proxy.service.d/90-psyche-recovery.conf"):
+        path = "/etc/systemd/system/" + name
         documents[path] = (ROOT / "services/systemd" / path.lstrip("/")).read_text()
     documents["/etc/udev/rules.d/00-psyche-fastrpc.rules"] = (
         '# SPDX-License-Identifier: GPL-3.0-only\n'
@@ -417,7 +417,13 @@ def sensor_service_program(read, stat_info, children, link_target, unit, overrid
             require("=" in line, f"Unparseable sensor unit directive: {unit}: {line}")
             key, value = (item.strip() for item in line.split("=", 1))
             if is_dropin:
-                require((section == "Unit" and key in ("Description", "Documentation")) or
+                recovery = unit == "iio-sensor-proxy.service" and (
+                    (section == "Unit" and (key, value) in (
+                        ("StartLimitIntervalSec", "60"), ("StartLimitBurst", "3"))) or
+                    (section == "Service" and (key, value) in (
+                        ("Restart", "on-failure"), ("RestartSec", "5"))))
+                require(recovery or
+                        (section == "Unit" and key in ("Description", "Documentation")) or
                         (unit in SENSOR_UNITS and section == "Service" and key in public_dropin_fields),
                         f"Unmodelled sensor service drop-in directive: {unit}: {section}.{key}")
             if section == "Unit" and key not in ("Description", "Documentation", "SourcePath"):
