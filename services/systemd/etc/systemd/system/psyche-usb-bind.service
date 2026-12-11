@@ -7,6 +7,8 @@
 [Unit]
 Description=Bind the composite USB gadget to the device controller
 DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
 After=psyche-usb-prepare.service umtprd.service
 Requires=psyche-usb-prepare.service
 Wants=umtprd.service

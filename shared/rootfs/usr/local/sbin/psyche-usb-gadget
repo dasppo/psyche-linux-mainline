@@ -75,7 +75,12 @@ unbind() {
 # The link target is resolved by configfs relative to the caller's directory,
 # so the link is created from inside the gadget exactly as the initramfs does.
 link_function() {
-	( cd "$1" && ln -s "functions/$2" "$CONFIGURATION/$2" )
+	( cd "$1" || exit 1
+	  if [ -L "$CONFIGURATION/$2" ]; then
+		[ "$(readlink -f "$CONFIGURATION/$2")" = "$(readlink -f "functions/$2")" ]
+	  else
+		ln -s "functions/$2" "$CONFIGURATION/$2"
+	  fi )
 }
 
 remove_gadget() {
@@ -110,13 +115,54 @@ umount_ffs() {
 	! mounted "$FFS_DIR"
 }
 
+# A built-in legacy Ethernet gadget can claim the controller before configfs.
+# Release only the g_ether device attached to this controller; other drivers
+# are outside this helper's ownership.
+release_legacy_ether() {
+	controller=$1
+	[ "$(cat "/sys/class/udc/$controller/function" 2>/dev/null)" = g_ether ] || return 0
+	legacy_driver=/sys/bus/gadget/drivers/g_ether
+	controller_device=$(readlink -f "/sys/class/udc/$controller/gadget") || return 1
+	for legacy_device in "$legacy_driver"/gadget.*; do
+		[ -L "$legacy_device" ] || continue
+		[ "$(readlink -f "$legacy_device")" = "$controller_device" ] || continue
+		printf '%s\n' "${legacy_device##*/}" > "$legacy_driver/unbind" || return 1
+		return 0
+	done
+	log 'cannot identify the legacy Ethernet gadget on this controller'
+	return 1
+}
+
 address_network() {
+	gadget=${1:-$COMPOSITE}
+	function_interface=$(cat "$gadget/functions/rndis.usb0/ifname" 2>/dev/null) || return 1
+	[ -n "$function_interface" ] || return 1
+	if [ "$function_interface" != "$INTERFACE" ]; then
+		if [ -e "/sys/class/net/$INTERFACE" ]; then
+			case "$gadget" in
+				"$COMPOSITE") peer=$RESCUE; peer_name=psyche-rescue ;;
+				"$RESCUE") peer=$COMPOSITE; peer_name=psyche-stage ;;
+				*) return 1 ;;
+			esac
+			peer_interface=$(cat "$peer/functions/rndis.usb0/ifname" 2>/dev/null) || return 1
+			if [ "$peer_interface" != "$INTERFACE" ] ||
+			   [ -n "$(bound_udc "$peer")" ] ||
+			   [ -e "/sys/class/net/$peer_name" ]; then
+				log "$INTERFACE cannot be released by the inactive peer gadget"
+				return 1
+			fi
+			ip link set "$peer_interface" down || return 1
+			ip link set "$peer_interface" name "$peer_name" || return 1
+		fi
+		ip link set "$function_interface" down || return 1
+		ip link set "$function_interface" name "$INTERFACE" || return 1
+	fi
 	if ! wait_for "/sys/class/net/$INTERFACE" 10; then
 		log "$INTERFACE has not appeared yet"
-		return 0
+		return 1
 	fi
-	ip address replace "$ADDRESS" dev "$INTERFACE" 2>/dev/null || true
-	ip link set "$INTERFACE" up 2>/dev/null || true
+	ip address replace "$ADDRESS" dev "$INTERFACE" || return 1
+	ip link set "$INTERFACE" up || return 1
 	return 0
 }
 
@@ -138,15 +184,17 @@ create_rescue_gadget() {
 rescue() {
 	mount_configfs || return 1
 	create_rescue_gadget || return 1
-	unbind "$COMPOSITE" || true
+	unbind "$COMPOSITE" || return 1
 	udc=$(udc_name) || { log 'no USB device controller is available'; return 1; }
-	printf '%s\n' "$udc" > "$RESCUE/UDC" || return 1
+	release_legacy_ether "$udc" || return 1
+	if [ "$(bound_udc "$RESCUE")" != "$udc" ]; then
+		printf '%s\n' "$udc" > "$RESCUE/UDC" || return 1
+	fi
 	if [ -z "$(bound_udc "$RESCUE")" ]; then
 		log 'the RNDIS-only gadget did not bind'
 		return 1
 	fi
-	address_network
-	return 0
+	address_network "$RESCUE"
 }
 
 prepare() {
@@ -196,6 +244,12 @@ mtp_supported() {
 bind() {
 	[ -d "$COMPOSITE" ] || { log 'the composite gadget was not prepared'; return 1; }
 	udc=$(udc_name) || { log 'no USB device controller is available'; return 1; }
+	current_udc=$(bound_udc "$COMPOSITE")
+	if [ "$current_udc" = "$udc" ]; then
+		address_network "$COMPOSITE"
+		return $?
+	fi
+	[ -z "$current_udc" ] || { log 'the composite gadget uses another controller'; return 1; }
 	if [ -d "$COMPOSITE/functions/ffs.mtp" ]; then
 		# FunctionFS only enumerates when the responder published its interface
 		# and endpoint descriptors, so drop the function instead of binding an
@@ -213,6 +267,7 @@ bind() {
 	# Two gadgets cannot share one controller, and a host that never observes a
 	# disconnect keeps the old descriptors. Unbind, let the port settle, bind.
 	unbind "$RESCUE" || { log 'cannot unbind the RNDIS-only gadget'; return 1; }
+	release_legacy_ether "$udc" || { log 'cannot release the legacy Ethernet gadget'; return 1; }
 	sleep 1
 	if ! printf '%s\n' "$udc" > "$COMPOSITE/UDC"; then
 		log 'the composite gadget did not accept the controller'
@@ -224,7 +279,11 @@ bind() {
 		rescue
 		return 1
 	fi
-	address_network
+	address_network "$COMPOSITE" || {
+		log 'cannot configure the composite network interface'
+		rescue
+		return 1
+	}
 	remove_gadget "$RESCUE" || log 'the RNDIS-only gadget is still present'
 	return 0
 }
