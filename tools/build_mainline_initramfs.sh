@@ -9,6 +9,31 @@ authorized_keys=${PSYCHE_AUTHORIZED_KEYS:?Set PSYCHE_AUTHORIZED_KEYS}
 host_key=${PSYCHE_DROPBEAR_HOST_KEY:?Set PSYCHE_DROPBEAR_HOST_KEY}
 dtbo=${PSYCHE_DTBO:?Set PSYCHE_DTBO}
 dropbearkey=${PSYCHE_DROPBEARKEY:-dropbearkey}
+if [[ ${PSYCHE_ROOTFS_PATH+x} ]]; then
+    rootfs_path=$PSYCHE_ROOTFS_PATH
+else
+    rootfs_path=/nura/psyche/psyche-rootfs.img
+fi
+
+validate_rootfs_path() {
+    # Match the init's byte rules regardless of the build host's locale. An
+    # environment value cannot contain NUL; LF is path data here, not a terminator.
+    local LC_ALL=C path=$1 rest component
+    [[ -n "$path" && "$path" == /* && "$path" != "/" ]] || return 1
+    [[ "$path" != *[[:cntrl:]]* && "$path" != *//* ]] || return 1
+    rest=${path#/}
+    while :; do
+        component=${rest%%/*}
+        [[ -n "$component" && "$component" != "." && "$component" != ".." ]] || return 1
+        [[ "$rest" == */* ]] || break
+        rest=${rest#*/}
+    done
+}
+
+if ! validate_rootfs_path "$rootfs_path"; then
+    echo '[FAIL] PSYCHE_ROOTFS_PATH must be one absolute userdata path without control characters, empty components, . or ..' >&2
+    exit 1
+fi
 gnu_lib="$sys/usr/lib/aarch64-linux-gnu"
 
 if [[ $# == 1 && $1 == --preflight ]]; then
@@ -40,7 +65,7 @@ for executable in "$staging/bin/busybox" "$staging/sbin/dropbear"; do
     grep -q 'Machine:.*AArch64' "$work/header"
 done
 applets=(sh mount cat sleep mkdir ln ip dmesg sync ls uname umount blockdev fdisk df find grep hexdump dd
-         date hwclock awk sed head tail wc tr cut sort tee losetup switch_root chroot poweroff rm mv cp chmod
+         date hwclock od awk sed head tail wc tr cut sort tee losetup switch_root chroot poweroff rm mv cp chmod
          readlink stat touch insmod rmmod lsmod modinfo)
 for name in "${applets[@]}"; do
     ln -s busybox "$staging/bin/$name"
@@ -193,6 +218,7 @@ install -m 0755 "$bundle/reboot-bootloader" "$staging/sbin/reboot"
 install -m 0644 "$bundle/modules/lib/modules/$release/kernel/fs/f2fs/f2fs.ko" "$staging/lib/modules/"
 printf '%s\n' "$release" > "$staging/etc/psyche-kernel-release"
 sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1 > "$staging/etc/psyche-kernel-build-id"
+printf '%s\n' "$rootfs_path" > "$staging/etc/psyche-rootfs-path"
 printf 'psyche-mainline %s\n' "$key" > "$output/known_hosts"
 if [[ -n "${PSYCHE_SPLASH_RAW:-}" ]]; then
     [[ -f "$PSYCHE_SPLASH_RAW" && ! -L "$PSYCHE_SPLASH_RAW" ]] || {

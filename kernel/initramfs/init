@@ -9,6 +9,62 @@ hold() {
     while :; do sleep 60; done
 }
 
+# Read a single absolute path within userdata. Reject symlink components as well
+# as lexical traversal so the selected image cannot escape the mounted userdata.
+resolve_rootfs_image() {
+    rootfs_config=$1
+    userdata_root=$2
+    if [ -e "$rootfs_config" ] || [ -L "$rootfs_config" ]; then
+        [ -f "$rootfs_config" ] && [ ! -L "$rootfs_config" ] || return 1
+        # Check bytes before command substitution can discard NULs. A single
+        # final LF terminates the record; every other control byte is invalid.
+        rootfs_bytes=$(od -An -v -tu1 "$rootfs_config") || return 1
+        printf '%s\n' "$rootfs_bytes" | awk '
+            {
+                for (i = 1; i <= NF; i++) {
+                    byte = $i + 0
+                    if (ended || byte == 127 || (byte < 32 && byte != 10))
+                        invalid = 1
+                    if (byte == 10)
+                        ended = 1
+                    else
+                        count++
+                }
+            }
+            END { exit (invalid || !count) }
+        ' || return 1
+        rootfs_relative=$(cat "$rootfs_config") || return 1
+    else
+        # Compatibility with initramfs images assembled before the path file.
+        rootfs_relative=/nura/psyche/psyche-rootfs.img
+    fi
+
+    case "$rootfs_relative" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    [ -n "$rootfs_relative" ] && [ "$rootfs_relative" != "/" ] || return 1
+    case "$rootfs_relative" in
+        *//* ) return 1 ;;
+    esac
+    [ -d "$userdata_root" ] && [ ! -L "$userdata_root" ] || return 1
+
+    rootfs_remaining=${rootfs_relative#/}
+    rootfs_candidate=$userdata_root
+    while :; do
+        rootfs_component=${rootfs_remaining%%/*}
+        case "$rootfs_component" in
+            ""|"."|"..") return 1 ;;
+        esac
+        rootfs_candidate=$rootfs_candidate/$rootfs_component
+        [ ! -L "$rootfs_candidate" ] || return 1
+        [ "$rootfs_remaining" = "$rootfs_component" ] && break
+        rootfs_remaining=${rootfs_remaining#*/}
+    done
+    ROOTFS_IMG=$rootfs_candidate
+    return 0
+}
+
 setup_usb_rndis() {
     tries=0
     dev=""
@@ -155,7 +211,10 @@ if ! mount -t f2fs -o rw,noatime "$userdata" /mnt/userdata; then
     rescue_shell "failed to mount userdata F2FS"
 fi
 
-ROOTFS_IMG="/mnt/userdata/nura/psyche/psyche-rootfs.img"
+if ! resolve_rootfs_image /etc/psyche-rootfs-path /mnt/userdata; then
+    umount /mnt/userdata 2>/dev/null || true
+    rescue_shell "invalid /etc/psyche-rootfs-path"
+fi
 if [ ! -f "$ROOTFS_IMG" ] || [ -L "$ROOTFS_IMG" ]; then
     umount /mnt/userdata 2>/dev/null || true
     rescue_shell "psyche rootfs not found on userdata"
@@ -178,13 +237,12 @@ fi
 # exercises the ELF loader without starting init or sending PID1 a signal.
 chroot /newroot /bin/sh -c 'exit 0' || rescue_shell "rootfs shell cannot execute"
 
-# An Alpine rootfs boots BusyBox as init; a Debian, Ubuntu or Arch rootfs boots
-# systemd. Check the shape this rootfs actually uses instead of assuming one
-# distribution: the BusyBox equality test resolves absolute init symlinks inside
-# the new root, the other branch only requires an executable init.
-if chroot /newroot /bin/sh -c 'test -e /bin/busybox'; then
-    chroot /newroot /bin/sh -c 'test /sbin/init -ef /bin/busybox' ||
-        rescue_shell "rootfs BusyBox init cannot execute or does not match"
+# Identify the init target rather than merely checking whether BusyBox is also
+# installed. BusyBox-based roots retain the executable BusyBox-init check;
+# systemd roots may ship BusyBox utilities without using BusyBox as PID1.
+if chroot /newroot /bin/sh -c 'test /sbin/init -ef /bin/busybox'; then
+    chroot /newroot /bin/sh -c 'test -x /bin/busybox' ||
+        rescue_shell "rootfs BusyBox init cannot execute"
 else
     chroot /newroot /bin/sh -c 'test -x /sbin/init' ||
         rescue_shell "rootfs init is missing or not executable"
