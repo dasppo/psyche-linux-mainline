@@ -487,6 +487,136 @@ def sensor_service_program(read, stat_info, children, link_target, unit, overrid
     return arguments[0]
 
 
+def python_builtin_modules(data, path, modules):
+    """Prove builtins from defined ELF symbols and the static CPython inittab.
+
+    Only a non-PIE interpreter with file-backed pointers is supported. Symbol
+    names alone do not prove registration; unknown layouts fail closed.
+    """
+    elf_requirements(data, path)
+    header = struct.unpack_from("<16sHHIQQQIHHHHHH", data)
+    require(header[1] == 2, f"Python builtin registration requires a non-PIE ELF: {path}")
+    shoff, shsize, shnum = header[6], header[11], header[12]
+    require(shsize == 64 and 0 < shnum < 4096 and shoff + shnum * 64 <= len(data),
+            f"Missing/truncated Python ELF section table: {path}")
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + index * 64)
+                for index in range(shnum)]
+    loads, dynamic = [], []
+    for index in range(header[10]):
+        kind, flags, offset, address, _, size, _, _ = struct.unpack_from(
+            "<IIQQQQQQ", data, header[5] + index * 56)
+        if kind == 1:
+            loads.append((address, offset, size, flags))
+        elif kind == 2:
+            for entry in range(offset, offset + size, 16):
+                tag, value = struct.unpack_from("<qQ", data, entry)
+                if tag == 0:
+                    break
+                dynamic.append((tag, value))
+
+    protected = []
+
+    def location(address, size, flags=4):
+        matches = [offset + address - start for start, offset, length, mode in loads
+                   if mode & flags == flags and start <= address and address + size <= start + length]
+        require(size > 0 and len(matches) == 1,
+                f"Python builtin data outside a unique load segment: {path}")
+        protected.append((address, address + size))
+        return matches[0]
+
+    tables = [section for section in sections if section[1] == 11]  # SHT_DYNSYM
+    require(len(tables) == 1, f"Missing/ambiguous Python dynamic symbols: {path}")
+    symbols = tables[0]
+    require(symbols[2] & 2 and symbols[9] == 24 and symbols[5] % 24 == 0 and
+            0 < symbols[5] // 24 <= 65536 and symbols[6] < shnum,
+            f"Malformed Python dynamic symbol table: {path}")
+    strings = sections[symbols[6]]
+    require(strings[1] == 3 and strings[2] & 2 and strings[5] > 0,
+            f"Malformed Python dynamic string table: {path}")
+    for section in (symbols, strings):
+        require(location(section[3], section[5]) == section[4],
+                f"Python dynamic table does not match its load segment: {path}")
+    for tag, expected in ((6, symbols[3]), (11, 24), (5, strings[3]), (10, strings[5])):
+        require([value for kind, value in dynamic if kind == tag] == [expected],
+                f"Python dynamic table is not used by the interpreter: {path}")
+    table = data[strings[4]:strings[4] + strings[5]]
+    wanted = {"PyImport_Inittab", *("PyInit_" + module for module in modules)}
+    definitions = {}
+    for offset in range(symbols[4], symbols[4] + symbols[5], 24):
+        name, info, visibility, section, value, size = struct.unpack_from("<IBBHQQ", data, offset)
+        end = table.find(b"\0", name)
+        require(name < len(table) and end >= name, f"Invalid Python dynamic symbol name: {path}")
+        name = table[name:end].decode("ascii", "strict")
+        if name not in wanted:
+            continue
+        require(name not in definitions and info == (0x11 if name == "PyImport_Inittab" else 0x12) and
+                visibility == 0 and 0 < section < shnum and size > 0,
+                f"Python builtin symbol must be a unique defined global function/object: {path}: {name}")
+        definition = sections[section]
+        flags = 2 if name == "PyImport_Inittab" else 6  # SHF_ALLOC / SHF_EXECINSTR
+        require(definition[1] != 8 and definition[2] & flags == flags and
+                definition[3] <= value and value + size <= definition[3] + definition[5],
+                f"Python builtin symbol outside its allocated section: {path}: {name}")
+        location(value, size, 4 if name == "PyImport_Inittab" else 5)
+        definitions[name] = value, size
+    require(wanted <= definitions.keys(), f"Missing Python builtin initialization symbols: {path}")
+    value, size = definitions["PyImport_Inittab"]
+    require(size == 8 and value % 8 == 0, f"Invalid Python builtin table pointer: {path}")
+    pointer = struct.unpack_from("<Q", data, location(value, 8))[0]
+    require(pointer % 8 == 0, f"Unaligned Python builtin registration table: {path}")
+    registered = {}
+    for index in range(1024):
+        name, initializer = struct.unpack_from("<QQ", data, location(pointer + index * 16, 16))
+        if name == 0:
+            require(initializer == 0, f"Invalid Python builtin table terminator: {path}")
+            break
+        offset = location(name, 1)
+        end = data.find(b"\0", offset, min(offset + 256, len(data)))
+        require(end > offset, f"Invalid Python builtin registration name: {path}")
+        location(name, end - offset + 1)
+        name = data[offset:end].decode("ascii", "strict")
+        require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and name not in registered,
+                f"Invalid/duplicate Python builtin registration: {path}: {name}")
+        registered[name] = initializer
+    else:
+        require(False, f"Unterminated Python builtin registration table: {path}")
+    require(len({definitions["PyInit_" + module][0] for module in modules}) == len(modules),
+            f"Aliased Python builtin initialization symbols: {path}")
+    for module in modules:
+        require(registered.get(module) == definitions["PyInit_" + module][0],
+                f"Python builtin is not registered to its initializer: {path}: {module}")
+
+    def dynamic_value(tag):
+        values = [value for kind, value in dynamic if kind == tag]
+        require(len(values) <= 1, f"Ambiguous Python relocation metadata: {path}")
+        return values[0] if values else None
+
+    require(not any(tag in (17, 18, 19, 35, 36, 37) for tag, value in dynamic),
+            f"Unsupported Python REL/RELR relocations: {path}")
+    relocations = []
+    for address_tag, size_tag, format_tag, expected in ((7, 8, 9, 24), (23, 2, 20, 7)):
+        address, size, format_value = map(dynamic_value, (address_tag, size_tag, format_tag))
+        if address is None and size is None and format_value is None:
+            continue
+        require(address is not None and size is not None and format_value == expected and
+                size % 24 == 0 and 0 < size // 24 <= 65536,
+                f"Malformed Python RELA relocation table: {path}")
+        offset = location(address, size)
+        for entry in range(offset, offset + size, 24):
+            target, info, addend = struct.unpack_from("<QQq", data, entry)
+            kind, symbol = info & 0xffffffff, info >> 32
+            require(kind in (0, 1024, 1025, 1026, 1027) and symbol < symbols[5] // 24,
+                    f"Unsupported Python builtin relocation type: {path}")
+            if kind == 0:
+                continue
+            width = struct.unpack_from("<Q", data, symbols[4] + symbol * 24 + 16)[0] if kind == 1024 else 8
+            require(width > 0, f"Invalid Python COPY relocation size: {path}")
+            relocations.append((target, target + width))
+    require(not any(start < high and low < end for start, end in relocations for low, high in protected),
+            f"Relocation can overwrite Python builtin evidence: {path}")
+    return set(modules)
+
+
 def sensor_python_extensions(read, stat_info, link_target, children, runtime_parents, owner):
     target = link_target("/usr/bin/python3")
     require(target is not None and re.fullmatch(r"python3\.[0-9]+", PurePosixPath(target).name),
@@ -518,8 +648,19 @@ def sensor_python_extensions(read, stat_info, link_target, children, runtime_par
     entries = children(folder)
     require(entries is not None, f"Missing Python native module directory: {folder}")
     suffix = ".cpython-" + version.removeprefix("python").replace(".", "") + "-aarch64-linux-gnu.so"
+    modules = ("_posixsubprocess", "fcntl", "select", "math")
+    missing = tuple(module for module in modules if module + suffix not in entries)
+    builtins = set()
+    if missing:
+        try:
+            builtins = python_builtin_modules(read(program), program, missing)
+        except ValueError as error:
+            raise ValueError(f"Missing Python native sensor module or verified builtin: "
+                             f"{folder}/{missing[0] + suffix}: {error}") from error
     extensions = []
-    for module in ("_posixsubprocess", "fcntl", "select", "math"):
+    for module in modules:
+        if module in builtins:
+            continue
         name = module + suffix
         require(name in entries, f"Missing Python native sensor module: {folder}/{name}")
         extensions.append(folder + "/" + name)

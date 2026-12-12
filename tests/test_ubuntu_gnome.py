@@ -117,6 +117,145 @@ def arm64_elf(needed=(), interpreter=None, machine=183, *, runpath=None):
             + strings + dynamic + interp)
 
 
+def python_builtin_elf(modules=("_posixsubprocess", "fcntl", "select", "math"), *, relocation=None):
+    """Construct a non-PIE interpreter with a mapped, terminated CPython inittab."""
+    address = 0x400000
+    data = bytearray(64 + 3 * 56)
+
+    def append(value, alignment=1):
+        data.extend(b"\0" * (-len(data) % alignment))
+        offset = len(data)
+        data.extend(value)
+        return offset
+
+    interp = INTERPRETER.encode() + b"\0"
+    interp_offset = append(interp)
+    strings = bytearray(b"\0libc.so.6\0")
+    symbol_names = ["PyImport_Inittab", *("PyInit_" + name for name in modules)]
+    name_offsets = []
+    for name in symbol_names:
+        name_offsets.append(len(strings))
+        strings.extend(name.encode() + b"\0")
+    strings_offset = append(strings)
+    code_offset = append(b"\0" * (4 * len(modules)), 4)
+    module_names = [append(name.encode() + b"\0") for name in modules]
+    table = b"".join(struct.pack("<QQ", address + name, address + code_offset + index * 4)
+                     for index, name in enumerate(module_names)) + b"\0" * 16
+    table_offset = append(table, 8)
+    pointer_offset = append(struct.pack("<Q", address + table_offset), 8)
+    symbols = bytearray(24)
+    symbols.extend(struct.pack("<IBBHQQ", name_offsets[0], 0x11, 0, 4, address + pointer_offset, 8))
+    for index, name in enumerate(name_offsets[1:]):
+        symbols.extend(struct.pack("<IBBHQQ", name, 0x12, 0, 1, address + code_offset + index * 4, 4))
+    symbols_offset = append(symbols, 8)
+    relocation_tags = []
+    if relocation is not None:
+        target = {"pointer": pointer_offset, "table": table_offset, "code": code_offset,
+                  "strings": strings_offset, "symbols": symbols_offset}.get(relocation, len(data))
+        if relocation == "unrelated":
+            append(b"\0" * 8)
+        relocation_offset = append(struct.pack("<QQq", address + target, 1027, 0), 8)
+        relocation_tags = [(7, address + relocation_offset), (8, 24), (9, 24)]
+    dynamic = b"".join(struct.pack("<qQ", tag, value) for tag, value in (
+        (1, 1), (5, address + strings_offset), (10, len(strings)),
+        (6, address + symbols_offset), (11, 24), *relocation_tags, (0, 0)))
+    dynamic_offset = append(dynamic, 8)
+    sections_offset = append(b"\0" * (5 * 64), 8)
+    sections = ((0,) * 10,
+                (0, 1, 6, address + code_offset, code_offset, 4 * len(modules), 0, 0, 4, 0),
+                (0, 3, 2, address + strings_offset, strings_offset, len(strings), 0, 0, 1, 0),
+                (0, 11, 2, address + symbols_offset, symbols_offset, len(symbols), 2, 1, 8, 24),
+                (0, 1, 3, address + table_offset, table_offset, len(table) + 8, 0, 0, 8, 0))
+    for index, section in enumerate(sections):
+        struct.pack_into("<IIQQQQIIQQ", data, sections_offset + index * 64, *section)
+    struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, b"\x7fELF\x02\x01\x01" + b"\0" * 9,
+                     2, 183, 1, 0, 64, sections_offset, 0, 64, 56, 3, 64, 5, 0)
+    for index, segment in enumerate((
+            (1, 5, 0, address, address, len(data), len(data), 4096),
+            (2, 4, dynamic_offset, address + dynamic_offset, address + dynamic_offset,
+             len(dynamic), len(dynamic), 8),
+            (3, 4, interp_offset, address + interp_offset, address + interp_offset,
+             len(interp), len(interp), 1))):
+        struct.pack_into("<IIQQQQQQ", data, 64 + index * 56, *segment)
+    return bytes(data)
+
+
+class PythonBuiltinTests(unittest.TestCase):
+    modules = ("_posixsubprocess", "fcntl", "select", "math")
+
+    def verify(self, data):
+        return desktop.python_builtin_modules(data, "/usr/bin/python3.14", self.modules)
+
+    def test_defined_functions_must_match_the_registered_module_names(self):
+        self.assertEqual(self.verify(python_builtin_elf()), set(self.modules))
+
+    def test_strings_and_unregistered_init_functions_do_not_prove_builtins(self):
+        strings = b"\0".join(("PyInit_" + name).encode() for name in self.modules)
+        for data in (arm64_elf(("libc.so.6",), INTERPRETER) + strings,
+                     python_builtin_elf(("_posixsubprocess", "fcntl", "select"))):
+            with self.subTest(size=len(data)), self.assertRaises(ValueError):
+                self.verify(data)
+
+    def test_loader_relocations_cannot_overwrite_builtin_evidence(self):
+        self.assertEqual(self.verify(python_builtin_elf(relocation="unrelated")), set(self.modules))
+        for target in ("pointer", "table", "code", "strings", "symbols"):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "Relocation can overwrite"):
+                self.verify(python_builtin_elf(relocation=target))
+        data = bytearray(python_builtin_elf(relocation="unrelated"))
+        dynamic = struct.unpack_from("<Q", data, 64 + 56 + 8)[0]
+        for label, offset, value in (("REL", dynamic + 5 * 16, 17),
+                                     ("RELR", dynamic + 5 * 16, 36),
+                                     ("bad RELA entry size", dynamic + 7 * 16 + 8, 8)):
+            malformed = bytearray(data)
+            struct.pack_into("<Q", malformed, offset, value)
+            with self.subTest(fault=label), self.assertRaises(ValueError):
+                self.verify(bytes(malformed))
+
+    def test_invalid_builtin_evidence_fails_closed(self):
+        original = python_builtin_elf()
+        header = struct.unpack_from("<16sHHIQQQIHHHHHH", original)
+        sections_offset = header[6]
+        sections = [struct.unpack_from("<IIQQQQIIQQ", original, sections_offset + index * 64)
+                    for index in range(header[12])]
+        symbols = sections[3][4]
+        table = sections[4][4]
+        pointer = table + 16 * (len(self.modules) + 1)
+        address = 0x400000
+        function = address + sections[1][4]
+        faults = (
+            ("PIE", "<H", 16, 3),
+            ("wrong architecture", "<H", 18, 62),
+            ("truncated sections", "<Q", 40, len(original) - 1),
+            ("no dynamic symbols", "<I", sections_offset + 3 * 64 + 4, 2),
+            ("bad symbol size", "<Q", sections_offset + 3 * 64 + 56, 8),
+            ("symbols outside file", "<Q", sections_offset + 3 * 64 + 24, len(original)),
+            ("invalid strings link", "<I", sections_offset + 3 * 64 + 40, 99),
+            ("bad dynamic symtab", "<Q", struct.unpack_from("<Q", original, 64 + 56 + 8)[0] + 3 * 16 + 8, 0),
+            ("bad symbol name", "<I", symbols + 48, sections[2][5]),
+            ("undefined function", "<H", symbols + 48 + 6, 0),
+            ("object instead of function", "<B", symbols + 48 + 4, 0x11),
+            ("local function", "<B", symbols + 48 + 4, 0x02),
+            ("hidden function", "<B", symbols + 48 + 5, 2),
+            ("nonexecutable section", "<Q", sections_offset + 64 + 8, 2),
+            ("nonexecutable segment", "<I", 64 + 4, 4),
+            ("function outside file", "<Q", symbols + 48 + 8, address + len(original)),
+            ("invalid inittab object size", "<Q", symbols + 24 + 16, 16),
+            ("unmapped inittab", "<Q", pointer, 0),
+            ("early terminator", "<Q", table, 0),
+            ("unregistered functions", "<QQ", table, 0, 0),
+            ("wrong initializer", "<Q", table + 8, function + 4),
+            ("duplicate module name", "<Q", table + 16, struct.unpack_from("<Q", original, table)[0]),
+            ("aliased functions", "<Q", symbols + 72 + 8, function),
+            ("unmapped module name", "<Q", table, address + len(original)),
+            ("unterminated registration", "<QQ", table + 16 * len(self.modules), address + 1, 0),
+        )
+        for label, format_string, offset, *values in faults:
+            data = bytearray(original)
+            struct.pack_into(format_string, data, offset, *values)
+            with self.subTest(fault=label), self.assertRaises(ValueError):
+                self.verify(bytes(data))
+
+
 class OwnedRoot(desktop.RootTree):
     """Exercise the real filesystem reader while simulating fakeroot ownership."""
     def __init__(self, root):
@@ -280,6 +419,55 @@ class UbuntuGnomeTests(unittest.TestCase):
         for path in ("persist/registry/registry/example.json", "registry/example.json"):
             self.put(SENSOR_ROOT + "/" + path, '{"synthetic": true}\n')
         self.put(SENSOR_ROOT + "/persist/registry/sns_reg_version", "1\n")
+
+    def test_sensor_modules_support_shared_builtin_and_mixed_layouts(self):
+        modules = ("_posixsubprocess", "fcntl", "select", "math")
+        for builtins in ((), modules, ("fcntl", "math")):
+            with self.subTest(builtins=builtins):
+                self.put("/usr/bin/python3.14", python_builtin_elf(builtins) if builtins else
+                         arm64_elf(("libc.so.6",), INTERPRETER), 0o755)
+                for module in modules:
+                    path = "/usr/lib/python3.14/lib-dynload/" + module + ".cpython-314-aarch64-linux-gnu.so"
+                    self.put(path, arm64_elf(("libc.so.6",)))
+                    if module in builtins:
+                        self.remove(path)
+                self.install()
+                self.audit()
+
+    def test_missing_sensor_extension_without_builtin_fails_before_writes(self):
+        before = {path: self.tree.read(path)
+                  for path in ("/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow")}
+        self.remove("/usr/lib/python3.14/lib-dynload/select.cpython-314-aarch64-linux-gnu.so")
+        self.put("/usr/bin/python3.14", arm64_elf(("libc.so.6",), INTERPRETER) + b"PyInit_select\0", 0o755)
+        with self.assertRaisesRegex(ValueError, "Missing Python native sensor module or verified builtin"):
+            self.install()
+        for path, expected in before.items():
+            self.assertEqual(self.tree.read(path), expected, path)
+        self.assertIsNone(self.tree.stat("/home/psyche"))
+        self.assertIsNone(self.tree.stat(SCHEMAS + "/gschemas.compiled"))
+
+    def test_builtin_python_still_requires_its_native_dependency_closure(self):
+        data = python_builtin_elf()
+        self.put("/usr/bin/python3.14", data, 0o755)
+        for module in ("_posixsubprocess", "fcntl", "select", "math"):
+            self.remove("/usr/lib/python3.14/lib-dynload/" + module + ".cpython-314-aarch64-linux-gnu.so")
+        self.install()
+        self.put("/usr/bin/python3.14", data.replace(b"libc.so.6\0", b"lost.so.6\0"), 0o755)
+        with self.assertRaisesRegex(ValueError, "Unresolved native sensor dependency"):
+            self.install()
+        with self.assertRaisesRegex(ValueError, "Unresolved native sensor dependency"):
+            self.audit()
+
+    def test_existing_shared_module_is_checked_even_if_also_builtin(self):
+        self.put("/usr/bin/python3.14", python_builtin_elf(), 0o755)
+        self.remove("/usr/lib/python3.14/lib-dynload/fcntl.cpython-314-aarch64-linux-gnu.so")
+        self.install()
+        self.put("/usr/lib/python3.14/lib-dynload/select.cpython-314-aarch64-linux-gnu.so",
+                 arm64_elf(("libc.so.6",), machine=62))
+        with self.assertRaisesRegex(ValueError, "native ELF64 little-endian AArch64"):
+            self.install()
+        with self.assertRaisesRegex(ValueError, "native ELF64 little-endian AArch64"):
+            self.audit()
 
     def install(self, environment=None, desktop_name="gnome", distro="ubuntu"):
         desktop.install(self.root, desktop_name, environ=environment or {}, distro=distro)
