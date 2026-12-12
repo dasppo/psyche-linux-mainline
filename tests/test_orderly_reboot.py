@@ -493,6 +493,100 @@ class OrderlyReboot(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.trace.call_args_list][-2:],
                          ["raw-exec", "finish-error"])
 
+    def systemd(self):
+        executable = self.root / "systemd"
+        executable.write_bytes(b"ELF")
+        self.init.unlink()
+        self.init.symlink_to(executable)
+        runtime = self.root / "systemd-runtime"
+        runtime.mkdir()
+        unit = self.root / "prepare.service"
+        unit.write_bytes((ROOT / "services/systemd/etc/systemd/system/"
+                         "psyche-reboot-prepare.service").read_bytes())
+        enabled = self.root / "reboot.target.wants/prepare.service"
+        enabled.parent.mkdir()
+        enabled.symlink_to(unit)
+        argument = runtime / "reboot-param"
+        for key, value in (("SYSTEMD_RUNTIME", runtime), ("SYSTEMD_UNIT", unit),
+                           ("SYSTEMD_ENABLED", enabled), ("SYSTEMD_REBOOT_ARGUMENT", argument)):
+            self.enterContext(mock.patch.object(reboot, key, value))
+        self.enterContext(mock.patch.object(reboot.os, "access", return_value=True))
+        return argument, enabled
+
+    def test_systemd_request_and_late_preparation_return_to_pid1(self):
+        argument, _ = self.systemd()
+        driver = self.usb_driver()
+        self.assertEqual(reboot.main(["bootloader"]), 0)
+        self.run.assert_called_once_with(
+            [reboot.SYSTEMCTL, "reboot", "--reboot-argument=bootloader"], check=True)
+        self.assertEqual((driver / "unbind").read_text(), "")
+        argument.write_text("bootloader\n")
+        self.assertEqual(reboot.main(["--prepare-systemd"]), 0)
+        self.assertFalse((self.state / "request").exists())
+        self.assertEqual((driver / "unbind").read_text(), "controller0")
+        self.sleep.assert_called_once_with(reboot.USB_UNBIND_SETTLE_SECONDS)
+        self.execute.assert_not_called()
+        self.assertEqual(self.trace.call_args.args[0], "systemd-prepared")
+        self.assertEqual(reboot.main(["--prepare-systemd"]), 0)
+        self.assertEqual(self.sleep.call_count, 1)
+
+    def test_systemd_normal_reboot_clears_request_without_usb_teardown(self):
+        self.systemd()
+        request = self.pending()
+        with mock.patch.object(reboot, "unbind_usb_controllers") as unbind:
+            self.assertEqual(reboot.main([]), 0)
+            self.run.assert_called_once_with([reboot.SYSTEMCTL, "reboot"], check=True)
+            self.assertFalse(request.exists())
+            self.assertEqual(reboot.main(["--prepare-systemd"]), 0)
+        unbind.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_systemd_preparation_requires_pid1_bootloader_argument(self):
+        argument, _ = self.systemd()
+        for value in (None, "", "recovery\n"):
+            with self.subTest(value=value):
+                if value is not None:
+                    argument.write_text(value)
+                request = self.pending()
+                with mock.patch.object(reboot, "unbind_usb_controllers") as unbind:
+                    self.assertEqual(reboot.main(["--prepare-systemd"]), 1)
+                    self.assertFalse(request.exists())
+                unbind.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_systemd_preparation_discards_a_stale_request(self):
+        argument, _ = self.systemd()
+        argument.write_text("bootloader\n")
+        request = self.pending(b"other-boot\nbootloader\n")
+        with mock.patch.object(reboot, "unbind_usb_controllers") as unbind:
+            self.assertEqual(reboot.main(["--prepare-systemd"]), 1)
+        self.assertFalse(request.exists())
+        unbind.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_systemd_request_requires_enabled_late_shutdown_unit(self):
+        _, enabled = self.systemd()
+        enabled.unlink()
+        self.assertEqual(reboot.main(["bootloader"]), 1)
+        self.assertFalse(self.state.exists())
+        self.run.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_systemd_failed_reboot_request_is_removed(self):
+        self.systemd()
+        self.run.side_effect = subprocess.CalledProcessError(1, "systemctl")
+        self.assertEqual(reboot.main(["bootloader"]), 1)
+        self.assertFalse((self.state / "request").exists())
+        self.execute.assert_not_called()
+
+    def test_shutdown_entries_cannot_use_the_other_init_system(self):
+        self.assertEqual(reboot.main(["--prepare-systemd"]), 1)
+        self.assertFalse(self.state.exists())
+        self.systemd()
+        self.assertEqual(reboot.main(["--finish"]), 1)
+        self.assertFalse(self.state.exists())
+        self.execute.assert_not_called()
+
     def test_rootfs_and_rescue_install_their_correct_reboot_paths(self):
         build = (ROOT / "tools/build_mainline_rootfs.sh").read_text()
         self.assertIn('::shutdown:/sbin/openrc shutdown\n', build)

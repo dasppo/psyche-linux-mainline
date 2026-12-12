@@ -592,6 +592,7 @@ class SessionSwitchTests(unittest.TestCase):
         bindir.mkdir()
         commands = {
             "rc-service": """#!/bin/sh
+printf 'rc-service %s\\n' "$*" >> "$FAKE_STATE/manager-log"
 case "$1 $2" in
   "sddm status") [ -f "$FAKE_STATE/running" ] ;;
   "sddm start")
@@ -602,6 +603,21 @@ case "$1 $2" in
         cp "$FAKE_STATE/new-session" "$FAKE_STATE/sessions/c1"
     fi ;;
   "sddm stop") printf 'stop\\n' >> "$FAKE_STATE/log"; exit 1 ;;
+  *) exit 2 ;;
+esac
+""",
+            "systemctl": """#!/bin/sh
+printf 'systemctl %s\\n' "$*" >> "$FAKE_STATE/manager-log"
+case "$*" in
+  "is-active --quiet sddm.service") [ -f "$FAKE_STATE/running" ] ;;
+  "start sddm.service")
+    printf 'start\\n' >> "$FAKE_STATE/log"
+    [ ! -f "$FAKE_STATE/start-fails" ] || exit 1
+    : > "$FAKE_STATE/running"
+    if [ -f "$FAKE_STATE/new-session" ]; then
+        cp "$FAKE_STATE/new-session" "$FAKE_STATE/sessions/c1"
+    fi ;;
+  "stop sddm.service") printf 'stop\\n' >> "$FAKE_STATE/log"; exit 1 ;;
   *) exit 2 ;;
 esac
 """,
@@ -666,6 +682,14 @@ esac
         log = self.state / "log"
         return log.read_text().splitlines() if log.exists() else []
 
+    def manager_calls(self):
+        log = self.state / "manager-log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def configure_init(self, init_system):
+        Path(self.env["PSYCHE_DESKTOP_CONFIG"]).write_text(
+            f"desktop=kde\nservice=sddm\ninit_system={init_system}\n")
+
     def test_round_trip_preserves_running_desktop_on_its_actual_vt(self):
         (self.state / "running").touch()
         self.session(active="yes", state="active")
@@ -683,6 +707,65 @@ esac
         self.assertTrue((self.state / "running").exists())
         self.assertEqual((self.state / "active").read_text(), "tty9\n")
         self.assertEqual(self.actions(), ["start", "activate c1"])
+        self.assertEqual(self.manager_calls(), ["rc-service sddm status", "rc-service sddm start"])
+
+    def test_explicit_openrc_keeps_the_original_service_commands(self):
+        self.configure_init("openrc")
+        (self.state / "new-session").write_text(self.properties(vt=9))
+        self.switch("desktop")
+        self.assertEqual(self.actions(), ["start", "activate c1"])
+        self.assertEqual(self.manager_calls(), ["rc-service sddm status", "rc-service sddm start"])
+
+    def test_systemd_checks_and_starts_the_configured_service_unit(self):
+        self.configure_init("systemd")
+        (self.state / "new-session").write_text(self.properties(vt=9))
+        self.switch("desktop")
+        self.assertTrue((self.state / "running").exists())
+        self.assertEqual((self.state / "active").read_text(), "tty9\n")
+        self.assertEqual(self.actions(), ["start", "activate c1"])
+        self.assertEqual(self.manager_calls(), ["systemctl is-active --quiet sddm.service",
+                                               "systemctl start sddm.service"])
+
+    def test_running_systemd_service_waits_for_session_without_restarting(self):
+        self.configure_init("systemd")
+        (self.state / "running").touch()
+        (self.state / "pending-session").write_text(self.properties(vt=9))
+        self.env["PSYCHE_DESKTOP_WAIT_SECONDS"] = "1"
+        self.switch("desktop")
+        self.assertEqual(self.actions(), ["wait", "activate c1"])
+        self.assertEqual(self.manager_calls(), ["systemctl is-active --quiet sddm.service"])
+
+    def test_systemd_start_failure_keeps_console_available(self):
+        self.configure_init("systemd")
+        (self.state / "start-fails").touch()
+        result = self.switch("desktop", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.actions(), ["start", "chvt 1"])
+        self.assertEqual(self.manager_calls(), ["systemctl is-active --quiet sddm.service",
+                                               "systemctl start sddm.service"])
+
+    def test_systemd_round_trip_preserves_the_graphical_session(self):
+        self.configure_init("systemd")
+        (self.state / "running").touch()
+        self.session(vt=9, active="yes", state="active")
+        (self.state / "active").write_text("tty9\n")
+        self.switch()
+        self.assertEqual((self.state / "active").read_text(), "tty1\n")
+        self.switch()
+        self.assertEqual((self.state / "active").read_text(), "tty9\n")
+        self.assertTrue((self.state / "running").exists())
+        self.assertEqual(self.actions(), ["chvt 1", "activate c1"])
+        self.assertEqual(self.manager_calls(), [])
+
+    def test_unknown_init_is_rejected_without_service_or_vt_changes(self):
+        for init_system in ("sysvinit", "unknown", "systemd extra"):
+            with self.subTest(init_system=init_system):
+                self.configure_init(init_system)
+                result = self.switch("console", check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unsupported init system", result.stderr)
+                self.assertEqual(self.actions(), [])
+                self.assertEqual(self.manager_calls(), [])
 
     def test_waits_for_session_registration_after_start(self):
         (self.state / "pending-session").write_text(self.properties(vt=9))

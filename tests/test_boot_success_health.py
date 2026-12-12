@@ -70,6 +70,19 @@ class BootSuccessHealth(unittest.TestCase):
     def check(self):
         return health.healthy_boot(self.config, self.root)
 
+    def test_systemd_checks_native_units(self):
+        (self.root / "run/systemd/system").mkdir(parents=True)
+        self.check()
+        self.assertEqual([call.args[0] for call in self.service.call_args_list], [
+            ["systemctl", "is-active", "--quiet", f"{service}.service"]
+            for service in ("sshd", "psyche-keyd", "psyche-charge-guard", "display-manager")])
+
+    def test_systemd_rejects_inactive_required_unit(self):
+        (self.root / "run/systemd/system").mkdir(parents=True)
+        self.service.return_value = SimpleNamespace(returncode=3)
+        with self.assertRaisesRegex(RuntimeError, "required desktop boot service"):
+            self.check()
+
     def test_healthy_desktop_resolves_the_partition_parent(self):
         health.validate_config(self.config)
         disk, boot_id = self.check()
