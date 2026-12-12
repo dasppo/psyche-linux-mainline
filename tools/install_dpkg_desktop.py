@@ -27,6 +27,7 @@ from pathlib import Path, PurePosixPath
 
 import desktop_profile
 from deb_closure import parse_index
+import gnome_user_settings
 from verify_kernel_bundle import require
 
 
@@ -1063,6 +1064,9 @@ def desktop_links(desktop="kde"):
     if desktop == "gnome":
         for name in SLEEP_TARGETS:
             links[f"/etc/systemd/system/{name}.target"] = "/dev/null"
+        for name in ("org.gnome.SettingsDaemon.Wwan.service",
+                     "org.gnome.SettingsDaemon.Wwan.target"):
+            links[f"/etc/systemd/user/{name}"] = "/dev/null"
     for unit in USER_UNITS:
         links[f"/etc/systemd/user/default.target.wants/{unit}"] = f"/usr/lib/systemd/user/{unit}"
     for unit in SENSOR_UNITS:
@@ -1086,6 +1090,7 @@ def update_shadow(tree, user, password):
 
 
 def install(rootfs, desktop, environ=None, distro="debian"):
+    """Install into an exclusively owned offline tree, with no live home mounts."""
     import distro_profile
     profile = distro_profile.validate_desktop(distro, desktop)
     environ = os.environ if environ is None else environ
@@ -1133,6 +1138,10 @@ def install(rootfs, desktop, environ=None, distro="debian"):
                 f"Missing desktop unit: {target}")
     require(user not in groups or int(groups[user][2]) == gid,
             "Existing desktop group has a different GID")
+    settings_plan = None
+    if desktop == "gnome":
+        settings_plan = gnome_user_settings.preflight(
+            tree.read, tree.stat, tree.link, tree.children, account)
     groups.setdefault(user, [user, "x", str(gid), ""])
     for group in GROUPS:
         members = set(filter(None, groups[group][3].split(",")))
@@ -1164,12 +1173,18 @@ def install(rootfs, desktop, environ=None, distro="debian"):
         owner = (uid, gid) if personal else (0, 0)
         mode = 0o755 if path == SENSOR_HELPER or path.endswith(".sh") else (0o600 if personal else 0o644)
         tree.write(path, data, mode, owner)
+    if settings_plan is not None:
+        gnome_user_settings.apply(rootfs, settings_plan)
     expected = profile["daemon_account"]
     daemon = passwd[expected["user"]]
     tree.directory(expected["home"], 0o750, (int(daemon[2]), int(daemon[3])))
     for path, target in links.items():
         require(target == "/dev/null" or tree.stat(target) is not None, f"Missing desktop unit: {target}")
         tree.symlink(path, target)
+    if desktop == "gnome":
+        audit_desktop(tree.read, tree.stat, tree.link, account,
+                      environ.get("PSYCHE_ROOT_PASSWORD_HASH", ""),
+                      tree.children, desktop, distro)
 
 
 def audit_desktop(read, stat_info, link_target, account, root_password_hash="", children=None,
@@ -1230,14 +1245,18 @@ def audit_desktop(read, stat_info, link_target, account, root_password_hash="", 
     for path, target in desktop_links(desktop).items():
         require(link_target(path) == target, f"Desktop unit is not enabled: {path}")
         require(target == "/dev/null" or stat_info(target) is not None, f"Enabled desktop unit target is absent: {target}")
+    if desktop == "gnome":
+        gnome_user_settings.audit(read, stat_info, link_target, children, account)
     require(stat_info("/etc/systemd/system/psyche-dpkg-configure.service") is None and
             link_target("/etc/systemd/system/multi-user.target.wants/psyche-dpkg-configure.service") is None,
             "A configured desktop image must not defer package configuration to first boot")
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("rootfs")
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        epilog="Use an exclusively owned offline staging tree; no live home or dconf writer may access it.")
+    parser.add_argument("rootfs", help="exclusively owned offline staging directory")
     parser.add_argument("--desktop", choices=("console", "kde", "gnome"), default="kde")
     parser.add_argument("--distro", choices=("debian", "ubuntu"), default="debian")
     parser.add_argument("--check", action="store_true", help="validate installed settings without writing")

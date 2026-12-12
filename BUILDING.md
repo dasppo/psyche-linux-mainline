@@ -134,6 +134,8 @@ Alpine packages are installed offline. `glib-compile-schemas` generates the
 architecture-independent GSettings cache required when the desktop portal
 starts. Ubuntu GNOME requires host `glib-compile-schemas` and `gsettings` to
 compile and inspect its desktop defaults without executing ARM64 programs.
+User-settings migration also requires host `dconf` and `libglib-2.0.so.0` for
+isolated validation and compilation of the editable dconf database.
 Supply the following paths as environment variables:
 
 | Variable | Input |
@@ -408,10 +410,41 @@ The Ubuntu defaults enable GNOME's on-screen keyboard and automatic rotation,
 set five-minute idle blanking, and disable automatic suspend, screen locking
 and GNOME's handling of the power and volume keys. The board key daemon handles
 those keys. The systemd sleep, suspend, hibernate, hybrid-sleep and
-suspend-then-hibernate targets are masked. GSettings defaults remain editable
-by the user. Assembly compiles the base's schemas with the host GLib in strict
-mode and checks the resulting values in Ubuntu and GDM contexts; missing
-schemas, unknown keys or conflicting desktop-specific overrides fail assembly.
+suspend-then-hibernate targets are masked. The GNOME WWAN user service and target
+are masked as well; this profile does not enable modem integration. GSettings
+defaults remain editable by the user. Assembly compiles the base's schemas with
+the host GLib in strict mode and checks the resulting values in Ubuntu and GDM
+contexts; missing schemas, unknown keys or conflicting desktop-specific
+overrides fail assembly.
+
+Run the installer only on a detached, offline staging tree that you own
+exclusively from preflight through the final audit. No target session, live home
+bind mount, dconf writer or second installer may access that tree during the
+migration. Runtime-file checks, content comparisons and atomic rename do not
+provide mutual exclusion against another writer.
+
+During installation, the editable per-user dconf database is migrated so only
+`/org/gnome/desktop/interface/scaling-factor` is set to typed `uint32 2`.
+Non-target values and their serialized data are preserved. If an existing
+database changes, its original bytes are retained in a same-directory
+`user.backup-<sha256>` file; no backup is created when there is no existing
+database to preserve. Existing `monitors.xml` is XML-validated and left untouched;
+no monitor identity or layout is fabricated. This interface setting is not
+Mutter's effective Wayland output scale.
+
+Profile checks cover `/etc/dconf/profile/user`, its standard fallback locations
+under `/usr/local/share` and `/usr/share`, and the standard runtime profile and
+database paths. Profiles using `system-db` are rejected because their compiled
+lock tables are not validated. Custom `XDG_DATA_DIRS` or `XDG_RUNTIME_DIR`
+redirections and other environment-specific profile locations are outside this
+migration's validation scope.
+
+The GNOME profile adds `avahi-daemon`, `gnome-keyring`, and
+`libpam-gnome-keyring` as package roots. Keep `packages.txt` entries
+unversioned; select and record exact versions from the authenticated Ubuntu
+arm64 package indexes used for the chosen base. The profile does not request
+Evolution Data Server or ModemManager as package roots, and the resolved package
+set must be checked for unintended dependencies.
 
 The interface `scaling-factor=2` default does not set Mutter's Wayland monitor
 scale. In **Settings → Displays**, select **200%**, apply it and confirm the

@@ -2,19 +2,22 @@
 """Ubuntu GNOME assembly against an independent, entirely offline rootfs.
 
 The target ELF files contain program headers and dependency names, not runnable
-code. Only the host GLib compiler and host gsettings may execute in these tests.
+code. Only host GLib, gsettings and offline dconf operations may execute here.
 Numeric owners are recorded in memory so running the suite never requires root.
 """
+from collections.abc import MutableMapping
 import hashlib
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -305,21 +308,488 @@ class PythonCollectionsAliasTests(unittest.TestCase):
                     desktop.check_python_collections_abc_alias(damaged, "collections/__init__.py")
 
 
+class _Owners(MutableMapping):
+    """Keep the path-based fixture API, but attach each owner to an inode."""
+    def __init__(self, tree):
+        self.tree = tree
+        self.by_inode = {}
+        self.paths = set()
+        self.descriptors = {}
+
+    def __getitem__(self, path):
+        try:
+            metadata = self.tree._path_metadata(path)
+        except FileNotFoundError:
+            raise KeyError(path) from None
+        return self.by_inode[(metadata.st_dev, metadata.st_ino)]
+
+    def set_descriptor(self, descriptor, owner):
+        metadata = self.tree._real_fstat(descriptor)
+        key = metadata.st_dev, metadata.st_ino
+        if key not in self.descriptors:
+            # Retain the inode until fixture cleanup so unlink/recreate cannot
+            # inherit an old owner's entry through host inode-number reuse.
+            self.descriptors[key] = os.dup(descriptor)
+        previous = self.by_inode.get(key, (0, 0))
+        self.by_inode[key] = tuple(old if new == -1 else new
+                                   for old, new in zip(previous, owner))
+
+    def __setitem__(self, path, owner):
+        self.tree._path_metadata(path)
+        descriptor = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+        try:
+            self.set_descriptor(descriptor, owner)
+        finally:
+            os.close(descriptor)
+        self.paths.add(Path(path))
+
+    def __delitem__(self, path):
+        metadata = self.tree._path_metadata(path)
+        del self.by_inode[(metadata.st_dev, metadata.st_ino)]
+
+    def __iter__(self):
+        for path in self.paths:
+            try:
+                self[path]
+            except (OSError, KeyError):
+                continue
+            yield path
+
+    def __len__(self):
+        return sum(1 for _ in self)
+
+    def close(self):
+        for descriptor in self.descriptors.values():
+            os.close(descriptor)
+        self.descriptors.clear()
+
+
 class OwnedRoot(desktop.RootTree):
-    """Exercise the real filesystem reader while simulating fakeroot ownership."""
+    """Exercise real paths and descriptors while simulating numeric ownership."""
     def __init__(self, root):
         super().__init__(root)
-        self.owners = {}
+        self._real_stat = os.stat
+        self._real_fstat = os.fstat
+        self.owners = _Owners(self)
 
     def stat(self, path):
         metadata = super().stat(path)
-        return (metadata[0], *self.owners.get(self.path(path), (0, 0))) if metadata else None
+        if metadata is None:
+            return None
+        information = self.os_stat(self.path(path))
+        return metadata[0], information.st_uid, information.st_gid
+
+    def _descriptor_path(self, descriptor):
+        try:
+            # An open unlinked inode remains usable, even without a pathname.
+            return Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+        except OSError:
+            return None
+
+    def _path_metadata(self, path):
+        path = Path(path)
+        resolved = Path(os.path.abspath(path.parent.resolve(strict=True) / path.name))
+        if not resolved.is_relative_to(self.root):
+            raise AssertionError("fixture ownership escaped the temporary root")
+        return self._real_stat(path, follow_symlinks=False)
+
+    def _owned_metadata(self, metadata):
+        fields = list(metadata)
+        fields[4:6] = self.owners.by_inode.get((metadata.st_dev, metadata.st_ino), (0, 0))
+        attributes = {name: getattr(metadata, name) for name in dir(metadata)
+                      if name.startswith("st_") and name not in ("st_uid", "st_gid")}
+        return os.stat_result(fields, attributes)
 
     def chown(self, path, uid, gid):
-        path = Path(path)
-        if not path.is_relative_to(self.root):
-            raise AssertionError("fixture ownership escaped the temporary root")
         self.owners[path] = (uid, gid)
+
+    def fchown(self, descriptor, uid, gid):
+        self._real_fstat(descriptor)
+        path = self._descriptor_path(descriptor)
+        if path is None or not path.is_relative_to(self.root):
+            raise AssertionError("fixture descriptor ownership escaped the temporary root")
+        self.owners.set_descriptor(descriptor, (uid, gid))
+
+    def fstat(self, descriptor):
+        metadata = self._real_fstat(descriptor)
+        path = self._descriptor_path(descriptor)
+        if path is None or not path.is_relative_to(self.root):
+            return metadata
+        return self._owned_metadata(metadata)
+
+    def os_stat(self, path, *, dir_fd=None, follow_symlinks=True):
+        metadata = self._real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if isinstance(path, int):
+            resolved = self._descriptor_path(path)
+        else:
+            resolved = Path(os.fsdecode(path))
+            if not resolved.is_absolute() and dir_fd is not None:
+                parent = self._descriptor_path(dir_fd)
+                if parent is None:
+                    return metadata
+                resolved = parent / resolved
+            if follow_symlinks:
+                resolved = resolved.resolve(strict=True)
+            else:
+                resolved = Path(os.path.abspath(resolved.parent.resolve(strict=True) / resolved.name))
+        if resolved is None or not resolved.is_relative_to(self.root):
+            return metadata
+        return self._owned_metadata(metadata)
+
+    def settings_os(self):
+        proxy = SimpleNamespace(**vars(os))
+        proxy.stat = self.os_stat
+        proxy.fstat = self.fstat
+        proxy.fchown = self.fchown
+        return proxy
+
+
+class OwnedRootTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="psyche-owned-root-test-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.tree = OwnedRoot(self.root)
+        self.addCleanup(self.tree.owners.close)
+
+    def test_path_and_descriptor_views_share_owners_and_preserve_stat_fields(self):
+        path = self.root / "user"
+        path.write_bytes(b"database")
+        original = path.stat()
+        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        with path.open("rb") as source:
+            self.assertEqual(self.tree.stat("/user")[1:], (0, 0))
+            self.assertEqual((self.tree.fstat(source.fileno()).st_uid,
+                              self.tree.fstat(source.fileno()).st_gid), (0, 0))
+            self.tree.owners[path] = (1200, 1300)
+            views = (self.tree.os_stat(path), self.tree.fstat(source.fileno()),
+                     self.tree.os_stat("user", dir_fd=directory, follow_symlinks=False),
+                     self.tree.os_stat(source.fileno()))
+            expected = list(original)
+            expected[4:6] = (1200, 1300)
+            for metadata in views:
+                self.assertIsInstance(metadata, os.stat_result)
+                self.assertEqual(tuple(metadata), tuple(expected))
+                self.assertEqual(metadata.st_mtime_ns, original.st_mtime_ns)
+            self.tree.fchown(source.fileno(), -1, 1400)
+            self.assertEqual(self.tree.owners[path], (1200, 1400))
+            self.assertEqual(self.tree.stat("/user")[1:], (1200, 1400))
+        self.assertEqual(path.stat(), original)
+
+    def test_replace_keeps_source_owner_and_the_open_old_inode(self):
+        destination = self.root / "user"
+        temporary = self.root / ".user.tmp"
+        destination.write_bytes(b"old")
+        temporary.write_bytes(b"new")
+        self.tree.owners[destination] = (1200, 1300)
+        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        with destination.open("rb") as old, temporary.open("rb") as new:
+            self.tree.fchown(new.fileno(), 1400, 1500)
+            inode = os.fstat(new.fileno()).st_ino
+            os.replace(temporary.name, destination.name, src_dir_fd=directory,
+                       dst_dir_fd=directory)
+            self.assertEqual(self.tree.stat("/user")[1:], (1400, 1500))
+            metadata = self.tree.os_stat("user", dir_fd=directory, follow_symlinks=False)
+            self.assertEqual((metadata.st_uid, metadata.st_gid, metadata.st_ino),
+                             (1400, 1500, inode))
+            self.assertEqual(self.tree.owners[destination], (1400, 1500))
+            self.assertEqual(self.tree.fstat(new.fileno()).st_uid, 1400)
+            self.assertEqual(self.tree.fstat(old.fileno()).st_uid, 1200)
+            self.assertEqual(self.tree.fstat(old.fileno()).st_nlink, 0)
+            self.tree.fchown(old.fileno(), 1600, 1700)
+            self.assertEqual(self.tree.fstat(old.fileno()).st_uid, 1600)
+            self.assertEqual(self.tree.stat("/user")[1:], (1400, 1500))
+        self.assertFalse(temporary.exists())
+
+    def test_hardlinks_share_owners_and_recreated_paths_start_with_default_owner(self):
+        original = self.root / "original"
+        alias = self.root / "alias"
+        original.write_bytes(b"shared")
+        os.link(original, alias)
+        self.tree.chown(original, 1200, 1300)
+        self.assertEqual(self.tree.stat("/alias")[1:], (1200, 1300))
+        self.assertEqual(self.tree.os_stat(alias).st_nlink, 2)
+        original.unlink()
+        original.write_bytes(b"replacement")
+        self.assertEqual(self.tree.stat("/original")[1:], (0, 0))
+        self.assertEqual(self.tree.stat("/alias")[1:], (1200, 1300))
+
+    def test_nofollow_stat_keeps_symlink_ownership_separate(self):
+        target = self.root / "target"
+        link = self.root / "link"
+        target.write_bytes(b"data")
+        link.symlink_to(target.name)
+        self.tree.chown(target, 1200, 1300)
+        self.tree.owners[link] = (1400, 1500)
+        self.assertEqual(self.tree.os_stat(link).st_uid, 1200)
+        information = self.tree.os_stat(link, follow_symlinks=False)
+        self.assertTrue(stat.S_ISLNK(information.st_mode))
+        self.assertEqual(information.st_uid, 1400)
+        self.assertEqual(self.tree.stat("/link")[1:], (1200, 1300))
+
+    def test_outside_and_closed_descriptors_do_not_gain_fixture_ownership(self):
+        with tempfile.TemporaryDirectory(prefix="psyche-outside-owned-root-") as temporary:
+            outside = Path(temporary) / "outside"
+            outside.write_bytes(b"outside")
+            escape = self.root / "escape"
+            escape.symlink_to(temporary, target_is_directory=True)
+            with outside.open("rb") as source:
+                self.assertEqual(self.tree.fstat(source.fileno()), os.fstat(source.fileno()))
+                self.assertEqual(self.tree.os_stat(outside), outside.stat())
+                with self.assertRaisesRegex(AssertionError, "escaped"):
+                    self.tree.fchown(source.fileno(), 1200, 1300)
+                for path in (outside, escape / outside.name):
+                    with self.subTest(path=path), self.assertRaisesRegex(AssertionError, "escaped"):
+                        self.tree.chown(path, 1200, 1300)
+            parent = self.root / ".."
+            self.assertEqual(self.tree.os_stat(parent, follow_symlinks=False),
+                             os.stat(parent, follow_symlinks=False))
+            with self.assertRaisesRegex(AssertionError, "escaped"):
+                self.tree.chown(parent, 1200, 1300)
+            descriptor = os.open(outside, os.O_RDONLY)
+            os.close(descriptor)
+            with self.assertRaises(OSError):
+                self.tree.fstat(descriptor)
+            with self.assertRaises(OSError):
+                self.tree.fchown(descriptor, 1200, 1300)
+
+
+def dconf_database():
+    """Compile independent input with a scale override and unrelated typed keys."""
+    command = shutil.which("dconf")
+    if command is None:
+        raise unittest.SkipTest("host dconf is required for offline migration")
+    with tempfile.TemporaryDirectory(prefix="psyche-dconf-input-") as temporary:
+        directory = Path(temporary)
+        source = directory / "keyfiles"
+        source.mkdir()
+        (source / "settings").write_text(
+            "[org/gnome/desktop/interface]\nscaling-factor=uint32 1\n\n"
+            "[org/example/offline]\nlabel='keep me'\n"
+            "counter=uint64 1099511627776\nitems=['one', 'two']\n")
+        output = directory / "database"
+        subprocess.run([command, "compile", str(output), str(source)],
+                       env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
+                            "HOME": temporary}, capture_output=True, check=True)
+        return output.read_bytes()
+
+
+class GnomeUserSettingsTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="psyche-user-settings-test-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.tree = OwnedRoot(self.root)
+        self.addCleanup(self.tree.owners.close)
+        self.settings = desktop.gnome_user_settings
+        self.account = desktop.desktop_account({"PSYCHE_DESKTOP_USER": "tablet",
+                                                "PSYCHE_DESKTOP_UID": "1200",
+                                                "PSYCHE_DESKTOP_GID": "1300"})
+        self.home = self.root / "home/tablet"
+        self.home.mkdir(parents=True)
+        (self.home / ".config").mkdir()
+        for path in (self.home, self.home / ".config"):
+            path.chmod(0o755)
+            self.tree.owners[path] = (1200, 1300)
+        self.database = self.home / ".config/dconf/user"
+        patcher = mock.patch.object(self.settings, "os", self.tree.settings_os())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def preflight(self, account=None):
+        return self.settings.preflight(self.tree.read, self.tree.stat, self.tree.link,
+                                       self.tree.children, account or self.account)
+
+    def audit(self):
+        return self.settings.audit(self.tree.read, self.tree.stat, self.tree.link,
+                                   self.tree.children, self.account)
+
+    def seed_database(self):
+        data = dconf_database()
+        self.database.parent.mkdir(mode=0o700)
+        self.database.parent.chmod(0o700)
+        self.database.write_bytes(data)
+        self.database.chmod(0o600)
+        for path in (self.database.parent, self.database):
+            self.tree.owners[path] = (1200, 1300)
+        return data
+
+    @unittest.skipUnless(shutil.which("dconf"), "host dconf is required for offline migration")
+    def test_new_database_keeps_custom_owners_and_reinstall_is_unchanged(self):
+        layout = self.home / ".config/monitors.xml"
+        layout.write_bytes(b'<monitors version="2"><configuration/></monitors>\n')
+        layout.chmod(0o600)
+        self.tree.owners[layout] = (1200, 1300)
+        original_layout = layout.read_bytes()
+        plan = self.preflight()
+        self.assertTrue(plan.changed)
+        self.assertIsNone(plan.old_database)
+        self.settings.apply(self.root, plan)
+        self.assertEqual(self.audit()[self.settings.SCALING_KEY], "uint32 2")
+        self.assertEqual(self.tree.stat("/home/tablet/.config/dconf"), (0o700, 1200, 1300))
+        self.assertEqual(self.tree.stat("/home/tablet/.config/dconf/user"), (0o600, 1200, 1300))
+        before = self.database.stat(), self.database.read_bytes()
+        repeat = self.preflight()
+        self.assertFalse(repeat.changed)
+        self.settings.apply(self.root, repeat)
+        self.assertEqual((self.database.stat(), self.database.read_bytes()), before)
+        self.assertEqual(layout.read_bytes(), original_layout)
+        self.assertEqual(tuple(path.name for path in self.database.parent.iterdir()), ("user",))
+
+    def test_existing_database_migrates_with_exact_backup_and_non_target_payloads(self):
+        original = self.seed_database()
+        raw_before = self.settings.gnome_dconf.raw_values(original)
+        plan = self.preflight()
+        self.assertEqual(plan.backup_name, "user.backup-" + hashlib.sha256(original).hexdigest())
+        inode_before = self.database.stat().st_ino
+        self.settings.apply(self.root, plan)
+        values = self.audit()
+        self.assertEqual(values[self.settings.SCALING_KEY], "uint32 2")
+        raw_after = self.settings.gnome_dconf.raw_values(self.database.read_bytes())
+        self.assertEqual({key: value for key, value in raw_after.items()
+                          if key != self.settings.SCALING_KEY},
+                         {key: value for key, value in raw_before.items()
+                          if key != self.settings.SCALING_KEY})
+        self.assertNotEqual(self.database.stat().st_ino, inode_before)
+        backup = self.database.parent / plan.backup_name
+        self.assertEqual(backup.read_bytes(), original)
+        for name in ("user", plan.backup_name):
+            self.assertEqual(self.tree.stat("/home/tablet/.config/dconf/" + name),
+                             (0o600, 1200, 1300))
+        before = {path.name: (path.stat(), path.read_bytes())
+                  for path in self.database.parent.iterdir()}
+        repeat = self.preflight()
+        self.assertFalse(repeat.changed)
+        self.settings.apply(self.root, repeat)
+        self.assertEqual({path.name: (path.stat(), path.read_bytes())
+                          for path in self.database.parent.iterdir()}, before)
+
+    def test_commit_rechecks_actual_owner_after_preflight(self):
+        original = self.seed_database()
+        plan = self.preflight()
+        self.tree.chown(self.database, 1400, 1500)
+        with self.assertRaisesRegex(ValueError, "owner, mode or link count"):
+            self.settings.apply(self.root, plan)
+        self.assertEqual(self.database.read_bytes(), original)
+        self.assertEqual(tuple(path.name for path in self.database.parent.iterdir()), ("user",))
+
+    def test_replace_and_unlink_failures_preserve_original_error_and_close_directories(self):
+        original = self.seed_database()
+        plan = self.preflight()
+        live_directories = set()
+        final_directories = []
+        replace_error = OSError("injected replace failure")
+        unlink_error = OSError("injected temporary unlink failure")
+
+        def open_descriptor(*args, **kwargs):
+            descriptor = os.open(*args, **kwargs)
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                live_directories.add(descriptor)
+            return descriptor
+
+        def duplicate_descriptor(descriptor):
+            duplicate = os.dup(descriptor)
+            if descriptor in live_directories:
+                live_directories.add(duplicate)
+            return duplicate
+
+        def close_descriptor(descriptor):
+            os.close(descriptor)
+            live_directories.discard(descriptor)
+
+        def fail_replace(*args, **kwargs):
+            final_directories.extend(live_directories)
+            raise replace_error
+
+        with mock.patch.object(self.settings.os, "open", side_effect=open_descriptor), \
+                mock.patch.object(self.settings.os, "dup", side_effect=duplicate_descriptor), \
+                mock.patch.object(self.settings.os, "close", side_effect=close_descriptor), \
+                mock.patch.object(self.settings.os, "replace", side_effect=fail_replace), \
+                mock.patch.object(self.settings.os, "unlink", side_effect=unlink_error) as unlink:
+            with self.assertRaises(OSError) as failure:
+                self.settings.apply(self.root, plan)
+        self.assertIs(failure.exception, replace_error)
+        self.assertIn("injected temporary unlink failure", "\n".join(failure.exception.__notes__))
+        self.assertEqual(len(final_directories), 3)
+        self.assertEqual(live_directories, set())
+        for descriptor in final_directories:
+            with self.subTest(descriptor=descriptor), self.assertRaises(OSError):
+                os.fstat(descriptor)
+        unlink.assert_called_once()
+        temporary = self.database.parent / unlink.call_args.args[0]
+        self.assertTrue(temporary.name.startswith(".user.tmp-"))
+        self.assertEqual(temporary.read_bytes(), plan.new_database)
+        self.assertEqual(self.database.read_bytes(), original)
+        self.assertEqual((self.database.parent / plan.backup_name).read_bytes(), original)
+
+    def test_write_cleanup_preserves_primary_error_when_close_or_unlink_fails(self):
+        directory = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        for fail_close, fail_unlink in ((True, False), (False, True), (True, True)):
+            name = f"write-failure-{fail_close}-{fail_unlink}"
+            primary = OSError("injected write failure")
+            opened = []
+
+            def open_file(*args, **kwargs):
+                descriptor = os.open(*args, **kwargs)
+                opened.append(descriptor)
+                return descriptor
+
+            def close_file(descriptor):
+                os.close(descriptor)
+                if fail_close:
+                    raise OSError("injected close failure")
+
+            def unlink_file(*args, **kwargs):
+                if fail_unlink:
+                    raise OSError("injected unlink failure")
+                return os.unlink(*args, **kwargs)
+
+            with self.subTest(close=fail_close, unlink=fail_unlink), \
+                    mock.patch.object(self.settings.os, "open", side_effect=open_file), \
+                    mock.patch.object(self.settings.os, "write", side_effect=primary), \
+                    mock.patch.object(self.settings.os, "close", side_effect=close_file), \
+                    mock.patch.object(self.settings.os, "unlink", side_effect=unlink_file) as unlink:
+                with self.assertRaises(OSError) as failure:
+                    self.settings._write_new_at(directory, name, b"unwritten", (1200, 1300), 0o600)
+            self.assertIs(failure.exception, primary)
+            self.assertEqual(len(opened), 1)
+            with self.assertRaises(OSError):
+                os.fstat(opened[0])
+            unlink.assert_called_once_with(name, dir_fd=directory)
+            notes = "\n".join(failure.exception.__notes__)
+            if fail_close:
+                self.assertIn("injected close failure", notes)
+            if fail_unlink:
+                self.assertIn("injected unlink failure", notes)
+            self.assertEqual((self.home / name).exists(), fail_unlink)
+
+    def test_runtime_dconf_sources_are_rejected_before_database_creation(self):
+        for relative in ("run/dconf/user/1200", "run/user/1200/dconf/profile",
+                         "run/user/1200/dconf/user"):
+            with self.subTest(path=relative):
+                marker = self.root / relative
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_bytes(b"runtime state")
+                try:
+                    with self.assertRaisesRegex(ValueError, "runtime dconf"):
+                        self.preflight()
+                    self.assertFalse(self.database.parent.exists())
+                finally:
+                    marker.unlink()
+
+    def test_unsupported_homes_are_rejected_by_preflight_and_apply(self):
+        for home in ("/srv/tablet", "/home/tablet/nested", "/home/../tablet", "/home/Tablet"):
+            with self.subTest(home=home):
+                account = dict(self.account, home=home)
+                with self.assertRaisesRegex(ValueError, "/home/<user>"):
+                    self.preflight(account)
+                plan = self.settings.Plan(home, 1200, 1300, None, b"unwritten", None)
+                with self.assertRaisesRegex(ValueError, "/home/<user>"):
+                    self.settings.apply(self.root, plan)
+                self.assertFalse(self.database.parent.exists())
 
 
 @unittest.skipUnless(shutil.which("glib-compile-schemas") and shutil.which("gsettings"),
@@ -331,10 +801,14 @@ class UbuntuGnomeTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.root.chmod(0o755)
         self.tree = OwnedRoot(self.root)
+        self.addCleanup(self.tree.owners.close)
         for name in ("chown", "lchown"):
             patcher = mock.patch.object(desktop.os, name, side_effect=self.tree.chown)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(desktop.gnome_user_settings, "os", self.tree.settings_os())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = mock.patch.object(desktop, "RootTree", return_value=self.tree)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -652,6 +1126,47 @@ class UbuntuGnomeTests(unittest.TestCase):
         for variable in ("PSYCHE_DESKTOP_PASSWORD_HASH", "PSYCHE_ROOT_PASSWORD_HASH"):
             with self.subTest(variable=variable), self.assertRaisesRegex(ValueError, "shadow password"):
                 self.audit(dict(environment, **{variable: password_marker + "_other"}))
+
+    def test_install_migrates_existing_user_database_and_reinstall_preserves_it(self):
+        environment = {"PSYCHE_DESKTOP_USER": "tablet", "PSYCHE_DESKTOP_UID": "1200",
+                       "PSYCHE_DESKTOP_GID": "1300"}
+        account = desktop.desktop_account(environment)
+        home = account["home"]
+        settings = desktop.gnome_user_settings
+        database_path = home + "/.config/dconf/user"
+        original = dconf_database()
+        self.put(database_path, original, 0o600)
+        self.node(home + "/.config/dconf").chmod(0o700)
+        layout = b'<monitors version="2"><configuration/></monitors>\n'
+        layout_path = home + "/.config/monitors.xml"
+        self.put(layout_path, layout, 0o600)
+        for path in (home, home + "/.config", home + "/.config/dconf", database_path,
+                     layout_path):
+            self.tree.owners[self.node(path)] = (1200, 1300)
+        raw_before = settings.gnome_dconf.raw_values(original)
+        inode_before = self.node(database_path).stat().st_ino
+        self.install(environment)
+        self.audit(environment)
+        updated = self.tree.read(database_path)
+        self.assertEqual(settings.gnome_dconf.read_database(updated)[settings.SCALING_KEY],
+                         "uint32 2")
+        raw_after = settings.gnome_dconf.raw_values(updated)
+        self.assertEqual({key: value for key, value in raw_after.items()
+                          if key != settings.SCALING_KEY},
+                         {key: value for key, value in raw_before.items()
+                          if key != settings.SCALING_KEY})
+        self.assertNotEqual(self.node(database_path).stat().st_ino, inode_before)
+        backup_path = home + "/.config/dconf/user.backup-" + hashlib.sha256(original).hexdigest()
+        self.assertEqual(self.tree.read(backup_path), original)
+        self.assertEqual(self.tree.stat(database_path), (0o600, 1200, 1300))
+        self.assertEqual(self.tree.stat(backup_path), (0o600, 1200, 1300))
+        before = {path.name: (path.stat(), path.read_bytes())
+                  for path in self.node(home + "/.config/dconf").iterdir()}
+        self.install(environment)
+        self.audit(environment)
+        self.assertEqual({path.name: (path.stat(), path.read_bytes())
+                          for path in self.node(home + "/.config/dconf").iterdir()}, before)
+        self.assertEqual(self.tree.read(layout_path), layout)
 
     def test_all_sleep_paths_are_masked_and_audit_rejects_each_missing_mask(self):
         self.install()
