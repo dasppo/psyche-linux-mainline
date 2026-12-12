@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """Parsing rules of the Debian-family auditor, without an image to read."""
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -52,6 +53,31 @@ class StatusTest(unittest.TestCase):
         records = dict(audit_dpkg_rootfs.parse_status(
             "Package: x\nStatus: install ok half-configured\n"))
         self.assertEqual(records["x"].split()[-1], "half-configured")
+
+
+class AuditCredentialTests(unittest.TestCase):
+    def test_cli_uses_inherited_password_hash(self):
+        with mock.patch.dict(os.environ, {"PSYCHE_ROOT_PASSWORD_HASH": "synthetic-hash"}, clear=True), \
+                mock.patch.object(audit_dpkg_rootfs, "audit") as audit:
+            result = audit_dpkg_rootfs.main(["synthetic.img", "synthetic-bundle", "--distro", "ubuntu"])
+        self.assertEqual(result, 0)
+        audit.assert_called_once_with(Path("synthetic.img"), Path("synthetic-bundle"),
+                                      "ubuntu", False, "synthetic-hash", None)
+
+    def test_cli_without_hash_keeps_locked_account_default(self):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(audit_dpkg_rootfs, "audit") as audit:
+            result = audit_dpkg_rootfs.main(["synthetic.img", "synthetic-bundle", "--distro", "debian"])
+        self.assertEqual(result, 0)
+        self.assertEqual(audit.call_args.args[4], "")
+
+    def test_explicit_empty_hash_overrides_inherited_value(self):
+        with mock.patch.dict(os.environ, {"PSYCHE_ROOT_PASSWORD_HASH": "synthetic-hash"}, clear=True), \
+                mock.patch.object(audit_dpkg_rootfs, "audit") as audit:
+            result = audit_dpkg_rootfs.main(["synthetic.img", "synthetic-bundle", "--distro", "ubuntu",
+                                            "--root-password-hash", ""])
+        self.assertEqual(result, 0)
+        self.assertEqual(audit.call_args.args[4], "")
 
 
 class AuditProfileTests(unittest.TestCase):

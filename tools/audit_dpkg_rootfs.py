@@ -8,6 +8,7 @@ complete Wayland session contract. Console images may defer newly unpacked
 packages to the target's first-boot configuration unit.
 """
 import argparse
+import os
 import re
 import sys
 from pathlib import Path, PurePosixPath
@@ -129,7 +130,8 @@ def main(argv=None):
     parser.add_argument("--distro", required=True, choices=sorted(distro_profile.DISTROS))
     parser.add_argument("--desktop")
     parser.add_argument("--containers", default="0", choices=("0", "1"))
-    parser.add_argument("--root-password-hash", default="")
+    parser.add_argument("--root-password-hash", default=os.environ.get("PSYCHE_ROOT_PASSWORD_HASH", ""),
+                        help="Expected root hash; prefer PSYCHE_ROOT_PASSWORD_HASH to avoid process arguments")
     arguments = parser.parse_args(argv)
     try:
         audit(Path(arguments.image), Path(arguments.bundle), arguments.distro,

@@ -40,7 +40,6 @@ index=${PSYCHE_DEB_INDEX:-}
 requested=${PSYCHE_DPKG_PACKAGES:-}
 img_size=${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" --distro "$distro" property "$desktop" rootfs_size)}
 containers=${PSYCHE_CONTAINERS:-0}
-root_password_hash=${PSYCHE_ROOT_PASSWORD_HASH:-}
 case $containers in
     0|1) ;;
     *) printf '[FAIL] PSYCHE_CONTAINERS must be 0 or 1, not %s\n' "$containers" >&2; exit 2 ;;
@@ -231,7 +230,7 @@ chmod 0600 "$rootfs/root/.ssh/authorized_keys"
 mkfs.ext4 -q -F -b 4096 -L "psyche-$distro" -d "$rootfs" "$image" "$img_size"
 
 e2fsck -fn "$image"
+# The auditor reads the inherited password hash without exposing it in argv.
 python3 "$root/tools/audit_dpkg_rootfs.py" "$image" "$bundle" \
-    --distro "$distro" --desktop "$desktop" --containers "$containers" \
-    --root-password-hash "$root_password_hash"
+    --distro "$distro" --desktop "$desktop" --containers "$containers"
 chmod 0600 "$image"
