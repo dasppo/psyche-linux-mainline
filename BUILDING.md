@@ -56,17 +56,20 @@ defaults to `kde` and supports four graphical profiles:
 | `xfce` | Xfce 4.20 |
 | `gnome` | GNOME from the pinned Alpine 3.24 package set |
 
-Debian exposes `console` and `kde`; Ubuntu and Arch Linux expose only `console`.
-All three preview distributions default to `console`, which ships no graphical
-session, display manager, display-manager service or associated daemon account:
+Debian exposes `console` and `kde`; Ubuntu exposes `console` and `gnome`; Arch
+Linux exposes `console`. All three preview distributions default to `console`,
+which ships no graphical session, display manager, display-manager service or
+associated daemon account:
 
 | Distribution | Available profiles | Default |
 | --- | --- | --- |
 | `debian` | `console`, `kde` | `console` |
-| `ubuntu` | `console` | `console` |
+| `ubuntu` | `console`, `gnome` | `console` |
 | `arch` | `console` | `console` |
 
-Debian KDE requires a configured Trixie arm64 base; see [the dpkg family](#the-dpkg-family).
+Debian KDE targets Debian 13 Trixie with Plasma 6; Ubuntu GNOME targets Ubuntu
+26.10 Stonking with GNOME 51. Both require a configured arm64 base; see
+[the dpkg family](#the-dpkg-family).
 
 The Alpine `plasma-mobile` profile installs `plasma-mobile` and starts the `plasma-mobile.desktop`
 Wayland session, which runs `startplasmamobile` instead of the Plasma desktop
@@ -80,6 +83,7 @@ Validate the default profile for a distribution, or select one explicitly:
 make desktop-profile                         # Alpine KDE
 make desktop-profile DISTRO=debian           # Debian console
 make desktop-profile DISTRO=debian DESKTOP=kde
+make desktop-profile DISTRO=ubuntu DESKTOP=gnome
 make desktop-profile DISTRO=alpine DESKTOP=xfce
 ```
 
@@ -128,16 +132,18 @@ profiles also require host OpenSSL, AArch64 GCC
 compiler builds only the small RDP H.264 compatibility helper; the rootfs and
 Alpine packages are installed offline. `glib-compile-schemas` generates the
 architecture-independent GSettings cache required when the desktop portal
-starts. Supply the following paths as environment variables:
+starts. Ubuntu GNOME requires host `glib-compile-schemas` and `gsettings` to
+compile and inspect its desktop defaults without executing ARM64 programs.
+Supply the following paths as environment variables:
 
 | Variable | Input |
 | --- | --- |
 | `PSYCHE_ARM64_SYSROOT` | AArch64 glibc sysroot containing BusyBox, Dropbear and its shared library dependencies. |
 | `PSYCHE_AUTHORIZED_KEYS` | OpenSSH-format public keys for access to the images. |
-| `PSYCHE_DPKG_BASE_ROOTFS` | Arm64 Debian or Ubuntu base rootfs tarball; Debian KDE requires a fully configured Debian Trixie base. |
+| `PSYCHE_DPKG_BASE_ROOTFS` | Arm64 Debian or Ubuntu base rootfs tarball; graphical profiles require fully configured Debian Trixie or Ubuntu Stonking packages. |
 | `PSYCHE_UMTPRD_BINARY` | Arm64 `umtprd` binary used by Debian and Ubuntu builds. |
 | `PSYCHE_ROOT_PASSWORD_HASH` | Optional crypt(3) hash for the root account, which enables root login on the local consoles. Omit it to keep root password-locked. |
-| `PSYCHE_DESKTOP_PASSWORD_HASH` | Optional crypt(3) hash for the Debian KDE desktop user (default `psyche`), independent of the root hash. Omit it to keep that account password-locked. |
+| `PSYCHE_DESKTOP_PASSWORD_HASH` | Optional crypt(3) hash for the Debian KDE or Ubuntu GNOME desktop user (default `psyche`), independent of the root hash. Omit it to keep that account password-locked. |
 | `PSYCHE_DROPBEAR_HOST_KEY` | Ed25519 host key generated with `dropbearkey -t ed25519`. |
 | `PSYCHE_DTBO` | Compatible Android DTBO container with an empty overlay fixup table. |
 | `PSYCHE_ALPINE_ROOTFS` | Alpine 3.24 AArch64 minirootfs archive. |
@@ -225,8 +231,9 @@ Assembled images install the same tool as `psyche-nfc` in `/usr/local/sbin`.
 The assembled rootfs runs `psyche-keyd`, which owns the built-in power and
 volume input devices:
 
-- A short power press toggles KWin Wayland DPMS through `kscreen-doctor` when
-  available, then falls back to DRM sysfs, backlight, or framebuffer blanking.
+- A short power press toggles KWin Wayland DPMS through `kscreen-doctor`, or
+  GNOME Mutter's `PowerSaveMode` through the session bus. Unsupported or failed
+  desktop control falls back to DRM sysfs, backlight, or framebuffer blanking.
 - A power hold of `long_press_ms` runs `power_long_command`; the default is an
   orderly `/sbin/poweroff`. Both values are in `/etc/psyche-keyd.conf`.
 - Volume Up/Down adjust the PipeWire default sink when available. Without
@@ -236,7 +243,8 @@ volume input devices:
   level. ALSA percentages are relative to those capped gains; a muted
   PipeWire sink displays the muted icon. Feedback does not change the audio
   routing, unmute the sink or play a sound, and volume controls remain usable
-  when the desktop OSD is unavailable.
+  when the desktop OSD is unavailable. GNOME uses the same volume control path
+  without an added volume OSD.
 - Volume Up three times, then Volume Down three times, then Power toggles
   between the command-line console on `tty1` and the graphical session on
   the virtual terminal assigned by the display manager. The graphical session
@@ -247,12 +255,12 @@ volume input devices:
   sequence is cleared. Volume presses still use the normal volume adjustment
   path; only the final Power confirmation changes the mode.
 
-Session locking is disabled by default with `session_lock_enabled=0`, because
-the desktop profile currently has no password-capable lock UI. When enabled,
-the daemon requests `session_lock_command` or `loginctl lock-sessions` before
-blanking. Automatic suspend and screen lock remain disabled. The KDE profile
-turns off the display after five minutes of inactivity on AC, battery, and low
-battery power. A short Power press toggles the display through the DPMS path.
+Session locking is disabled by default with `session_lock_enabled=0`. When
+enabled, the daemon requests `session_lock_command` or `loginctl lock-sessions`
+before blanking. Automatic suspend and screen lock remain disabled. KDE turns
+off the display after five minutes of inactivity on AC, battery, and low battery
+power; Ubuntu GNOME uses a 300-second idle delay. A short Power press toggles
+the display through the desktop DPMS path.
 
 ## Windows Remote Desktop
 
@@ -321,18 +329,17 @@ service supervision.
 | --- | --- | --- | --- | --- | --- | --- |
 | `alpine` (default) | supported | `kde`, `plasma-mobile`, `xfce`, `gnome` (`kde`) | `alpine` | OpenRC | `apk` | `nura_pmaports/rootfs`, `tools/build_mainline_rootfs.sh` |
 | `debian` | preview | `console`, `kde` (`console`) | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
-| `ubuntu` | preview | `console` | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
+| `ubuntu` | preview | `console`, `gnome` (`console`) | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
 | `arch` | preview | `console` | `arch` | systemd | `pacman` | `tools/build_mainline_rootfs_pacman.sh` |
 
 [tools/distro_profile.py](tools/distro_profile.py) is the registry.
 `make distro-profile DISTRO=<name>` validates an entry and prints whether the
 distribution is `supported`, `preview` or still a `scaffold`, and `make assemble`
 refuses a scaffold, naming the adapter files it still needs, instead of falling
-back to another distribution. `preview` means the assembler and auditor exist, an
-image builds and reads back, and the shared board userspace with its units is
-installed and audited. Desktop runtime parity, sensors and NFC have not been
-verified for the family; the build prints that warning on every use. This does
-not imply that every preview profile lacks desktop or sensor integration.
+back to another distribution. `preview` means an assembler and auditor are
+available, while runtime acceptance remains specific to the selected profile
+and hardware. The shared board userspace and its units are installed and
+audited; the label alone does not establish desktop or sensor behavior.
 Members of one family share a single assembler and auditor, and every
 distribution using the same init system installs the same supervision assets,
 so adding a distribution does not fork the build or the services. These preview
@@ -376,17 +383,51 @@ state is never consulted. `tools/deb_unpack.py` writes each payload and database
 entry, leaving the package `unpacked`. `psyche-dpkg-configure.service` then runs
 `dpkg --configure -a` on the device before the USB gadget comes up.
 
-For Debian KDE, select `DISTRO=debian DESKTOP=kde` and supply a fully configured
-Debian Trixie arm64 base through `PSYCHE_DPKG_BASE_ROOTFS`. Install the packages
-in [the Debian KDE package list](nura_pmaports/rootfs/desktops/kde/debian/packages.txt)
+For graphical images, supply a fully configured native arm64 base through
+`PSYCHE_DPKG_BASE_ROOTFS`: Debian 13 Trixie for `DISTRO=debian DESKTOP=kde`,
+or Ubuntu 26.10 Stonking for `DISTRO=ubuntu DESKTOP=gnome`. Install the packages
+in the [Debian KDE list](nura_pmaports/rootfs/desktops/kde/debian/packages.txt)
+or [Ubuntu GNOME list](nura_pmaports/rootfs/desktops/gnome/ubuntu/packages.txt)
 with native apt and finish package configuration and triggers before exporting
-the base. The SDDM package must already have created its daemon account. KDE
-assembly rejects extra packages that would need offline unpacking and does not
-use the first-boot dpkg configuration service.
-[tools/install_dpkg_desktop.py](tools/install_dpkg_desktop.py) checks the base and
-installs the Plasma Wayland session settings, SDDM autologin, Maliit session
-keyboard configuration and sensor integration. Automatic suspend and screen
-locking remain disabled.
+the base. The display-manager package must have created its daemon account;
+assembly preserves the package-assigned numeric IDs. Both profiles reject
+extra packages that would need offline unpacking and do not use the first-boot
+dpkg configuration service. They default to an 8192 MiB rootfs, which can be
+overridden with `PSYCHE_ROOTFS_SIZE`.
+
+[tools/install_dpkg_desktop.py](tools/install_dpkg_desktop.py) checks the base,
+configures the desktop account and MTP ownership, and installs the shared
+sensor integration. Debian KDE uses Plasma Wayland, SDDM autologin and Maliit.
+Ubuntu GNOME uses the native `ubuntu.desktop` Wayland session, `gdm.service`
+launching `/usr/sbin/gdm3`, and the package's `gdm` account. Its existing PAM
+stack is retained. GDM 51 uses `FallbackSession=ubuntu` and `XorgEnable=false`;
+a saved AccountsService session takes precedence, so use a base without a
+conflicting saved session for the desktop account.
+
+The Ubuntu defaults enable GNOME's on-screen keyboard and automatic rotation,
+set five-minute idle blanking, and disable automatic suspend, screen locking
+and GNOME's handling of the power and volume keys. The board key daemon handles
+those keys. The systemd sleep, suspend, hibernate, hybrid-sleep and
+suspend-then-hibernate targets are masked. GSettings defaults remain editable
+by the user. Assembly compiles the base's schemas with the host GLib in strict
+mode and checks the resulting values in Ubuntu and GDM contexts; missing
+schemas, unknown keys or conflicting desktop-specific overrides fail assembly.
+
+The interface `scaling-factor=2` default does not set Mutter's Wayland monitor
+scale. In **Settings → Displays**, select **200%**, apply it and confirm the
+result for the connected display. The profile does not prescribe a display
+identity or a saved monitor layout.
+
+With the other assembly inputs set, reuse a compatible verified kernel bundle:
+
+```sh
+make assemble DISTRO=ubuntu DESKTOP=gnome \
+  BUNDLE=/path/to/verified/psyche-kernel \
+  ASSEMBLY_OUTPUT=/path/to/new/ubuntu-gnome
+```
+
+Selecting this desktop changes the rootfs userspace; it does not rebuild the
+kernel. Bundle compatibility and readback checks still apply.
 
 For console images that unpack packages, two details of the Debian payloads
 decide whether the image boots. The systemd
@@ -483,9 +524,10 @@ PSYCHE_CONTAINERS=1 PSYCHE_PACMAN_PACKAGES="docker" \
 
 Ubuntu's package split varies by release; its `docker.io` may already include
 the CLI, so use that release's index to provide `/usr/bin/docker` and `iptables`
-rather than requiring a package named `docker-cli` on every Ubuntu base. A KDE
-configured base must have the daemon, CLI and legacy iptables backend installed
-with native apt before export; KDE assembly does not configure offline debs.
+rather than requiring a package named `docker-cli` on every Ubuntu base. Debian
+KDE and Ubuntu GNOME bases must have the daemon, CLI and legacy iptables backend
+installed with native apt before export; graphical assembly does not configure
+offline debs.
 `docker.io` on the dpkg family and `docker` on Arch pull containerd and runc in
 with them. Assembly also requires and enables `docker.service`.
 
@@ -596,11 +638,14 @@ The hash is written to the root entry, and the rootfs audit rejects an unlocked
 root entry without this input. SSH stays key-only (`PermitRootLogin
 prohibit-password`), so the root hash affects local root login only.
 
-For Debian KDE, the desktop account (default `psyche`) is separate from root.
-Set `PSYCHE_DESKTOP_PASSWORD_HASH` to configure that account's password; omitting
-it leaves the account password-locked. SDDM autologin is configured separately,
-so changing the desktop password does not disable autologin, and setting a root
-hash does not set the desktop user's password.
+For Debian KDE and Ubuntu GNOME, the desktop account (default `psyche`) is
+separate from root. Set `PSYCHE_DESKTOP_PASSWORD_HASH` to configure that account's
+password; omitting it leaves the account password-locked. SDDM or GDM autologin
+is configured separately, so changing the desktop password does not disable
+autologin, and setting a root hash does not set the desktop user's password.
+`PSYCHE_DESKTOP_USER`, `PSYCHE_DESKTOP_UID` and `PSYCHE_DESKTOP_GID` select the
+regular account and its numeric IDs; defaults are `psyche`, `1000` and `1000`.
+MTP storage paths and ownership follow that account.
 
 ### MTP package
 

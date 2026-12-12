@@ -7,9 +7,11 @@ on the device.
 The default distribution is Alpine Linux, with KDE Plasma as its default desktop.
 Alpine also supports Plasma Mobile, Xfce and GNOME rootfs variants; see
 [BUILDING.md](BUILDING.md#desktop-selection). Debian, Ubuntu and Arch Linux are
-available as preview adapters with a console-only profile. The kernel bundle,
-board-facing userspace, and service supervision are shared by distribution family
-and init system; see [BUILDING.md](BUILDING.md#distributions).
+available as preview adapters and default to a console profile. Debian also
+provides KDE Plasma Wayland, and Ubuntu 26.10 provides GNOME 51 with its native
+Ubuntu Wayland session. The kernel bundle, board-facing userspace, and service
+supervision are shared by distribution family and init system; see
+[BUILDING.md](BUILDING.md#distributions).
 
 ## References and acknowledgements
 
