@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Read back a Debian-family ext4 image without mounting or modifying it.
 
-The board contract is shared with the other systemd-family auditor. KDE also
-requires a fully configured native package database and validates the complete
-Wayland session contract. Console images may defer newly unpacked packages to
-the target's first-boot configuration unit.
+The board contract is shared with the other systemd-family auditor. Graphical
+profiles require a fully configured native package database and validate the
+complete Wayland session contract. Console images may defer newly unpacked
+packages to the target's first-boot configuration unit.
 """
 import argparse
 import re
@@ -100,9 +100,10 @@ def audit(image, bundle, distro, containers, root_password_hash, desktop=None):
     require(status, "The image has no dpkg database")
     unfinished = [name for name, state in status
                   if state.split()[-1:] not in (["installed"], ["config-files"], ["not-installed"])]
-    if distro == "debian" and desktop == "kde":
+    if desktop != "console":
         tree = ImageTree(image)
-        audit_desktop(tree.read, tree.stat, tree.link, desktop_account(), root_password_hash, tree.children)
+        audit_desktop(tree.read, tree.stat, tree.link, desktop_account(), root_password_hash,
+                      tree.children, desktop=desktop, distro=distro)
     elif unfinished:
         require_enabled(image, FIRST_BOOT)
         require(read_image(image, "cat", f"/etc/systemd/system/{FIRST_BOOT}") ==
@@ -116,6 +117,7 @@ def audit(image, bundle, distro, containers, root_password_hash, desktop=None):
     print(f"[PASS] {distro} rootfs: {facts['release']}, {facts['modules']} exact module payloads, "
           f"systemd units enabled, {len(status)} dpkg records"
           + (", KDE Plasma Wayland configuration audited" if desktop == "kde" else "")
+          + (", Ubuntu GNOME Wayland configuration audited" if desktop == "gnome" else "")
           + (f", {len(unfinished)} pending first-boot configuration" if unfinished else "")
           + (", container engine enabled" if containers else ""))
 

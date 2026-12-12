@@ -4,8 +4,8 @@
 #
 # The kernel bundle, the board userspace in shared/ and the systemd units in
 # services/systemd are the same ones the Alpine image uses; what this script
-# replaces is the packaging model. KDE requires an already configured arm64 base
-# exported after native apt installation. Console profiles may additionally unpack
+# replaces is the packaging model. Graphical profiles require a configured arm64
+# base exported after native apt installation. Console profiles may also unpack
 # offline packages and configure those packages through their first-boot unit.
 set -euo pipefail
 umask 022
@@ -38,7 +38,7 @@ authorized_keys=${PSYCHE_AUTHORIZED_KEYS:?Set PSYCHE_AUTHORIZED_KEYS}
 pool=${PSYCHE_DEB_CACHE:-}
 index=${PSYCHE_DEB_INDEX:-}
 requested=${PSYCHE_DPKG_PACKAGES:-}
-img_size=${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" --family debian property "$desktop" rootfs_size)}
+img_size=${PSYCHE_ROOTFS_SIZE:-$(python3 "$root/tools/desktop_profile.py" --distro "$distro" property "$desktop" rootfs_size)}
 containers=${PSYCHE_CONTAINERS:-0}
 root_password_hash=${PSYCHE_ROOT_PASSWORD_HASH:-}
 case $containers in
@@ -119,7 +119,7 @@ if [[ -n $requested ]]; then
         $(printf -- '--request %s ' $requested))
     if (( ${#debs[@]} )); then
         if [[ $desktop != console ]]; then
-            printf '[FAIL] KDE needs a configured arm64 base; install requested packages with native apt before export\n' >&2
+            printf '[FAIL] A graphical desktop needs a configured arm64 base; install requested packages with native apt before export\n' >&2
             exit 1
         fi
         # dpkg --unpack runs preinst, which is a target binary: it either cannot
@@ -215,10 +215,10 @@ if [[ $containers == 1 ]]; then
 fi
 
 # Settings/account installation runs even when no new deb was unpacked: native
-# apt bases already contain configured KDE packages and their system accounts.
-python3 "$root/tools/install_dpkg_desktop.py" "$rootfs" --desktop "$desktop"
-if [[ $desktop == kde ]]; then
-    python3 "$root/tools/install_dpkg_desktop.py" "$rootfs" --desktop kde --check
+# apt bases already contain configured desktop packages and their system accounts.
+python3 "$root/tools/install_dpkg_desktop.py" "$rootfs" --desktop "$desktop" --distro "$distro"
+if [[ $desktop != console ]]; then
+    python3 "$root/tools/install_dpkg_desktop.py" "$rootfs" --desktop "$desktop" --distro "$distro" --check
 fi
 
 # The base tarball already carries the distribution's owners and modes; only the

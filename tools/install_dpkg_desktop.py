@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Install Debian KDE settings into an already configured arm64 rootfs.
+"""Install Debian KDE or Ubuntu GNOME into a configured arm64 rootfs.
 
 This tool never executes target binaries or package maintainer scripts. Supply
 PSYCHE_DESKTOP_USER/UID/GID and optional PSYCHE_DESKTOP_PASSWORD_HASH through the
@@ -9,14 +9,19 @@ PSYCHE_ROOT_PASSWORD_HASH. Run under the assembler's fakeroot session to preserv
 numeric ownership.
 """
 import argparse
+import configparser
 import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import struct
+import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 
 import desktop_profile
@@ -26,6 +31,10 @@ from verify_kernel_bundle import require
 
 ROOT = Path(__file__).resolve().parents[1]
 KDE = desktop_profile.PROFILE_ROOT / "kde"
+GNOME = desktop_profile.PROFILE_ROOT / "gnome/ubuntu"
+SCHEMA_ROOT = "/usr/share/glib-2.0/schemas"
+GNOME_OVERRIDE = "zz_99_psyche.gschema.override"
+SLEEP_TARGETS = ("sleep", "suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate")
 GROUPS = ("video", "render", "input", "audio")
 USER_UNITS = ("pipewire.service", "pipewire-pulse.service", "wireplumber.service")
 LOCKED = ("!", "!!", "*")
@@ -43,7 +52,7 @@ def desktop_account(environ=None):
     environ = os.environ if environ is None else environ
     user = environ.get("PSYCHE_DESKTOP_USER", "psyche")
     require(re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", user) is not None and
-            user not in ("root", "sddm", "nobody"), "Invalid regular desktop user name")
+            user not in ("root", "sddm", "gdm", "Debian-gdm", "nobody"), "Invalid regular desktop user name")
     uid = int(environ.get("PSYCHE_DESKTOP_UID", "1000"))
     gid = int(environ.get("PSYCHE_DESKTOP_GID", "1000"))
     require(1000 <= uid < 60000 and 1000 <= gid < 60000,
@@ -64,7 +73,7 @@ def account_records(text, fields):
     return result
 
 
-def configured_package_errors(text):
+def configured_package_errors(text, desktop="kde", distro="debian"):
     """Require configured native packages, including completed trigger state."""
     records = parse_index(text)
     errors = []
@@ -81,11 +90,11 @@ def configured_package_errors(text):
                 errors.append(f"non-arm64 package: {name}")
             if entry.get("Triggers-Pending") or entry.get("Triggers-Awaited"):
                 errors.append(f"package triggers unfinished: {name}")
-    for name in desktop_profile.packages("kde", "debian"):
+    for name in desktop_profile.packages(desktop, "debian", distro):
         if not any(entry.get("Status") == "install ok installed" and
                    entry.get("Architecture") in ("arm64", "all")
                    for entry in records.get(name, [])):
-            errors.append(f"required Debian KDE package missing or unconfigured: {name}")
+            errors.append(f"required {distro} {desktop} package missing or unconfigured: {name}")
     return errors
 
 
@@ -272,7 +281,7 @@ def sensor_access(metadata, owner, permission):
     return (mode >> shift) & permission == permission
 
 
-def elf_requirements(data, path):
+def elf_requirements(data, path, *, runpath_dirs=RUNPATH_DIRS):
     """Read an ELF64 AArch64 dynamic closure without running target code."""
     require(data is not None and len(data) >= 64, f"Missing/truncated sensor ELF: {path}")
     header = struct.unpack_from("<16sHHIQQQIHHHHHH", data)
@@ -338,7 +347,7 @@ def elf_requirements(data, path):
             require(not value, f"ELF RPATH is outside the sensor contract: {path}")
         elif tag == 29:
             directories = value.split(":") if value else []
-            require(all(directory in RUNPATH_DIRS for directory in directories),
+            require(all(directory in runpath_dirs for directory in directories),
                     f"Unsupported absolute sensor RUNPATH: {path}: {value}")
             runpath.extend(directories)
         else:
@@ -640,31 +649,63 @@ def audit_sensor_state(stat_info, link_target, children, owner):
                 f"Sensor state must preserve modes and be writable by fastrpc: {path}")
 
 
-def check_base(read, stat_info, children=None, link_target=None):
+def check_base(read, stat_info, children=None, link_target=None, desktop="kde", distro="debian"):
+    import distro_profile
+    profile = distro_profile.validate_desktop(distro, desktop)
+    require(desktop != "console", "A graphical profile is required")
+    codename = {("debian", "kde"): "trixie", ("ubuntu", "gnome"): "stonking"}[(distro, desktop)]
     release = dict(line.split("=", 1) for line in text(read, "/etc/os-release").splitlines()
                    if "=" in line and not line.lstrip().startswith("#"))
-    require(release.get("ID", "").strip("\"'") == "debian" and
-            release.get("VERSION_CODENAME", "").strip("\"'") == "trixie",
-            "Debian KDE requires a Debian Trixie base")
-    errors = configured_package_errors(text(read, "/var/lib/dpkg/status"))
-    require(not errors, "Debian KDE needs a fully configured arm64 base: " + "; ".join(errors))
-    session = text(read, "/usr/share/wayland-sessions/plasma.desktop")
-    require(re.search(r"^Exec=.*(?:^|[ /])startplasma-wayland(?:\s|$)", session, re.M),
-            "Debian Plasma session does not start startplasma-wayland")
-    for path in ("/usr/bin/startplasma-wayland", "/usr/bin/kwin_wayland", "/usr/bin/sddm"):
+    base_label = "Debian Trixie" if distro == "debian" else "Ubuntu Stonking"
+    require(release.get("ID", "").strip("\"'") == distro and
+            release.get("VERSION_CODENAME", "").strip("\"'") == codename,
+            f"{desktop} requires a {base_label} base")
+    errors = configured_package_errors(text(read, "/var/lib/dpkg/status"), desktop, distro)
+    require(not errors, f"{distro} {desktop} needs a fully configured arm64 base: " + "; ".join(errors))
+    session = text(read, "/usr/share/wayland-sessions/" + profile["session"])
+    if desktop == "kde":
+        require(re.search(r"^Exec=.*(?:^|[ /])startplasma-wayland(?:\s|$)", session, re.M),
+                "Debian Plasma session does not start startplasma-wayland")
+        programs = ("/usr/bin/startplasma-wayland", "/usr/bin/kwin_wayland", "/usr/bin/sddm")
+        pam_names = ("sddm", "sddm-autologin")
+        require("X-KDE-Wayland-VirtualKeyboard=true" in
+                text(read, "/usr/share/applications/com.github.maliit.keyboard.desktop"),
+                "Maliit Wayland keyboard desktop entry is missing")
+    else:
+        require(re.search(r"^Exec=/usr/bin/gnome-session\s+--session=ubuntu\s*$", session, re.M),
+                "Ubuntu Wayland session does not start the Ubuntu GNOME session")
+        require("[GNOME Session]" in text(read, "/usr/share/gnome-session/sessions/ubuntu.session"),
+                "Ubuntu GNOME session definition is missing")
+        programs = ("/usr/bin/gnome-session", "/usr/bin/gnome-shell", "/usr/sbin/gdm3",
+                    "/usr/bin/busctl", "/usr/bin/wpctl")
+        pam_names = ("gdm-password", "gdm-autologin")
+        for path in ("/usr/lib/systemd/user/org.gnome.Shell@.service",
+                     "/usr/lib/systemd/user/gnome-session@ubuntu.target.d/ubuntu.session.conf"):
+            require(stat_info(path) is not None, f"Missing Ubuntu GNOME session unit: {path}")
+        require(re.search(r"^ExecStart=/usr/sbin/gdm3\s*$",
+                          active_lines(text(read, "/usr/lib/systemd/system/gdm.service")), re.M),
+                "GDM unit does not launch the native Ubuntu display manager")
+    for path in programs:
         metadata = stat_info(path)
         require(metadata is not None and metadata[0] & 0o111, f"Missing desktop executable: {path}")
-    require("X-KDE-Wayland-VirtualKeyboard=true" in
-            text(read, "/usr/share/applications/com.github.maliit.keyboard.desktop"),
-            "Maliit Wayland keyboard desktop entry is missing")
+        if desktop == "gnome":
+            # Ubuntu GNOME Shell links Mutter and its own private libraries.
+            # Keep these paths out of the sensor and other program contracts.
+            runpath_dirs = RUNPATH_DIRS
+            if path == "/usr/bin/gnome-shell":
+                runpath_dirs += ("/usr/lib/aarch64-linux-gnu/mutter-51", "/usr/lib/gnome-shell")
+            interpreter, _, _ = elf_requirements(read(path), path, runpath_dirs=runpath_dirs)
+            require(interpreter == "/lib/ld-linux-aarch64.so.1",
+                    f"Desktop executable must use the native glibc interpreter: {path}")
     require("pam_systemd.so" in active_lines(text(read, "/etc/pam.d/common-session")),
             "PAM common-session does not create logind sessions")
-    for path in ("/etc/pam.d/sddm", "/etc/pam.d/sddm-autologin"):
+    for name in pam_names:
+        path = "/etc/pam.d/" + name
         require(re.search(r"^\s*@include\s+common-session\s*$", active_lines(text(read, path)), re.M),
-                f"SDDM PAM does not include common-session: {path}")
+                f"Display manager PAM does not include common-session: {path}")
     require(stat_info("/usr/lib/aarch64-linux-gnu/security/pam_systemd.so") is not None,
             "pam_systemd module is missing")
-    for path in ("/usr/lib/systemd/system/sddm.service",
+    for path in (f"/usr/lib/systemd/system/{profile['service']}.service",
                  "/usr/lib/systemd/system/systemd-logind.service",
                  "/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0",
                  "/usr/lib/aarch64-linux-gnu/libgbm.so.1",
@@ -672,23 +713,87 @@ def check_base(read, stat_info, children=None, link_target=None):
         require(stat_info(path) is not None, f"Missing desktop runtime: {path}")
     passwd = account_records(text(read, "/etc/passwd"), 7)
     groups = account_records(text(read, "/etc/group"), 4)
-    require("sddm" in passwd and "sddm" in groups,
-            "Configured SDDM package must create its own daemon account")
-    daemon = passwd["sddm"]
-    require(0 < int(daemon[2]) < 1000 and daemon[3] == groups["sddm"][2] and
-            daemon[5] == "/var/lib/sddm" and
+    expected = profile["daemon_account"]
+    name = expected["user"]
+    require(name in passwd and name in groups,
+            f"Configured {expected['managed_by']} package must create its own daemon account")
+    daemon = passwd[name]
+    require(0 < int(daemon[2]) < 1000 and daemon[3] == groups[name][2] and
+            daemon[5] == expected["home"] and
             daemon[6] in ("/bin/false", "/usr/sbin/nologin", "/sbin/nologin"),
-            "SDDM daemon account differs from the Debian package contract")
+            f"{name} daemon account differs from the {distro} package contract")
     require(all(name in groups for name in GROUPS),
             "Configured udev/audio packages must provide video/render/input/audio groups")
     for path in ("/usr/lib/systemd/system/user@.service",
                  "/usr/lib/systemd/system/user-runtime-dir@.service",
                  "/usr/lib/systemd/system/systemd-user-sessions.service",
                  "/usr/lib/systemd/user/dbus.socket",
-                 "/usr/share/sddm/themes/breeze/metadata.desktop"):
+                 *(("/usr/share/sddm/themes/breeze/metadata.desktop",) if desktop == "kde" else ())):
         require(stat_info(path) is not None, f"Missing desktop session runtime: {path}")
     check_sensor_base(read, stat_info, children, link_target, passwd, groups)
     return passwd, groups
+
+
+def compile_gnome_schemas(read, stat_info, children):
+    """Compile with the host GLib, never by executing an ARM64 rootfs program."""
+    compiler = shutil.which("glib-compile-schemas")
+    inspector = shutil.which("gsettings")
+    require(compiler is not None and inspector is not None,
+            "Ubuntu GNOME needs host glib-compile-schemas and gsettings")
+    require(children is not None and stat_info(SCHEMA_ROOT) is not None,
+            "Ubuntu GNOME GSettings schemas are missing")
+    names = children(SCHEMA_ROOT)
+    require(names is not None, "GSettings schema source path must be a directory")
+    overrides = (GNOME / GNOME_OVERRIDE).read_text()
+    defaults = configparser.ConfigParser(interpolation=None)
+    defaults.read_string(overrides)
+    with tempfile.TemporaryDirectory(prefix="psyche-gsettings-") as temporary:
+        directory = Path(temporary)
+        schemas = set()
+        for name in names:
+            if not name.endswith((".gschema.xml", ".enums.xml", ".gschema.override")):
+                continue
+            require(PurePosixPath(name).name == name, "Invalid GSettings source name")
+            path = SCHEMA_ROOT + "/" + name
+            require(children(path) is None, f"GSettings source must be a regular file: {path}")
+            data = read(path)
+            require(data is not None, f"Missing GSettings source: {path}")
+            if name.endswith(".gschema.xml"):
+                try:
+                    schemas.update(node.get("id") for node in ET.fromstring(data).findall("schema"))
+                except ET.ParseError as error:
+                    raise ValueError(f"Invalid GSettings schema XML: {path}: {error}") from error
+            (directory / name).write_bytes(data)
+        # GLib --strict rejects unknown keys but silently skips absent schemas.
+        for schema in defaults.sections():
+            require(schema in schemas, f"Required GNOME GSettings schema is missing: {schema}")
+        (directory / GNOME_OVERRIDE).write_text(overrides)
+        completed = subprocess.run([compiler, "--strict", str(directory)], capture_output=True)
+        require(completed.returncode == 0, "Cannot compile GNOME defaults: " +
+                completed.stderr.decode("utf-8", "replace").strip())
+        cache = directory / "gschemas.compiled"
+        require(cache.is_file(), "No compiled GNOME schemas were produced")
+        # Desktop-specific defaults have precedence over generic overrides even
+        # when they came from an earlier file. Query the compiled cache in both
+        # Ubuntu and GDM contexts, using only a process-local memory backend.
+        for context in ("ubuntu:GNOME", "GNOME-Greeter:GNOME"):
+            environment = {**os.environ, "GSETTINGS_BACKEND": "memory",
+                           "XDG_CURRENT_DESKTOP": context, "LC_ALL": "C"}
+            for schema in defaults.sections():
+                result = subprocess.run([inspector, "--schemadir", str(directory),
+                                         "list-recursively", schema], env=environment,
+                                        capture_output=True, text=True)
+                require(result.returncode == 0, f"Cannot read compiled GNOME defaults: {schema}: " +
+                        result.stderr.strip())
+                values = {}
+                for line in result.stdout.splitlines():
+                    fields = line.split(None, 2)
+                    if len(fields) == 3 and fields[0] == schema:
+                        values[fields[1]] = fields[2].removeprefix("uint32 ").removeprefix("@as ")
+                for key, expected in defaults[schema].items():
+                    require(values.get(key) == expected,
+                            f"GNOME default is overridden for {context}: {schema} {key}")
+        return cache.read_bytes()
 
 
 def sddm_settings(account):
@@ -707,7 +812,9 @@ def mtp_settings(account):
     return value.replace("uid (1000)", f"uid ({account['uid']})")
 
 
-def desktop_documents(account):
+def desktop_documents(account, desktop="kde", distro="debian"):
+    if desktop == "gnome":
+        return gnome_documents(account)
     documents = {
         "/etc/psyche-desktop-profile.json": json.dumps(
             desktop_profile.manifest("kde", "debian"), indent=2, sort_keys=True) + "\n",
@@ -734,16 +841,46 @@ def desktop_documents(account):
     return documents
 
 
-def user_directories(home):
+
+def gnome_documents(account):
+    documents = {
+        "/etc/psyche-desktop-profile.json": json.dumps(
+            desktop_profile.manifest("gnome", "debian", "ubuntu"), indent=2, sort_keys=True) + "\n",
+        "/etc/psyche-desktop.conf": ("desktop=gnome\nsession=ubuntu.desktop\n"
+                                     "display_manager=gdm3\nservice=gdm\ninit_system=systemd\n"),
+        "/etc/gdm3/custom.conf": ("[daemon]\nAutomaticLoginEnable=true\n"
+                                  f"AutomaticLogin={account['user']}\n"
+                                  "FallbackSession=ubuntu\nXorgEnable=false\n"),
+        "/etc/X11/default-display-manager": "/usr/sbin/gdm3\n",
+        "/etc/systemd/system/gdm.service.d/90-psyche.conf": (
+            "[Unit]\nRequires=systemd-logind.service\n"
+            "After=systemd-logind.service systemd-user-sessions.service\n"),
+        "/etc/systemd/logind.conf.d/90-psyche.conf": (
+            "[Login]\nHandlePowerKey=ignore\nHandlePowerKeyLongPress=ignore\n"
+            "HandleSuspendKey=ignore\nHandleLidSwitch=ignore\nIdleAction=ignore\n"),
+        "/etc/umtprd/umtprd.conf": mtp_settings(account),
+        SCHEMA_ROOT + "/" + GNOME_OVERRIDE: (GNOME / GNOME_OVERRIDE).read_text(),
+    }
+    documents.update(sensor_documents())
+    return documents
+
+
+def user_directories(home, desktop="kde"):
+    if desktop == "gnome":
+        return (home, home + "/MTP", home + "/Pictures", home + "/.config")
     return (home, home + "/MTP", home + "/Pictures", home + "/.config",
             home + "/.config/plasma-workspace", home + "/.config/plasma-workspace/env")
 
 
-def desktop_links():
+def desktop_links(desktop="kde"):
+    manager = "gdm" if desktop == "gnome" else "sddm"
     links = {
         "/etc/systemd/system/default.target": "/usr/lib/systemd/system/graphical.target",
-        "/etc/systemd/system/display-manager.service": "/usr/lib/systemd/system/sddm.service",
+        "/etc/systemd/system/display-manager.service": f"/usr/lib/systemd/system/{manager}.service",
     }
+    if desktop == "gnome":
+        for name in SLEEP_TARGETS:
+            links[f"/etc/systemd/system/{name}.target"] = "/dev/null"
     for unit in USER_UNITS:
         links[f"/etc/systemd/user/default.target.wants/{unit}"] = f"/usr/lib/systemd/user/{unit}"
     for unit in SENSOR_UNITS:
@@ -766,7 +903,9 @@ def update_shadow(tree, user, password):
     write_accounts(tree, "/etc/shadow", rows)
 
 
-def install(rootfs, desktop, environ=None):
+def install(rootfs, desktop, environ=None, distro="debian"):
+    import distro_profile
+    profile = distro_profile.validate_desktop(distro, desktop)
     environ = os.environ if environ is None else environ
     tree = RootTree(rootfs)
     root_hash = password_field(environ.get("PSYCHE_ROOT_PASSWORD_HASH", ""))
@@ -774,9 +913,8 @@ def install(rootfs, desktop, environ=None):
     if desktop == "console":
         update_shadow(tree, "root", root_hash)
         return
-    require(desktop == "kde", "Unsupported Debian desktop")
     account = desktop_account(environ)
-    passwd, groups = check_base(tree.read, tree.stat, tree.children, tree.link)
+    passwd, groups = check_base(tree.read, tree.stat, tree.children, tree.link, desktop, distro)
     sensor_ids = sensor_owner(passwd, groups)
     sensor_plan = sensor_state_entries(tree.stat, tree.link, tree.children, sensor_ids)
     user, uid, gid, home = (account[key] for key in ("user", "uid", "gid", "home"))
@@ -794,11 +932,14 @@ def install(rootfs, desktop, environ=None):
         passwd[user] = [user, "x", str(uid), str(gid), "Desktop user", home, shell]
     shell = tree.stat(passwd[user][6])
     require(shell is not None and shell[0] & 0o111, "Desktop login shell is not executable")
-    for path in user_directories(home):
+    for path in user_directories(home, desktop):
         require(tree.path(path) == tree.root / path.lstrip("/"),
                 f"Desktop directory must not be a symlink: {path}")
-    documents = desktop_documents(account)
-    links = desktop_links()
+    documents = desktop_documents(account, desktop, distro)
+    if desktop == "gnome":
+        documents[SCHEMA_ROOT + "/gschemas.compiled"] = compile_gnome_schemas(
+            tree.read, tree.stat, tree.children)
+    links = desktop_links(desktop)
     for path in documents:
         require(tree.link(path) is None, f"Desktop settings must not be a symlink: {path}")
         if tree.stat(path) is not None:
@@ -806,7 +947,7 @@ def install(rootfs, desktop, environ=None):
     for path, target in links.items():
         require(tree.link(path) is not None or tree.stat(path) is None,
                 f"Refusing to replace a regular rootfs file: {path}")
-        require(target in documents or tree.stat(target) is not None,
+        require(target == "/dev/null" or target in documents or tree.stat(target) is not None,
                 f"Missing desktop unit: {target}")
     require(user not in groups or int(groups[user][2]) == gid,
             "Existing desktop group has a different GID")
@@ -827,7 +968,7 @@ def install(rootfs, desktop, environ=None):
     write_accounts(tree, "/etc/gshadow", gshadow)
     update_shadow(tree, "root", root_hash)
     update_shadow(tree, user, account["password"])
-    for path in user_directories(home):
+    for path in user_directories(home, desktop):
         existing = tree.stat(path)
         if existing is None:
             tree.directory(path, 0o755, (uid, gid))
@@ -841,16 +982,18 @@ def install(rootfs, desktop, environ=None):
         owner = (uid, gid) if personal else (0, 0)
         mode = 0o755 if path == SENSOR_HELPER or path.endswith(".sh") else (0o600 if personal else 0o644)
         tree.write(path, data, mode, owner)
-    daemon = passwd["sddm"]
-    tree.directory("/var/lib/sddm", 0o750, (int(daemon[2]), int(daemon[3])))
+    expected = profile["daemon_account"]
+    daemon = passwd[expected["user"]]
+    tree.directory(expected["home"], 0o750, (int(daemon[2]), int(daemon[3])))
     for path, target in links.items():
-        require(tree.stat(target) is not None, f"Missing desktop unit: {target}")
+        require(target == "/dev/null" or tree.stat(target) is not None, f"Missing desktop unit: {target}")
         tree.symlink(path, target)
 
 
-def audit_desktop(read, stat_info, link_target, account, root_password_hash="", children=None):
+def audit_desktop(read, stat_info, link_target, account, root_password_hash="", children=None,
+                  desktop="kde", distro="debian"):
     """Use identical requirements for a staged tree and an image readback."""
-    passwd, groups = check_base(read, stat_info, children, link_target)
+    passwd, groups = check_base(read, stat_info, children, link_target, desktop, distro)
     audit_sensor_state(stat_info, link_target, children, sensor_owner(passwd, groups))
     user, uid, gid, home = (account[key] for key in ("user", "uid", "gid", "home"))
     row = passwd.get(user)
@@ -872,56 +1015,64 @@ def audit_desktop(read, stat_info, link_target, account, root_password_hash="", 
         actual = shadows.get(name, ["", ""])[1]
         require(actual == expected or expected == "!" and actual in LOCKED,
                 f"{name} shadow password differs from the requested account policy")
-    for path in user_directories(home):
+    for path in user_directories(home, desktop):
         metadata = stat_info(path)
         require(link_target(path) is None and metadata is not None and
                 metadata[0] & 0o700 == 0o700 and metadata[1:] == (uid, gid),
                 f"Desktop directory has the wrong type, mode or owner: {path}")
-    daemon = passwd["sddm"]
-    metadata = stat_info("/var/lib/sddm")
-    require(metadata == (0o750, int(daemon[2]), int(daemon[3])), "SDDM home mode/owner mismatch")
-    for path, expected in desktop_documents(account).items():
+    expected = desktop_profile.daemon_account(desktop, "debian", distro)
+    daemon = passwd[expected["user"]]
+    metadata = stat_info(expected["home"])
+    manager_label = "SDDM" if desktop == "kde" else "GDM"
+    require(link_target(expected["home"]) is None and
+            metadata == (0o750, int(daemon[2]), int(daemon[3])), f"{manager_label} home mode/owner mismatch")
+    documents = desktop_documents(account, desktop, distro)
+    if desktop == "gnome":
+        documents[SCHEMA_ROOT + "/gschemas.compiled"] = compile_gnome_schemas(read, stat_info, children)
+    for path, expected in documents.items():
         personal = path.startswith(home + "/")
         actual = read(path)
         if personal:
             require(link_target(path) is None and actual is not None,
                     f"Desktop user settings must be regular files: {path}")
         else:
-            require(link_target(path) is None and children(path) is None and actual == expected.encode(),
-                    f"Debian KDE settings differ or are not regular files: {path}")
+            require(link_target(path) is None and children(path) is None and actual == (expected.encode() if isinstance(expected, str) else expected),
+                    f"Desktop settings differ or are not regular files: {path}")
         owner = (uid, gid) if personal else (0, 0)
         metadata = stat_info(path)
         modes = (0o700, 0o755) if path.endswith(".sh") else (0o600, 0o644)
         if not personal:
             modes = (0o755,) if path == SENSOR_HELPER or path.endswith(".sh") else (0o644,)
         require(metadata is not None and metadata[0] in modes and metadata[1:] == owner,
-                f"Debian KDE settings mode/owner mismatch: {path}")
-    for path, target in desktop_links().items():
+                f"Desktop settings mode/owner mismatch: {path}")
+    for path, target in desktop_links(desktop).items():
         require(link_target(path) == target, f"Desktop unit is not enabled: {path}")
-        require(stat_info(target) is not None, f"Enabled desktop unit target is absent: {target}")
+        require(target == "/dev/null" or stat_info(target) is not None, f"Enabled desktop unit target is absent: {target}")
     require(stat_info("/etc/systemd/system/psyche-dpkg-configure.service") is None and
             link_target("/etc/systemd/system/multi-user.target.wants/psyche-dpkg-configure.service") is None,
-            "A configured KDE image must not defer package configuration to first boot")
+            "A configured desktop image must not defer package configuration to first boot")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("rootfs")
-    parser.add_argument("--desktop", choices=("console", "kde"), default="kde")
+    parser.add_argument("--desktop", choices=("console", "kde", "gnome"), default="kde")
+    parser.add_argument("--distro", choices=("debian", "ubuntu"), default="debian")
     parser.add_argument("--check", action="store_true", help="validate installed settings without writing")
     arguments = parser.parse_args(argv)
     try:
         if arguments.check:
-            require(arguments.desktop == "kde", "--check requires the KDE profile")
+            require(arguments.desktop != "console", "--check requires a graphical profile")
             tree = RootTree(arguments.rootfs)
             audit_desktop(tree.read, tree.stat, tree.link, desktop_account(),
-                          os.environ.get("PSYCHE_ROOT_PASSWORD_HASH", ""), tree.children)
+                          os.environ.get("PSYCHE_ROOT_PASSWORD_HASH", ""), tree.children,
+                          arguments.desktop, arguments.distro)
         else:
-            install(arguments.rootfs, arguments.desktop)
+            install(arguments.rootfs, arguments.desktop, distro=arguments.distro)
     except (OSError, ValueError) as error:
         print(f"[FAIL] {error}", file=sys.stderr)
         return 1
-    print(f"[PASS] Debian {arguments.desktop} settings and accounts")
+    print(f"[PASS] {arguments.distro} {arguments.desktop} settings and accounts")
     return 0
 
 

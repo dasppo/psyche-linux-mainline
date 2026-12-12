@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Defaults remain editable in Settings; systemd sleep targets are masked separately.
+[org.gnome.desktop.a11y.applications]
+screen-keyboard-enabled=true
+
+[org.gnome.desktop.interface]
+scaling-factor=2
+
+[org.gnome.desktop.session]
+idle-delay=300
+
+[org.gnome.desktop.screensaver]
+lock-enabled=false
+ubuntu-lock-on-suspend=false
+
+[org.gnome.settings-daemon.plugins.power]
+idle-dim=false
+sleep-inactive-ac-timeout=0
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-timeout=0
+sleep-inactive-battery-type='nothing'
+power-button-action='nothing'
+
+[org.gnome.settings-daemon.peripherals.touchscreen]
+orientation-lock=false
+
+[org.gnome.settings-daemon.plugins.media-keys]
+volume-up=[]
+volume-down=[]
+volume-mute=[]
+volume-up-static=[]
+volume-down-static=[]
+volume-mute-static=[]

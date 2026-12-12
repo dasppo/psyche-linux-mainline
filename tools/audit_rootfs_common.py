@@ -217,7 +217,7 @@ def audit_board(image, bundle, distro, containers, root_password_hash, desktop=N
     # The gadget helper and the MTP responder are the reason this image exists;
     # a missing or non-executable copy is a contract failure, not a warning.
     require_shared(image, "usr/local/sbin/psyche-usb-gadget", 0o755)
-    if desktop == "kde" and distro_profile.family(distro) == "debian":
+    if desktop in ("kde", "gnome") and distro_profile.family(distro) == "debian":
         from install_dpkg_desktop import desktop_account, mtp_settings
         expected_mtp = mtp_settings(desktop_account()).encode()
         require(read_image(image, "cat", "/etc/umtprd/umtprd.conf") == expected_mtp,

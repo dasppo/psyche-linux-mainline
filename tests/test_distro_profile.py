@@ -32,9 +32,11 @@ class DistroRegistry(unittest.TestCase):
         self.assertEqual(distro_profile.desktops("alpine"),
                          ["kde", "plasma-mobile", "xfce", "gnome"])
         self.assertEqual(distro_profile.default_desktop("alpine"), "kde")
-        for name in ("debian", "ubuntu", "arch"):
+        self.assertEqual(distro_profile.desktops("ubuntu"), ["console", "gnome"])
+        for name in ("ubuntu", "arch"):
             with self.subTest(distro=name):
-                self.assertEqual(distro_profile.desktops(name), ["console"])
+                if name == "arch":
+                    self.assertEqual(distro_profile.desktops(name), ["console"])
                 self.assertEqual(distro_profile.default_desktop(name), "console")
                 distro_profile.validate_desktop(name, "console")
                 with self.assertRaisesRegex(ValueError, "desktop 'kde' is unavailable"):

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Install with native apt and complete configuration/triggers before exporting.
+ubuntu-session
+gdm3
+gnome-shell
+gnome-control-center
+gnome-settings-daemon
+gnome-settings-daemon-common
+gnome-session-bin
+gnome-session-common
+gsettings-desktop-schemas
+dconf-gsettings-backend
+dbus-user-session
+libpam-systemd
+systemd-sysv
+udev
+libinput10
+libgl1-mesa-dri
+libegl-mesa0
+libgbm1
+mesa-vulkan-drivers
+xwayland
+xdg-desktop-portal-gnome
+network-manager
+network-manager-gnome
+pipewire-audio
+wireplumber
+alsa-utils
+nautilus
+gnome-text-editor
+gnome-console
+python3
+libglib2.0-bin
+iio-sensor-proxy
+qrtr-tools
+polkitd

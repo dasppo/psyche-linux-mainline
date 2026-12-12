@@ -49,7 +49,7 @@ PATH_KEYS = ("service_assets", "rootfs_builder", "rootfs_auditor")
 LABEL_RE = re.compile(r"[a-z][a-z0-9-]*")
 
 # Desktop choices are distribution-specific even when adapters are shared.
-# Debian KDE accepts a natively configured Trixie base; other previews use console.
+# Debian KDE and Ubuntu GNOME accept natively configured bases.
 DISTROS = {
     "alpine": {
         "label": "Alpine / Nura",
@@ -92,7 +92,7 @@ DISTROS = {
         "rootfs_builder": "tools/build_mainline_rootfs_dpkg.sh",
         "rootfs_auditor": "tools/audit_dpkg_rootfs.py",
         "usb_service": "etc/systemd/system/psyche-usb-bind.service",
-        "desktops": ("console",),
+        "desktops": ("console", "gnome"),
         "default_desktop": "console",
     },
     "arch": {
@@ -143,7 +143,7 @@ def validate_desktop(distro, desktop):
     if desktop not in entry["desktops"]:
         raise ValueError(f"{distro}: desktop {desktop!r} is unavailable; choose from "
                          f"{', '.join(entry['desktops'])}")
-    return desktop_profile.validate(desktop, entry["family"])
+    return desktop_profile.validate(desktop, entry["family"], distro)
 
 
 def distro_for_manifest_label(label):

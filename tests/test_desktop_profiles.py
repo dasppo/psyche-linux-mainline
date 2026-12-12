@@ -173,13 +173,14 @@ class DesktopProfiles(unittest.TestCase):
         environment = (ROOT / "nura_pmaports/rootfs/desktops/kde/plasma-workspace-env/10-psyche-virtual-keyboard.sh").read_text()
         self.assertIn("KWIN_IM_SHOW_ALWAYS=1", environment)
 
-    def test_kde_disables_unverified_idle_power_and_lock_paths(self):
+    def test_kde_blanks_after_five_minutes_without_suspend_or_lock(self):
         powerdevil = (ROOT / "nura_pmaports/rootfs/desktops/kde/powerdevilrc").read_text()
         locker = (ROOT / "nura_pmaports/rootfs/desktops/kde/kscreenlockerrc").read_text()
         for profile in ("AC", "Battery", "LowBattery"):
             self.assertIn(f"[{profile}][Display]", powerdevil)
             self.assertIn(f"[{profile}][SuspendAndShutdown]", powerdevil)
-        for setting in ("DimDisplayWhenIdle=false", "TurnOffDisplayWhenIdle=false",
+        for setting in ("DimDisplayWhenIdle=false", "TurnOffDisplayWhenIdle=true",
+                        "TurnOffDisplayIdleTimeoutSec=300", "LockBeforeTurnOffDisplay=false",
                         "AutoSuspendAction=0", "PowerButtonAction=0"):
             self.assertIn(setting, powerdevil)
         for setting in ("Autolock=false", "Lock=false", "LockOnResume=false",

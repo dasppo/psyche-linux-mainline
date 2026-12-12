@@ -1,0 +1,750 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Ubuntu GNOME assembly against an independent, entirely offline rootfs.
+
+The target ELF files contain program headers and dependency names, not runnable
+code. Only the host GLib compiler and host gsettings may execute in these tests.
+Numeric owners are recorded in memory so running the suite never requires root.
+"""
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import desktop_profile
+import install_dpkg_desktop as desktop
+import release_manifest
+
+
+SCHEMAS = "/usr/share/glib-2.0/schemas"
+SCHEMA_FILE = SCHEMAS + "/org.example.synthetic.gschema.xml"
+INTERPRETER = "/lib/ld-linux-aarch64.so.1"
+GNOME_PROGRAMS = ("/usr/bin/gnome-session", "/usr/bin/gnome-shell", "/usr/sbin/gdm3")
+# Ubuntu's GNOME 51 shell ships these absolute private library directories.
+GNOME_SHELL_RUNPATH_DIRS = ("/usr/lib/aarch64-linux-gnu/mutter-51", "/usr/lib/gnome-shell")
+KEY_PROGRAMS = ("/usr/bin/busctl", "/usr/bin/wpctl")
+SLEEP_TARGETS = ("sleep", "suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate")
+SENSOR_ROOT = "/usr/share/qcom/sm8250/xiaomi/psyche/sensors"
+
+# Deliberately independent of the shipped override: removing a real schema/key
+# must fail rather than teaching the fixture whatever the implementation asks for.
+SCHEMA_XML = """<schemalist>
+  <enum id="org.example.PowerAction">
+    <value nick="blank" value="0"/><value nick="suspend" value="1"/>
+    <value nick="shutdown" value="2"/><value nick="hibernate" value="3"/>
+    <value nick="interactive" value="4"/><value nick="nothing" value="5"/>
+    <value nick="logout" value="6"/>
+  </enum>
+  <enum id="org.example.PowerButtonAction">
+    <value nick="nothing" value="0"/><value nick="suspend" value="1"/>
+    <value nick="hibernate" value="2"/><value nick="interactive" value="3"/>
+  </enum>
+  <schema id="org.gnome.desktop.a11y.applications" path="/org/gnome/desktop/a11y/applications/">
+    <key name="screen-keyboard-enabled" type="b"><default>false</default></key>
+  </schema>
+  <schema id="org.gnome.desktop.interface" path="/org/gnome/desktop/interface/">
+    <key name="scaling-factor" type="u"><default>0</default></key>
+  </schema>
+  <schema id="org.gnome.desktop.session" path="/org/gnome/desktop/session/">
+    <key name="idle-delay" type="u"><default>300</default></key>
+  </schema>
+  <schema id="org.gnome.desktop.screensaver" path="/org/gnome/desktop/screensaver/">
+    <key name="lock-enabled" type="b"><default>true</default></key>
+    <key name="ubuntu-lock-on-suspend" type="b"><default>true</default></key>
+  </schema>
+  <schema id="org.gnome.settings-daemon.plugins.power" path="/org/gnome/settings-daemon/plugins/power/">
+    <key name="idle-dim" type="b"><default>true</default></key>
+    <key name="sleep-inactive-ac-timeout" type="i"><default>900</default></key>
+    <key name="sleep-inactive-battery-timeout" type="i"><default>900</default></key>
+    <key name="sleep-inactive-ac-type" enum="org.example.PowerAction"><default>'suspend'</default></key>
+    <key name="sleep-inactive-battery-type" enum="org.example.PowerAction"><default>'suspend'</default></key>
+    <key name="power-button-action" enum="org.example.PowerButtonAction"><default>'suspend'</default></key>
+  </schema>
+  <schema id="org.gnome.settings-daemon.peripherals.touchscreen" path="/org/gnome/settings-daemon/peripherals/touchscreen/">
+    <key name="orientation-lock" type="b"><default>false</default></key>
+  </schema>
+  <schema id="org.gnome.settings-daemon.plugins.media-keys" path="/org/gnome/settings-daemon/plugins/media-keys/">
+    <key name="volume-up" type="as"><default>['']</default></key>
+    <key name="volume-down" type="as"><default>['']</default></key>
+    <key name="volume-mute" type="as"><default>['']</default></key>
+    <key name="volume-up-static" type="as"><default>['XF86AudioRaiseVolume']</default></key>
+    <key name="volume-down-static" type="as"><default>['XF86AudioLowerVolume']</default></key>
+    <key name="volume-mute-static" type="as"><default>['XF86AudioMute']</default></key>
+  </schema>
+</schemalist>
+"""
+
+
+def arm64_elf(needed=(), interpreter=None, machine=183, *, runpath=None):
+    """Construct ELF64 metadata for offline inspection; never execute this data."""
+    strings = bytearray(b"\0")
+    needed_offsets = []
+    for library in needed:
+        needed_offsets.append(len(strings))
+        strings.extend(library.encode("ascii") + b"\0")
+    runpath_entries = []
+    if runpath is not None:
+        runpath_entries.append((29, len(strings)))
+        strings.extend(runpath.encode("ascii") + b"\0")
+    phnum = 2 + (interpreter is not None)
+    payload = 64 + 56 * phnum
+    address = 0x400000
+    dynamic = b"".join(struct.pack("<qQ", tag, value) for tag, value in (
+        *((1, offset) for offset in needed_offsets), *runpath_entries,
+        (5, address + payload), (10, len(strings)), (0, 0)))
+    dynamic_offset = payload + len(strings)
+    interp_offset = dynamic_offset + len(dynamic)
+    interp = interpreter.encode("ascii") + b"\0" if interpreter is not None else b""
+    size = interp_offset + len(interp)
+    header = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\0" * 9,
+                         3, machine, 1, 0, 64, 0, 0, 64, 56, phnum, 0, 0, 0)
+    segments = [(1, 5, 0, address, address, size, size, 4096),
+                (2, 4, dynamic_offset, address + dynamic_offset, address + dynamic_offset,
+                 len(dynamic), len(dynamic), 8)]
+    if interpreter is not None:
+        segments.append((3, 4, interp_offset, address + interp_offset,
+                         address + interp_offset, len(interp), len(interp), 1))
+    return (header + b"".join(struct.pack("<IIQQQQQQ", *segment) for segment in segments)
+            + strings + dynamic + interp)
+
+
+class OwnedRoot(desktop.RootTree):
+    """Exercise the real filesystem reader while simulating fakeroot ownership."""
+    def __init__(self, root):
+        super().__init__(root)
+        self.owners = {}
+
+    def stat(self, path):
+        metadata = super().stat(path)
+        return (metadata[0], *self.owners.get(self.path(path), (0, 0))) if metadata else None
+
+    def chown(self, path, uid, gid):
+        path = Path(path)
+        if not path.is_relative_to(self.root):
+            raise AssertionError("fixture ownership escaped the temporary root")
+        self.owners[path] = (uid, gid)
+
+
+@unittest.skipUnless(shutil.which("glib-compile-schemas") and shutil.which("gsettings"),
+                     "host glib-compile-schemas and gsettings are required")
+class UbuntuGnomeTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="psyche-ubuntu-gnome-test-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.root.chmod(0o755)
+        self.tree = OwnedRoot(self.root)
+        for name in ("chown", "lchown"):
+            patcher = mock.patch.object(desktop.os, name, side_effect=self.tree.chown)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(desktop, "RootTree", return_value=self.tree)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.populate()
+
+    def node(self, path):
+        self.assertTrue(path.startswith("/"))
+        self.assertNotIn("..", Path(path).parts)
+        file = self.root / path.lstrip("/")
+        self.assertTrue(file.is_relative_to(self.root))
+        return file
+
+    def put(self, path, data, mode=0o644):
+        file = self.node(path)
+        # Every newly introduced directory is traversable by the sensor account.
+        parents = [parent for parent in file.parents if not parent.exists()]
+        file.parent.mkdir(parents=True, exist_ok=True)
+        for parent in parents:
+            parent.chmod(0o755)
+        file.write_bytes(data.encode() if isinstance(data, str) else data)
+        file.chmod(mode)
+
+    def link(self, path, target):
+        file = self.node(path)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        self.assertFalse(file.exists() or file.is_symlink())
+        file.symlink_to(target)
+
+    def remove(self, path):
+        file = self.node(path)
+        self.assertTrue(file.parent.resolve().is_relative_to(self.root))
+        file.unlink()
+
+    def populate(self):
+        self.put("/usr/lib/os-release", 'ID=ubuntu\nVERSION_ID="26.10"\nVERSION_CODENAME=stonking\n')
+        self.put("/var/lib/dpkg/status", "\n".join(
+            f"Package: {name}\nStatus: install ok installed\nArchitecture: arm64\nVersion: 1\n"
+            for name in desktop_profile.packages("gnome", "debian", "ubuntu")))
+        self.put("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\n"
+                 "gdm:x:147:153:Gnome Display Manager:/var/lib/gdm3:/bin/false\n"
+                 "fastrpc:x:257:267:FastRPC:/nonexistent:/usr/sbin/nologin\n")
+        self.put("/etc/group", "root:x:0:\ngdm:x:153:\nvideo:x:44:\nrender:x:107:\n"
+                 "input:x:108:\naudio:x:29:\nshadow:x:42:\nfastrpc:x:267:\n")
+        self.put("/etc/shadow", "root:!:20000:0:99999:7:::\ngdm:!:20000:0:99999:7:::\n"
+                 "fastrpc:!:20000:0:99999:7:::\n", 0o640)
+        self.put("/etc/gshadow", "root:!::\ngdm:!::\nvideo:!::\nrender:!::\n"
+                 "input:!::\naudio:!::\nshadow:!::\nfastrpc:!::\n", 0o640)
+        for name in ("shadow", "gshadow"):
+            self.tree.owners[self.node("/etc/" + name)] = (0, 42)
+        self.put("/usr/share/wayland-sessions/ubuntu.desktop", "[Desktop Entry]\nName=Ubuntu\n"
+                 "Exec=/usr/bin/gnome-session --session=ubuntu\nTryExec=/usr/bin/gnome-session\n"
+                 "Type=Application\nDesktopNames=ubuntu;GNOME\nX-GDM-SessionRegisters=true\n")
+        self.put("/usr/share/gnome-session/sessions/ubuntu.session", "[GNOME Session]\nName=Ubuntu\n")
+        self.put("/usr/lib/systemd/user/org.gnome.Shell@.service", "[Unit]\n"
+                 "AssertEnvironment=XDG_SESSION_TYPE=wayland\n[Service]\n"
+                 "ExecStart=/usr/bin/gnome-shell --mode=%i\n")
+        self.put("/usr/lib/systemd/user/gnome-session@ubuntu.target.d/ubuntu.session.conf",
+                 "[Unit]\nRequires=gnome-session-services.target org.gnome.Shell@ubuntu.service\n")
+        self.put("/usr/lib/systemd/system/gdm.service", "[Service]\n"
+                 "ExecStartPre=/usr/share/gdm/generate-config\nExecStart=/usr/sbin/gdm3\n"
+                 "[Install]\nAlias=display-manager.service\n")
+        self.put("/etc/pam.d/common-session", "# Packaged common-session\n"
+                 "session required pam_unix.so\nsession optional pam_systemd.so\n")
+        for name in ("gdm-password", "gdm-autologin"):
+            self.put("/etc/pam.d/" + name, "# Keep the distro PAM policy intact\n"
+                     "auth requisite pam_nologin.so\n@include common-account\n"
+                     "session required pam_loginuid.so\n@include common-session\n")
+        for path in ("/usr/lib/aarch64-linux-gnu/security/pam_systemd.so",
+                     "/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0",
+                     "/usr/lib/aarch64-linux-gnu/libgbm.so.1",
+                     "/usr/lib/aarch64-linux-gnu/libinput.so.10"):
+            self.put(path, arm64_elf(("libc.so.6",)))
+        for path in ("/usr/lib/systemd/system/systemd-logind.service",
+                     "/usr/lib/systemd/system/graphical.target",
+                     "/usr/lib/systemd/system/user@.service",
+                     "/usr/lib/systemd/system/user-runtime-dir@.service",
+                     "/usr/lib/systemd/system/systemd-user-sessions.service",
+                     "/usr/lib/systemd/user/dbus.socket",
+                     "/usr/lib/systemd/user/pipewire.service",
+                     "/usr/lib/systemd/user/pipewire-pulse.service",
+                     "/usr/lib/systemd/user/wireplumber.service"):
+            self.put(path, "[Unit]\nDescription=Synthetic runtime fixture\n")
+        for path in (*GNOME_PROGRAMS, *KEY_PROGRAMS, "/usr/bin/dash"):
+            runpath = ":".join(GNOME_SHELL_RUNPATH_DIRS) if path == "/usr/bin/gnome-shell" else None
+            self.put(path, arm64_elf(("libc.so.6",), INTERPRETER, runpath=runpath), 0o755)
+        self.put(SCHEMA_FILE, SCHEMA_XML)
+        self.link("/bin", "usr/bin")
+        self.link("/lib", "usr/lib")
+        self.link("/usr/bin/sh", "dash")
+        self.link("/etc/os-release", "/usr/lib/os-release")
+        self.populate_sensors()
+
+    def populate_sensors(self):
+        libraries = {
+            "/usr/lib/aarch64-linux-gnu/libc.so.6": (),
+            "/usr/lib/aarch64-linux-gnu/libglib-2.0.so.0": ("libc.so.6",),
+            "/usr/lib/libhexagonrpc.so.0.5": ("libc.so.6",),
+            "/usr/lib/libssc.so.2": ("libhexagonrpc.so.0", "libglib-2.0.so.0"),
+        }
+        for path, needed in libraries.items():
+            self.put(path, arm64_elf(needed))
+        self.link("/usr/lib/libhexagonrpc.so", "libhexagonrpc.so.0.5")
+        self.link("/usr/lib/libhexagonrpc.so.0", "libhexagonrpc.so.0.5")
+        self.link("/usr/lib/libssc.so", "libssc.so.2")
+        self.put("/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", arm64_elf(), 0o755)
+        self.link("/usr/lib/ld-linux-aarch64.so.1", "aarch64-linux-gnu/ld-linux-aarch64.so.1")
+        for path in ("/usr/bin/python3.14", "/usr/bin/systemctl", "/usr/bin/gdbus",
+                     "/usr/bin/qrtr-lookup", "/usr/bin/hexagonrpcd", "/usr/bin/qrtr-ns",
+                     "/usr/libexec/iio-sensor-proxy", "/usr/lib/polkit-1/polkitd",
+                     "/usr/bin/dbus-daemon"):
+            needed = ("libssc.so.2",) if path.endswith("iio-sensor-proxy") else ("libc.so.6",)
+            self.put(path, arm64_elf(needed, INTERPRETER), 0o755)
+        self.link("/usr/bin/python3", "python3.14")
+        modules = ("os.py stat.py posixpath.py genericpath.py abc.py io.py _collections_abc.py "
+                   "_weakrefset.py _sitebuiltins.py site.py subprocess.py selectors.py signal.py "
+                   "threading.py locale.py contextlib.py types.py warnings.py functools.py operator.py "
+                   "reprlib.py enum.py copyreg.py weakref.py keyword.py codecs.py "
+                   "encodings/__init__.py encodings/aliases.py encodings/utf_8.py "
+                   "collections/__init__.py collections/abc.py re/__init__.py re/_compiler.py "
+                   "re/_parser.py re/_constants.py re/_casefix.py").split()
+        for name in modules:
+            self.put("/usr/lib/python3.14/" + name, "# Synthetic standard library source.\n")
+        for name in ("_posixsubprocess", "fcntl", "select", "math"):
+            self.put("/usr/lib/python3.14/lib-dynload/" + name + ".cpython-314-aarch64-linux-gnu.so",
+                     arm64_elf(("libc.so.6",)))
+        for unit, program in (("iio-sensor-proxy", "/usr/libexec/iio-sensor-proxy"),
+                              ("polkit", "/usr/lib/polkit-1/polkitd"),
+                              ("qrtr-ns", "/usr/bin/qrtr-ns"), ("dbus", "/usr/bin/dbus-daemon")):
+            self.put("/usr/lib/systemd/system/" + unit + ".service",
+                     f"[Unit]\nDescription=Synthetic prerequisite\n[Service]\nExecStart={program}\n")
+        for path in ("persist/registry/registry/example.json", "registry/example.json"):
+            self.put(SENSOR_ROOT + "/" + path, '{"synthetic": true}\n')
+        self.put(SENSOR_ROOT + "/persist/registry/sns_reg_version", "1\n")
+
+    def install(self, environment=None, desktop_name="gnome", distro="ubuntu"):
+        desktop.install(self.root, desktop_name, environ=environment or {}, distro=distro)
+
+    def audit(self, environment=None, desktop_name="gnome", distro="ubuntu"):
+        environment = environment or {}
+        desktop.audit_desktop(self.tree.read, self.tree.stat, self.tree.link,
+                              desktop.desktop_account(environment),
+                              environment.get("PSYCHE_ROOT_PASSWORD_HASH", ""), self.tree.children,
+                              desktop=desktop_name, distro=distro)
+
+    def schema_value(self, schema, key, desktop_name="ubuntu:GNOME"):
+        command = shutil.which("gsettings")
+        if command is None:
+            self.skipTest("host gsettings is required to read compiled defaults")
+        result = subprocess.run([command, "--schemadir", str(self.node(SCHEMAS)), "get", schema, key],
+                                env={**os.environ, "GSETTINGS_BACKEND": "memory",
+                                     "XDG_CURRENT_DESKTOP": desktop_name},
+                                capture_output=True, text=True, check=True)
+        return result.stdout.strip()
+
+    def test_install_audit_dynamic_gdm_ids_and_packaged_pam_preserved(self):
+        pam_paths = ("/etc/pam.d/common-session", "/etc/pam.d/gdm-password", "/etc/pam.d/gdm-autologin")
+        original = {path: self.tree.read(path) for path in pam_paths}
+        self.install()
+        self.audit()
+        self.assertEqual(self.tree.stat("/var/lib/gdm3"), (0o750, 147, 153))
+        self.assertEqual(self.tree.stat("/home/psyche/MTP"), (0o755, 1000, 1000))
+        self.assertEqual(self.tree.stat("/etc/shadow"), (0o640, 0, 42))
+        for path, expected in original.items():
+            self.assertEqual(self.tree.read(path), expected, path)
+        self.assertIn(b"root:!:", self.tree.read("/etc/shadow"))
+        self.assertIn(b"psyche:!:", self.tree.read("/etc/shadow"))
+        self.assertIn(b"AutomaticLogin=psyche\n", self.tree.read("/etc/gdm3/custom.conf"))
+        self.assertIn(b"FallbackSession=ubuntu\nXorgEnable=false\n", self.tree.read("/etc/gdm3/custom.conf"))
+        self.assertEqual(self.tree.link("/etc/systemd/system/display-manager.service"),
+                         "/usr/lib/systemd/system/gdm.service")
+        self.assertEqual(self.tree.read("/etc/X11/default-display-manager"), b"/usr/sbin/gdm3\n")
+        self.assertIsNone(self.tree.stat("/etc/sddm.conf"))
+
+    def test_different_package_assigned_gdm_ids_are_used(self):
+        self.put("/etc/passwd", self.tree.read("/etc/passwd").replace(b"gdm:x:147:153:", b"gdm:x:351:359:"))
+        self.put("/etc/group", self.tree.read("/etc/group").replace(b"gdm:x:153:", b"gdm:x:359:"))
+        self.install()
+        self.audit()
+        self.assertEqual(self.tree.stat("/var/lib/gdm3"), (0o750, 351, 359))
+
+    def test_custom_account_and_mtp_use_requested_identity(self):
+        # Recognizable password-field sentinels, never real crypt digests.
+        password_marker = "$synthetic_fixture"
+        environment = {"PSYCHE_DESKTOP_USER": "tablet", "PSYCHE_DESKTOP_UID": "1200",
+                       "PSYCHE_DESKTOP_GID": "1300",
+                       "PSYCHE_DESKTOP_PASSWORD_HASH": password_marker + "_desktop",
+                       "PSYCHE_ROOT_PASSWORD_HASH": password_marker + "_root"}
+        home = desktop.desktop_account(environment)["home"]
+        default_home = desktop.desktop_account({})["home"]
+        self.install(environment)
+        self.audit(environment)
+        self.assertEqual(self.tree.stat(home + "/MTP"), (0o755, 1200, 1300))
+        self.assertEqual(self.tree.stat(home + "/Pictures"), (0o755, 1200, 1300))
+        self.assertIn(b"AutomaticLogin=tablet\n", self.tree.read("/etc/gdm3/custom.conf"))
+        mtp = self.tree.read("/etc/umtprd/umtprd.conf")
+        self.assertIn(b"default_uid 1200\n", mtp)
+        self.assertIn(b"default_gid 1300\n", mtp)
+        self.assertIn(f'storage "{home}/MTP"'.encode(), mtp)
+        self.assertNotIn((default_home + "/").encode(), mtp)
+        self.assertIsNone(self.tree.stat(default_home))
+        for variable in ("PSYCHE_DESKTOP_PASSWORD_HASH", "PSYCHE_ROOT_PASSWORD_HASH"):
+            with self.subTest(variable=variable), self.assertRaisesRegex(ValueError, "shadow password"):
+                self.audit(dict(environment, **{variable: password_marker + "_other"}))
+
+    def test_all_sleep_paths_are_masked_and_audit_rejects_each_missing_mask(self):
+        self.install()
+        self.audit()
+        for name in SLEEP_TARGETS:
+            path = f"/etc/systemd/system/{name}.target"
+            with self.subTest(target=name):
+                self.assertEqual(self.tree.link(path), "/dev/null")
+                self.remove(path)
+                try:
+                    with self.assertRaisesRegex(ValueError, "unit is not enabled"):
+                        self.audit()
+                finally:
+                    self.link(path, "/dev/null")
+
+    def test_manifest_keeps_ubuntu_identity_and_session(self):
+        self.install()
+        manifest = json.loads(self.tree.read("/etc/psyche-desktop-profile.json"))
+        self.assertEqual({key: manifest[key] for key in ("schema", "family", "distro", "desktop", "session",
+                                                       "display_manager", "service")},
+                         {"schema": 1, "family": "debian", "distro": "ubuntu", "desktop": "gnome",
+                          "session": "ubuntu.desktop", "display_manager": "gdm3", "service": "gdm"})
+        self.assertEqual(manifest["daemon_account"]["home"], "/var/lib/gdm3")
+        self.assertIn("ubuntu-session", manifest["packages"])
+        self.assertNotIn("sddm", manifest["packages"])
+        manifest["distro"] = "debian"
+        self.put("/etc/psyche-desktop-profile.json", json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "Desktop settings differ"):
+            self.audit()
+
+    def test_unsupported_distro_desktop_combinations_fail_without_writes(self):
+        before = self.tree.read("/etc/passwd"), self.tree.read("/etc/shadow")
+        for distro, name in (("debian", "gnome"), ("ubuntu", "kde")):
+            with self.subTest(distro=distro, desktop=name), self.assertRaises(ValueError):
+                self.install(desktop_name=name, distro=distro)
+            self.assertEqual((self.tree.read("/etc/passwd"), self.tree.read("/etc/shadow")), before)
+
+    def test_wrong_base_release_or_unconfigured_packages_fail_before_account_changes(self):
+        original_release = self.tree.read("/usr/lib/os-release")
+        original_status = self.tree.read("/var/lib/dpkg/status")
+        cases = (("/usr/lib/os-release", b"ID=debian\nVERSION_CODENAME=stonking\n"),
+                 ("/usr/lib/os-release", b"ID=ubuntu\nVERSION_CODENAME=tenacious\n"),
+                 ("/var/lib/dpkg/status", original_status.replace(b"install ok installed", b"install ok unpacked", 1)),
+                 ("/var/lib/dpkg/status", original_status.replace(b"Architecture: arm64", b"Architecture: amd64", 1)),
+                 ("/var/lib/dpkg/status", original_status.replace(b"Version: 1", b"Version: 1\nTriggers-Pending: update", 1)))
+        before = self.tree.read("/etc/passwd"), self.tree.read("/etc/shadow")
+        for path, value in cases:
+            with self.subTest(path=path, value=value[:60]):
+                self.put(path, value)
+                try:
+                    with self.assertRaises(ValueError):
+                        self.install()
+                    self.assertEqual((self.tree.read("/etc/passwd"), self.tree.read("/etc/shadow")), before)
+                finally:
+                    self.put("/usr/lib/os-release", original_release)
+                    self.put("/var/lib/dpkg/status", original_status)
+
+    def test_missing_wrong_arch_or_nonexecutable_session_and_key_programs_are_rejected(self):
+        self.install()
+        for path in (*GNOME_PROGRAMS, *KEY_PROGRAMS):
+            original = self.tree.read(path)
+            for fault in ("missing", "amd64", "nonexecutable", "wrong-interpreter"):
+                with self.subTest(path=path, fault=fault):
+                    if fault == "missing":
+                        self.remove(path)
+                    elif fault == "amd64":
+                        self.put(path, arm64_elf(("libc.so.6",), INTERPRETER, machine=62), 0o755)
+                    elif fault == "nonexecutable":
+                        self.put(path, original, 0o644)
+                    else:
+                        self.put(path, arm64_elf(("libc.so.6",), "/lib/ld-musl-aarch64.so.1"), 0o755)
+                    try:
+                        with self.assertRaises(ValueError):
+                            self.install()
+                        with self.assertRaises(ValueError):
+                            self.audit()
+                    finally:
+                        self.put(path, original, 0o755)
+
+    def test_official_gnome_shell_runpaths_are_accepted_by_install_and_audit(self):
+        path = "/usr/bin/gnome-shell"
+        for runpath in (*GNOME_SHELL_RUNPATH_DIRS, ":".join(GNOME_SHELL_RUNPATH_DIRS)):
+            with self.subTest(runpath=runpath):
+                self.put(path, arm64_elf(("libc.so.6",), INTERPRETER, runpath=runpath), 0o755)
+                self.install()
+                self.audit()
+
+    def test_unknown_or_dynamic_gnome_shell_runpaths_are_rejected_by_install_and_audit(self):
+        self.install()
+        path = "/usr/bin/gnome-shell"
+        original = self.tree.read(path)
+        official = ":".join(GNOME_SHELL_RUNPATH_DIRS)
+        rejected = ("/opt/synthetic-gnome", "/usr/lib/aarch64-linux-gnu/mutter-52",
+                    "$ORIGIN", "$ORIGIN/../lib", "usr/lib/gnome-shell", "../gnome-shell",
+                    official + ":/opt/synthetic-gnome", official + ":", ":" + official,
+                    "/usr/lib/gnome-shell/../synthetic-gnome")
+        for runpath in rejected:
+            with self.subTest(runpath=runpath):
+                self.put(path, arm64_elf(("libc.so.6",), INTERPRETER, runpath=runpath), 0o755)
+                try:
+                    with self.assertRaisesRegex(ValueError, "RUNPATH"):
+                        self.install()
+                    with self.assertRaisesRegex(ValueError, "RUNPATH"):
+                        self.audit()
+                finally:
+                    self.put(path, original, 0o755)
+        self.audit()
+
+    def test_gnome_private_runpaths_remain_rejected_for_other_desktop_programs(self):
+        self.install()
+        for path in (*GNOME_PROGRAMS, *KEY_PROGRAMS):
+            if path == "/usr/bin/gnome-shell":
+                continue
+            original = self.tree.read(path)
+            for runpath in (*GNOME_SHELL_RUNPATH_DIRS, ":".join(GNOME_SHELL_RUNPATH_DIRS)):
+                with self.subTest(path=path, runpath=runpath):
+                    self.put(path, arm64_elf(("libc.so.6",), INTERPRETER, runpath=runpath), 0o755)
+                    try:
+                        with self.assertRaisesRegex(ValueError, "RUNPATH"):
+                            self.install()
+                        with self.assertRaisesRegex(ValueError, "RUNPATH"):
+                            self.audit()
+                    finally:
+                        self.put(path, original, 0o755)
+        self.audit()
+
+    def test_gnome_private_runpaths_remain_rejected_for_sensor_programs(self):
+        self.install()
+        path = "/usr/libexec/iio-sensor-proxy"
+        original = self.tree.read(path)
+        for runpath in (*GNOME_SHELL_RUNPATH_DIRS, ":".join(GNOME_SHELL_RUNPATH_DIRS)):
+            with self.subTest(runpath=runpath):
+                self.put(path, arm64_elf(("libssc.so.2",), INTERPRETER, runpath=runpath), 0o755)
+                try:
+                    with self.assertRaisesRegex(ValueError, "RUNPATH"):
+                        self.install()
+                    with self.assertRaisesRegex(ValueError, "RUNPATH"):
+                        self.audit()
+                finally:
+                    self.put(path, original, 0o755)
+        self.audit()
+
+    def test_wayland_session_and_pam_must_keep_ubuntu_logind_contract(self):
+        self.install()
+        changes = {
+            "/usr/share/wayland-sessions/ubuntu.desktop": "[Desktop Entry]\nExec=/usr/bin/gnome-session --session=gnome\n",
+            "/etc/pam.d/common-session": "# session optional pam_systemd.so\n",
+            "/etc/pam.d/gdm-autologin": "# @include common-session\n",
+            "/etc/pam.d/gdm-password": "# @include common-session\n",
+            "/usr/lib/systemd/system/gdm.service": "[Service]\nExecStart=/usr/sbin/not-gdm3\n",
+        }
+        for path, replacement in changes.items():
+            original = self.tree.read(path)
+            with self.subTest(path=path):
+                self.put(path, replacement)
+                try:
+                    with self.assertRaises(ValueError):
+                        self.audit()
+                finally:
+                    self.put(path, original)
+
+    def test_compiled_cache_exposes_phone_defaults_with_host_gsettings(self):
+        self.install()
+        expected = (("org.gnome.desktop.a11y.applications", "screen-keyboard-enabled", "true"),
+                    ("org.gnome.desktop.interface", "scaling-factor", "uint32 2"),
+                    ("org.gnome.desktop.session", "idle-delay", "uint32 300"),
+                    ("org.gnome.desktop.screensaver", "lock-enabled", "false"),
+                    ("org.gnome.desktop.screensaver", "ubuntu-lock-on-suspend", "false"),
+                    ("org.gnome.settings-daemon.plugins.power", "sleep-inactive-battery-type", "'nothing'"),
+                    ("org.gnome.settings-daemon.peripherals.touchscreen", "orientation-lock", "false"),
+                    ("org.gnome.settings-daemon.plugins.media-keys", "volume-up-static", "@as []"))
+        for context in ("ubuntu:GNOME", "GNOME-Greeter:GNOME"):
+            for schema, key, value in expected:
+                with self.subTest(context=context, schema=schema, key=key):
+                    self.assertEqual(self.schema_value(schema, key, context), value)
+
+    def test_desktop_specific_vendor_conflict_is_rejected_before_writes(self):
+        before = {path: self.tree.read(path)
+                  for path in ("/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow")}
+        path = SCHEMAS + "/10_synthetic_vendor.gschema.override"
+        # GLib's :desktop defaults take precedence over later generic overrides.
+        for context in ("ubuntu", "GNOME-Greeter"):
+            with self.subTest(context=context):
+                self.put(path, f"[org.gnome.desktop.a11y.applications:{context}]\n"
+                         "screen-keyboard-enabled=false\n")
+                with self.assertRaisesRegex(ValueError, "GNOME default is overridden"):
+                    self.install()
+                for account_path, expected in before.items():
+                    self.assertEqual(self.tree.read(account_path), expected, account_path)
+                self.assertIsNone(self.tree.stat("/home/psyche"))
+                self.assertIsNone(self.tree.stat(SCHEMAS + "/gschemas.compiled"))
+
+    def assert_unknown_override_target_rejected(self, name):
+        before = {path: self.tree.read(path)
+                  for path in ("/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow")}
+        self.put(SCHEMA_FILE, SCHEMA_XML.replace(name, name + "-missing", 1))
+        with self.assertRaises(ValueError):
+            self.install()
+        for path, expected in before.items():
+            self.assertEqual(self.tree.read(path), expected, path)
+        self.assertIsNone(self.tree.stat("/home/psyche"))
+        self.assertIsNone(self.tree.stat(SCHEMAS + "/gschemas.compiled"))
+
+    def test_unknown_schema_in_phone_override_is_rejected_before_writes(self):
+        self.assert_unknown_override_target_rejected("org.gnome.desktop.a11y.applications")
+
+    def test_unknown_key_in_phone_override_is_rejected_before_writes(self):
+        self.assert_unknown_override_target_rejected("screen-keyboard-enabled")
+
+    def test_corrupted_compiled_cache_is_rejected_by_audit(self):
+        self.install()
+        path = SCHEMAS + "/gschemas.compiled"
+        original = self.tree.read(path)
+        self.assertTrue(original)
+        for bad in (b"not a GLib schema cache\n", original[:-1]):
+            with self.subTest(size=len(bad)):
+                self.put(path, bad)
+                with self.assertRaisesRegex(ValueError, "Desktop settings differ"):
+                    self.audit()
+        self.put(path, original)
+        self.audit()
+
+    def test_valid_but_incorrect_compiled_cache_is_rejected_by_audit(self):
+        self.install()
+        # This cache is valid GLib data but lacks the phone's default overrides.
+        with tempfile.TemporaryDirectory(prefix="psyche-other-schema-cache-") as temporary:
+            directory = Path(temporary)
+            (directory / "org.example.synthetic.gschema.xml").write_text(SCHEMA_XML)
+            subprocess.run([shutil.which("glib-compile-schemas"), "--strict", temporary],
+                           capture_output=True, check=True)
+            other_cache = (directory / "gschemas.compiled").read_bytes()
+        path = SCHEMAS + "/gschemas.compiled"
+        self.assertNotEqual(self.tree.read(path), other_cache)
+        self.put(path, other_cache)
+        self.assertEqual(self.schema_value("org.gnome.desktop.a11y.applications",
+                                           "screen-keyboard-enabled"), "false")
+        with self.assertRaisesRegex(ValueError, "Desktop settings differ"):
+            self.audit()
+
+    def test_changed_shipped_override_is_rejected_by_audit(self):
+        self.install()
+        path = SCHEMAS + "/zz_99_psyche.gschema.override"
+        original = self.tree.read(path)
+        self.put(path, original.replace(b"screen-keyboard-enabled=true", b"screen-keyboard-enabled=false"))
+        with self.assertRaisesRegex(ValueError, "Desktop settings differ"):
+            self.audit()
+
+
+class SensorElfRunpathTests(unittest.TestCase):
+    def test_default_sensor_parser_keeps_standard_runpath_support(self):
+        data = arm64_elf(("libssc.so.2", "libc.so.6"), INTERPRETER,
+                         runpath="/usr/lib/aarch64-linux-gnu:/usr/lib")
+        self.assertEqual(desktop.elf_requirements(data, "/usr/libexec/iio-sensor-proxy"),
+                         (INTERPRETER, ("libssc.so.2", "libc.so.6"),
+                          ("/usr/lib/aarch64-linux-gnu", "/usr/lib")))
+
+    def test_default_sensor_parser_rejects_gnome_private_runpaths(self):
+        for runpath in (*GNOME_SHELL_RUNPATH_DIRS, ":".join(GNOME_SHELL_RUNPATH_DIRS)):
+            for path in ("/usr/libexec/iio-sensor-proxy", "/usr/bin/gnome-shell"):
+                with self.subTest(path=path, runpath=runpath):
+                    data = arm64_elf(("libc.so.6",), INTERPRETER, runpath=runpath)
+                    with self.assertRaisesRegex(ValueError, "RUNPATH"):
+                        desktop.elf_requirements(data, path)
+
+
+class ExplicitDistroProfileTests(unittest.TestCase):
+    def test_explicit_distro_requires_its_registered_family(self):
+        for distro, family, expected in (("debian", "alpine", "debian"),
+                                         ("arch", "debian", "arch"),
+                                         ("alpine", "debian", "alpine"),
+                                         ("ubuntu", "alpine", "debian")):
+            with self.subTest(distro=distro, family=family):
+                with self.assertRaisesRegex(ValueError, f"{distro}: desktop family must be {expected}"):
+                    desktop_profile.profile_data("console", family, distro)
+
+    def test_unknown_explicit_distro_is_rejected(self):
+        for function in (desktop_profile.profile_data, desktop_profile.manifest):
+            with self.subTest(function=function.__name__):
+                with self.assertRaisesRegex(ValueError, "unsupported desktop distribution 'synthetic-unknown'"):
+                    function("console", "alpine", "synthetic-unknown")
+
+    def test_valid_explicit_distro_family_pairs_remain_available(self):
+        for distro, family in (("alpine", "alpine"), ("debian", "debian"),
+                               ("arch", "arch"), ("ubuntu", "debian")):
+            with self.subTest(distro=distro, family=family):
+                profile = desktop_profile.profile_data("console", family, distro)
+                self.assertEqual(profile["desktop"], "console")
+                self.assertIsNone(profile["session"])
+
+    def test_alpine_and_ubuntu_gnome_keep_distinct_profile_contracts(self):
+        alpine = desktop_profile.manifest("gnome", "alpine", "alpine")
+        ubuntu = desktop_profile.manifest("gnome", "debian", "ubuntu")
+        self.assertEqual((alpine["session"], alpine["display_manager"], alpine["daemon_account"]["home"]),
+                         ("gnome.desktop", "gdm", "/var/lib/gdm"))
+        self.assertEqual((alpine["daemon_account"]["uid"], alpine["daemon_account"]["gid"]), (32, 32))
+        self.assertEqual((ubuntu["distro"], ubuntu["family"], ubuntu["session"],
+                          ubuntu["display_manager"], ubuntu["daemon_account"]["home"]),
+                         ("ubuntu", "debian", "ubuntu.desktop", "gdm3", "/var/lib/gdm3"))
+        self.assertNotIn("uid", ubuntu["daemon_account"])
+        self.assertNotIn("gid", ubuntu["daemon_account"])
+        self.assertNotEqual(alpine, ubuntu)
+
+
+class UbuntuGnomeReleaseTests(unittest.TestCase):
+    """Use real create/verify calls with independently checksummed inert files."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="psyche-ubuntu-release-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.bundle = self.base / "bundle"
+        self.bundle.mkdir()
+        self.release = "7.2.0-psyche"
+        self.kernel_commit = "2" * 40
+        self.userspace_commit = "3" * 40
+        self.userspace_id = "synthetic-userspace-source"
+        files = {
+            ".config": b"# Synthetic kernel config\n",
+            "Image": b"synthetic kernel image\n",
+            "kernel.release": (self.release + "\n").encode(),
+            "reboot-bootloader": b"synthetic rescue helper\n",
+            "sm8250-xiaomi-psyche.dtb": b"synthetic device tree\n",
+            "source.commit": (self.kernel_commit + "\n").encode(),
+            f"modules/lib/modules/{self.release}/kernel/synthetic.ko": b"synthetic module\n",
+        }
+        for name, content in files.items():
+            path = self.bundle / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        sums = "".join(f"{hashlib.sha256(files[name]).hexdigest()}  ./{name}\n" for name in sorted(files))
+        (self.bundle / "SHA256SUMS").write_text(sums)
+        self.bundle_id = hashlib.sha256(sums.encode()).hexdigest()
+        self.boot = self.base / "boot.img"
+        self.rootfs = self.base / "rootfs.img"
+        self.profile = self.base / "desktop-profile.json"
+        self.output = self.base / "compatibility.json"
+        self.boot.write_bytes(b"synthetic Ubuntu boot image\n")
+        self.rootfs.write_bytes(b"synthetic Ubuntu GNOME rootfs image\n")
+        self.write_profile("ubuntu")
+
+    def write_profile(self, distro):
+        family = "debian" if distro == "ubuntu" else "alpine"
+        self.profile.write_text(json.dumps(desktop_profile.manifest("gnome", family, distro)))
+
+    def create(self, distro="ubuntu"):
+        return release_manifest.create(self.bundle, self.boot, self.rootfs, self.profile,
+                                       self.userspace_commit, self.userspace_id, self.output,
+                                       distro=distro)
+
+    def test_ubuntu_gnome_manifest_create_verify_roundtrip(self):
+        created = self.create()
+        self.assertEqual(json.loads(self.output.read_text()), created)
+        self.assertEqual(release_manifest.verify(self.output), created)
+        self.assertEqual(release_manifest.verify(self.output, self.bundle), created)
+        self.assertEqual(created["kernel"]["bundle_id"], self.bundle_id)
+        self.assertEqual(created["kernel"]["source_commit"], self.kernel_commit)
+        self.assertEqual(created["kernel"]["module_abi"], self.release)
+        self.assertEqual((created["rootfs"]["distro"], created["rootfs"]["desktop"],
+                          created["rootfs"]["userspace_commit"], created["rootfs"]["userspace_source_id"]),
+                         ("ubuntu", "gnome", self.userspace_commit, self.userspace_id))
+        self.assertEqual(created["boot"]["sha256"], hashlib.sha256(self.boot.read_bytes()).hexdigest())
+        self.assertEqual(created["rootfs"]["image_sha256"], hashlib.sha256(self.rootfs.read_bytes()).hexdigest())
+        self.assertEqual(created["rootfs"]["desktop_profile_sha256"],
+                         hashlib.sha256(self.profile.read_bytes()).hexdigest())
+
+    def test_create_rejects_cross_distribution_gnome_profile(self):
+        for profile_distro, release_distro in (("alpine", "ubuntu"), ("ubuntu", "alpine")):
+            with self.subTest(profile=profile_distro, release=release_distro):
+                self.write_profile(profile_distro)
+                with self.assertRaisesRegex(ValueError, "Desktop profile does not match the registered profile"):
+                    self.create(release_distro)
+                self.assertFalse(self.output.exists())
+
+    def test_verify_rejects_ubuntu_gnome_relabelled_as_alpine(self):
+        manifest = self.create()
+        # Both distros support GNOME; rejecting this needs the actual profile identity.
+        manifest["rootfs"]["distro"] = "alpine-nura"
+        self.output.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "Desktop profile does not match the registered profile"):
+            release_manifest.verify(self.output, self.bundle)
+
+    def test_verify_rejects_alpine_profile_even_with_updated_checksum(self):
+        manifest = self.create()
+        self.write_profile("alpine")
+        manifest["rootfs"]["desktop_profile_sha256"] = hashlib.sha256(self.profile.read_bytes()).hexdigest()
+        self.output.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "Desktop profile does not match the registered profile"):
+            release_manifest.verify(self.output, self.bundle)
+
+    def test_roundtrip_checks_the_actual_synthetic_bundle_checksum(self):
+        self.create()
+        (self.bundle / "Image").write_bytes(b"changed synthetic kernel image\n")
+        with self.assertRaisesRegex(ValueError, "Checksum mismatch: Image"):
+            release_manifest.verify(self.output, self.bundle)
+
+
+if __name__ == "__main__":
+    unittest.main()

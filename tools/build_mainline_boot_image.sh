@@ -38,8 +38,7 @@ sha256sum "$bundle/SHA256SUMS" | cut -d' ' -f1 > "$work/kernel-bundle.id"
 printf '%s\n' "${PSYCHE_USERSPACE_COMMIT:-unknown}" > "$work/userspace.commit"
 printf '%s\n' "${PSYCHE_USER_SOURCE_ID:-unknown}" > "$work/userspace.id"
 printf '%s\n' "$desktop" > "$work/desktop"
-family=$(python3 "$root/tools/distro_profile.py" property "$distro" family)
-python3 "$root/tools/desktop_profile.py" --family "$family" manifest "$desktop" "$work/desktop-profile.json" >/dev/null
+python3 "$root/tools/desktop_profile.py" --distro "$distro" manifest "$desktop" "$work/desktop-profile.json" >/dev/null
 mv -T --no-clobber -- "$work" "$final"
 [[ ! -e "$work" ]]
 printf '[OK] Verified boot image: %s\n' "$final"
