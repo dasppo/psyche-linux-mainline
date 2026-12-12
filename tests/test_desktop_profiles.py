@@ -49,6 +49,39 @@ class DesktopProfiles(unittest.TestCase):
                 self.assertGreater(int(manifest["rootfs_size"].removesuffix("M")), 2560)
         self.assertIn("plasma-keyboard", desktop_profile.packages("kde"))
 
+    def test_debian_kde_has_native_package_and_daemon_contracts(self):
+        manifest = desktop_profile.manifest("kde", "debian")
+        self.assertEqual(manifest["family"], "debian")
+        self.assertEqual(manifest["session"], "plasma.desktop")
+        self.assertEqual(manifest["services"], ["systemd-logind", "sddm"])
+        self.assertEqual(manifest["daemon_account"],
+                         {"user": "sddm", "group": "sddm", "home": "/var/lib/sddm",
+                          "managed_by": "sddm"})
+        for package in ("plasma-desktop", "plasma-workspace", "kwin-wayland", "sddm",
+                        "sddm-theme-breeze", "libpam-systemd", "dbus-user-session",
+                        "maliit-keyboard", "libgl1-mesa-dri", "pipewire-audio"):
+            with self.subTest(package=package):
+                self.assertIn(package, manifest["packages"])
+        for package in ("elogind", "plasma-keyboard", "plasma-desktop-meta",
+                        "plasma-workspace-wayland", "libkscreen6"):
+            self.assertNotIn(package, manifest["packages"])
+        # A Debian request must not alter Alpine's IDs or virtual keyboard package.
+        self.assertEqual(desktop_profile.daemon_account("kde")["uid"], 105)
+        self.assertIn("plasma-keyboard", desktop_profile.packages("kde"))
+
+    def test_debian_rejects_unimplemented_graphical_profiles(self):
+        for name in ("plasma-mobile", "xfce", "gnome"):
+            with self.subTest(desktop=name), self.assertRaises(ValueError):
+                desktop_profile.validate(name, "debian")
+
+    def test_family_option_selects_the_debian_cli_package_list(self):
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "tools/desktop_profile.py"),
+             "--family", "debian", "packages", "kde"],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), desktop_profile.packages("kde", "debian"))
+
     def test_manifest_write_refuses_a_symlinked_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             target = Path(temporary) / "outside.json"

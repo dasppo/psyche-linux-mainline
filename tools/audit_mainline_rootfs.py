@@ -47,9 +47,11 @@ def libcamera_overlay_files(libcamera_overlay):
 
 POWERDEVILRC = "nura_pmaports/rootfs/desktops/kde/powerdevilrc"
 POWER_PROFILES = ("AC", "Battery", "LowBattery")
-POWERDEVIL_DISABLED = {
+POWERDEVIL_REQUIRED = {
     ("Display", "DimDisplayWhenIdle"): "false",
-    ("Display", "TurnOffDisplayWhenIdle"): "false",
+    ("Display", "TurnOffDisplayWhenIdle"): "true",
+    ("Display", "TurnOffDisplayIdleTimeoutSec"): "300",
+    ("Display", "LockBeforeTurnOffDisplay"): "false",
     ("SuspendAndShutdown", "AutoSuspendAction"): "0",
     ("SuspendAndShutdown", "PowerButtonAction"): "0",
 }
@@ -76,9 +78,9 @@ def parse_powerdevilrc(text):
 def powerdevil_errors(installed):
     """Compare an installed KConfig file with the verified overlay.
 
-    The four disabled settings were once searched for anywhere in the file, so
-    a profile that re-enabled automatic suspend still passed as long as
-    another profile kept the safe value. Compare group by group instead.
+    Compare every power profile with the five-minute display timeout and
+    disabled suspend/lock policy; a matching value in another profile does
+    not satisfy the requirement.
     """
     expected = parse_powerdevilrc((ROOT / POWERDEVILRC).read_text(encoding="utf-8"))
     actual = parse_powerdevilrc(installed)
@@ -98,7 +100,7 @@ def powerdevil_errors(installed):
         if (profile, group) not in expected:
             errors.append(f"unexpected group [{profile}][{group}]")
     for profile in POWER_PROFILES:
-        for (group, key), value in POWERDEVIL_DISABLED.items():
+        for (group, key), value in POWERDEVIL_REQUIRED.items():
             if actual.get((profile, group), {}).get(key) != value:
                 errors.append(f"[{profile}][{group}] {key} must stay {value}")
     return errors

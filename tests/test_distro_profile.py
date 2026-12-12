@@ -32,6 +32,10 @@ class DistroRegistry(unittest.TestCase):
         self.assertEqual(distro_profile.desktops("alpine"),
                          ["kde", "plasma-mobile", "xfce", "gnome"])
         self.assertEqual(distro_profile.default_desktop("alpine"), "kde")
+        self.assertEqual(distro_profile.desktops("debian"), ["console", "kde"])
+        self.assertEqual(distro_profile.default_desktop("debian"), "console")
+        self.assertEqual(distro_profile.validate_desktop("debian", "kde")["rootfs_size"],
+                         "8192M")
         self.assertEqual(distro_profile.desktops("ubuntu"), ["console", "gnome"])
         for name in ("ubuntu", "arch"):
             with self.subTest(distro=name):

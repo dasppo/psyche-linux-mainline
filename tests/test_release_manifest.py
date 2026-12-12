@@ -44,9 +44,9 @@ class ReleaseManifest(unittest.TestCase):
         self.write_profile("kde")
         self.output = self.base / "compatibility.json"
 
-    def write_profile(self, desktop):
+    def write_profile(self, desktop, distro="alpine"):
         self.profile.write_text(json.dumps(
-            desktop_profile.manifest(desktop), indent=2, sort_keys=True) + "\n")
+            desktop_profile.manifest(desktop, distro), indent=2, sort_keys=True) + "\n")
 
     def test_create_and_verify(self):
         manifest = release_manifest.create(
@@ -60,7 +60,7 @@ class ReleaseManifest(unittest.TestCase):
                          release_manifest.file_digest(self.bundle / "SHA256SUMS"))
 
     def test_manifest_records_the_distribution_that_produced_the_rootfs(self):
-        self.write_profile("console")
+        self.write_profile("console", "arch")
         manifest = release_manifest.create(
             self.bundle, self.boot, self.rootfs, self.profile,
             "2" * 40, "userspace-source-id", self.output, "arch")
@@ -76,7 +76,7 @@ class ReleaseManifest(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_verify_rejects_a_desktop_unavailable_on_the_distribution(self):
-        self.write_profile("console")
+        self.write_profile("console", "arch")
         release_manifest.create(
             self.bundle, self.boot, self.rootfs, self.profile,
             "2" * 40, "userspace-source-id", self.output, "arch")
@@ -96,7 +96,7 @@ class ReleaseManifest(unittest.TestCase):
                 "2" * 40, "userspace-source-id", self.output)
 
     def test_the_record_of_offline_inputs_is_bound_to_the_pair(self):
-        self.write_profile("console")
+        self.write_profile("console", "arch")
         record = self.base / "build-inputs.json"
         record.write_text(json.dumps(
             {"schema": 1, "family": "pacman", "distro": "arch",
@@ -112,7 +112,7 @@ class ReleaseManifest(unittest.TestCase):
                          "build-inputs.json")
 
     def test_a_changed_input_record_no_longer_verifies(self):
-        self.write_profile("console")
+        self.write_profile("console", "arch")
         # The record is why a later build can be compared with this one, so a
         # modified record must fail the same way a modified image does.
         record = self.base / "build-inputs.json"
