@@ -9,6 +9,7 @@ PSYCHE_ROOT_PASSWORD_HASH. Run under the assembler's fakeroot session to preserv
 numeric ownership.
 """
 import argparse
+import ast
 import configparser
 import json
 import os
@@ -617,6 +618,39 @@ def python_builtin_modules(data, path, modules):
     return set(modules)
 
 
+def check_python_collections_abc_alias(source, path):
+    """Recognize CPython's direct alias initialization without importing it."""
+    message = f"Unsupported Python collections.abc alias initialization: {path}"
+    try:
+        tree = ast.parse(source, filename=path)
+    except (SyntaxError, UnicodeError, ValueError) as error:
+        raise ValueError(message) from error
+    expected = ast.parse("import _collections_abc\nimport sys as _sys\n"
+                         "_sys.modules['collections.abc'] = _collections_abc\n"
+                         "abc = _collections_abc\n").body
+    shape = [ast.dump(node) for node in expected]
+    matches = [tree.body[index:index + len(shape)]
+               for index in range(len(tree.body) - len(shape) + 1)
+               if [ast.dump(node) for node in tree.body[index:index + len(shape)]] == shape]
+    require(len(matches) == 1, message)
+    allowed = {node for statement in matches[0] for node in ast.walk(statement)}
+    names = {"_collections_abc", "_sys", "abc"}
+    # A matching snippet inside a conditional or a later overwritten alias is
+    # insufficient. Refuse other bindings and other uses of this module registry.
+    for node in ast.walk(tree):
+        if node in allowed:
+            continue
+        require(not (isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+                     and node.id in names), message)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound = {alias.asname or alias.name.split(".", 1)[0] for alias in node.names}
+            require(not bound.intersection(names | {"*"}), message)
+        binding = node.arg if isinstance(node, ast.arg) else getattr(node, "name", None)
+        require(binding not in names and getattr(node, "rest", None) not in names, message)
+        require(not (isinstance(node, ast.Attribute) and node.attr == "modules" and
+                     isinstance(node.value, ast.Name) and node.value.id == "_sys"), message)
+
+
 def sensor_python_extensions(read, stat_info, link_target, children, runtime_parents, owner):
     target = link_target("/usr/bin/python3")
     require(target is not None and re.fullmatch(r"python3\.[0-9]+", PurePosixPath(target).name),
@@ -635,14 +669,21 @@ def sensor_python_extensions(read, stat_info, link_target, children, runtime_par
         "contextlib.py", "types.py", "warnings.py", "functools.py", "operator.py",
         "reprlib.py", "enum.py", "copyreg.py", "weakref.py", "keyword.py", "codecs.py",
         "encodings/__init__.py", "encodings/aliases.py", "encodings/utf_8.py",
-        "collections/__init__.py", "collections/abc.py", "re/__init__.py",
-        "re/_compiler.py", "re/_parser.py", "re/_constants.py", "re/_casefix.py")
+        "collections/__init__.py", "re/__init__.py", "re/_compiler.py", "re/_parser.py",
+        "re/_constants.py", "re/_casefix.py")
+    abc_path = stdlib + "/collections/abc.py"
+    alias = stat_info(abc_path) is None and link_target(abc_path) is None
+    if not alias:
+        modules += ("collections/abc.py",)
     for module in modules:
         path = stdlib + "/" + module
         runtime_parents(path)
         metadata = stat_info(path)
         require(metadata is not None and children(path) is None and read(path) is not None and
                 sensor_access(metadata, owner, 4), f"Missing/unreadable Python sensor module: {path}")
+    if alias:
+        path = stdlib + "/collections/__init__.py"
+        check_python_collections_abc_alias(read(path), path)
     folder = stdlib + "/lib-dynload"
     runtime_parents(folder + "/probe")
     entries = children(folder)

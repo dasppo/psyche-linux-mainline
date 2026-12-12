@@ -34,6 +34,9 @@ GNOME_SHELL_RUNPATH_DIRS = ("/usr/lib/aarch64-linux-gnu/mutter-51", "/usr/lib/gn
 KEY_PROGRAMS = ("/usr/bin/busctl", "/usr/bin/wpctl")
 SLEEP_TARGETS = ("sleep", "suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate")
 SENSOR_ROOT = "/usr/share/qcom/sm8250/xiaomi/psyche/sensors"
+COLLECTIONS_ALIAS = ("import _collections_abc\nimport sys as _sys\n\n"
+                     "_sys.modules['collections.abc'] = _collections_abc\n"
+                     "abc = _collections_abc\n")
 
 # Deliberately independent of the shipped override: removing a real schema/key
 # must fail rather than teaching the fixture whatever the implementation asks for.
@@ -256,6 +259,52 @@ class PythonBuiltinTests(unittest.TestCase):
                 self.verify(bytes(data))
 
 
+class PythonCollectionsAliasTests(unittest.TestCase):
+    def test_direct_alias_allows_comments_and_unrelated_module_reads(self):
+        source = ('"""Synthetic collections package."""\n' + COLLECTIONS_ALIAS.replace(
+            "\n\n", "\n# Register the same implementation in both namespaces.\n") +
+            "class Mapping(_collections_abc.Mapping):\n    pass\n" +
+            "limit = _sys.maxsize\n")
+        desktop.check_python_collections_abc_alias(source.encode(), "collections/__init__.py")
+
+    def test_alias_must_import_register_and_expose_the_same_module_unconditionally(self):
+        registration = "_sys.modules['collections.abc'] = _collections_abc\n"
+        exposure = "abc = _collections_abc\n"
+        nested = "".join("    " + line for line in COLLECTIONS_ALIAS.splitlines(keepends=True))
+        faults = {
+            "comments": "".join("# " + line for line in COLLECTIONS_ALIAS.splitlines(keepends=True)),
+            "string": repr(COLLECTIONS_ALIAS),
+            "conditional": "if False:\n" + nested,
+            "function": "def unused():\n" + nested,
+            "missing implementation import": COLLECTIONS_ALIAS.replace("import _collections_abc\n", ""),
+            "wrong sys import": COLLECTIONS_ALIAS.replace("import sys as _sys", "import types as _sys"),
+            "missing registration": COLLECTIONS_ALIAS.replace(registration, ""),
+            "wrong registry key": COLLECTIONS_ALIAS.replace("'collections.abc'", "'collections.fake'"),
+            "wrong registered module": COLLECTIONS_ALIAS.replace(registration, registration.replace(
+                "= _collections_abc", "= object()")),
+            "missing exposure": COLLECTIONS_ALIAS.replace(exposure, ""),
+            "wrong exposed module": COLLECTIONS_ALIAS.replace(exposure, "abc = object()\n"),
+            "syntax": COLLECTIONS_ALIAS + "abc = (\n",
+            "invalid encoding": b"# coding: utf-8\n\xff",
+        }
+        for label, source in faults.items():
+            with self.subTest(fault=label), self.assertRaisesRegex(ValueError, "collections.abc alias"):
+                desktop.check_python_collections_abc_alias(source, "collections/__init__.py")
+
+    def test_alias_bindings_and_registry_cannot_be_overwritten_or_removed(self):
+        for source in ("_collections_abc = None", "_sys = None", "abc = None", "del abc",
+                       "del _collections_abc", "del _sys.modules['collections.abc']",
+                       "_sys.modules['collections.abc'] = object()",
+                       "_sys.modules.update({'collections.abc': object()})",
+                       "from types import abc", "import types as _collections_abc",
+                       "def abc():\n    pass", "try:\n    pass\nexcept Exception as abc:\n    pass"):
+            for placement in ("before", "after"):
+                damaged = (source + "\n" + COLLECTIONS_ALIAS if placement == "before" else
+                           COLLECTIONS_ALIAS + source + "\n")
+                with self.subTest(source=source, placement=placement), self.assertRaises(ValueError):
+                    desktop.check_python_collections_abc_alias(damaged, "collections/__init__.py")
+
+
 class OwnedRoot(desktop.RootTree):
     """Exercise the real filesystem reader while simulating fakeroot ownership."""
     def __init__(self, root):
@@ -404,10 +453,11 @@ class UbuntuGnomeTests(unittest.TestCase):
                    "threading.py locale.py contextlib.py types.py warnings.py functools.py operator.py "
                    "reprlib.py enum.py copyreg.py weakref.py keyword.py codecs.py "
                    "encodings/__init__.py encodings/aliases.py encodings/utf_8.py "
-                   "collections/__init__.py collections/abc.py re/__init__.py re/_compiler.py "
+                   "collections/__init__.py re/__init__.py re/_compiler.py "
                    "re/_parser.py re/_constants.py re/_casefix.py").split()
         for name in modules:
             self.put("/usr/lib/python3.14/" + name, "# Synthetic standard library source.\n")
+        self.put("/usr/lib/python3.14/collections/__init__.py", COLLECTIONS_ALIAS)
         for name in ("_posixsubprocess", "fcntl", "select", "math"):
             self.put("/usr/lib/python3.14/lib-dynload/" + name + ".cpython-314-aarch64-linux-gnu.so",
                      arm64_elf(("libc.so.6",)))
@@ -419,6 +469,70 @@ class UbuntuGnomeTests(unittest.TestCase):
         for path in ("persist/registry/registry/example.json", "registry/example.json"):
             self.put(SENSOR_ROOT + "/" + path, '{"synthetic": true}\n')
         self.put(SENSOR_ROOT + "/persist/registry/sns_reg_version", "1\n")
+
+    def test_python_collections_abc_supports_physical_file_and_native_alias(self):
+        initializer = "/usr/lib/python3.14/collections/__init__.py"
+        module = "/usr/lib/python3.14/collections/abc.py"
+        self.put(initializer, "# Synthetic legacy collections package.\n")
+        self.put(module, "from _collections_abc import *\n")
+        self.install()
+        self.audit()
+        self.remove(module)
+        self.put(initializer, COLLECTIONS_ALIAS)
+        self.install()
+        self.audit()
+        self.assertFalse(self.node(module).exists())
+
+    def test_missing_python_collections_abc_fails_before_account_or_schema_writes(self):
+        before = {path: self.tree.read(path)
+                  for path in ("/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow")}
+        self.put("/usr/lib/python3.14/collections/__init__.py", "# No native alias.\n")
+        with self.assertRaisesRegex(ValueError, "collections.abc alias"):
+            self.install()
+        for path, expected in before.items():
+            self.assertEqual(self.tree.read(path), expected, path)
+        self.assertIsNone(self.tree.stat("/home/psyche"))
+        self.assertIsNone(self.tree.stat(SCHEMAS + "/gschemas.compiled"))
+
+    def test_python_collections_alias_still_requires_readable_sources_and_parents(self):
+        self.install()
+        for path in ("/usr/lib/python3.14/collections/__init__.py",
+                     "/usr/lib/python3.14/_collections_abc.py"):
+            original = self.tree.read(path)
+            for fault in ("missing", "unreadable"):
+                with self.subTest(path=path, fault=fault):
+                    if fault == "missing":
+                        self.remove(path)
+                    else:
+                        self.put(path, original, 0o640)
+                    for check in (self.install, self.audit):
+                        with self.assertRaisesRegex(ValueError, "Missing/unreadable Python sensor module"):
+                            check()
+                    self.put(path, original)
+        parent = self.node("/usr/lib/python3.14/collections")
+        parent.chmod(0o700)
+        for check in (self.install, self.audit):
+            with self.assertRaisesRegex(ValueError, "runtime directory is not traversable"):
+                check()
+
+    def test_python_collections_alias_does_not_hide_an_existing_unusable_file(self):
+        self.install()
+        path = "/usr/lib/python3.14/collections/abc.py"
+        self.put(path, "from _collections_abc import *\n", 0o640)
+        for check in (self.install, self.audit):
+            with self.assertRaisesRegex(ValueError, "Missing/unreadable Python sensor module"):
+                check()
+        self.remove(path)
+        self.link(path, "missing.py")
+        for check in (self.install, self.audit):
+            with self.assertRaisesRegex(ValueError, "Missing/unreadable Python sensor module"):
+                check()
+
+    def test_python_collections_alias_is_checked_again_during_readback(self):
+        self.install()
+        self.put("/usr/lib/python3.14/collections/__init__.py", COLLECTIONS_ALIAS + "abc = None\n")
+        with self.assertRaisesRegex(ValueError, "collections.abc alias"):
+            self.audit()
 
     def test_sensor_modules_support_shared_builtin_and_mixed_layouts(self):
         modules = ("_posixsubprocess", "fcntl", "select", "math")
