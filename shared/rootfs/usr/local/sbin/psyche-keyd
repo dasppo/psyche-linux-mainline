@@ -7,8 +7,8 @@ daemon adds the missing duration policy without sending synthetic input:
 
 * short power press: blank/unblank the connected DRM output;
 * power held for the configured threshold: run an orderly power action;
-* volume press/hold: adjust the desktop sink, or safe ALSA controls in console,
-  report the resulting level to the Plasma on-screen display;
+* volume press/hold: adjust the desktop sink, or safe ALSA controls in console;
+  Plasma also receives on-screen feedback (GNOME OSD is not implemented);
 * backlight changes: enforce a minimum visible level while allowing blanking;
 * three Volume Up then three Volume Down presses followed by a short Power
   press: toggle the configured desktop/console mode.
@@ -56,6 +56,7 @@ SAFE_ALSA_CONTROLS = (
 )
 
 DEFAULT_CONFIG_PATH = Path("/etc/psyche-keyd.conf")
+DESKTOP_CONFIG_PATH = Path("/etc/psyche-desktop.conf")
 DEFAULT_CONFIG = {
     "long_press_ms": 2000,
     "volume_step_percent": 5,
@@ -369,47 +370,81 @@ class DesktopSession:
     home: str
     runtime_dir: Path
     wayland_display: str
+    desktop: str = "kde"
 
 
-def find_wayland_session(root: Path = Path("/run/user")) -> DesktopSession | None:
+def configured_desktop(path: Path | None = None) -> str:
+    """Keep the existing KDE policy unless the profile selects GNOME."""
+    try:
+        lines = (path or DESKTOP_CONFIG_PATH).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return "kde"
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator and key.strip() == "desktop":
+            return "gnome" if value.strip().lower() == "gnome" else "kde"
+    return "kde"
+
+
+def desktop_process_environments(session: DesktopSession, proc: Path):
+    """Find the compositor/session environment belonging to this user/display."""
+    compositor = "gnome-shell" if session.desktop == "gnome" else "plasmashell"
+    for process in sorted(proc.glob("[0-9]*")):
+        try:
+            if process.stat().st_uid != session.uid:
+                continue
+            if (process / "comm").read_text().strip() != compositor:
+                continue
+            environment = dict(entry.split("=", 1) for entry in
+                               (process / "environ").read_text().split("\0")
+                               if "=" in entry)
+            if environment.get("XDG_RUNTIME_DIR") != str(session.runtime_dir):
+                continue
+            # A compositor can create WAYLAND_DISPLAY after exec, so it need
+            # not appear in gnome-shell's original /proc environment.
+            display = environment.get("WAYLAND_DISPLAY")
+            if display != session.wayland_display and not (
+                    session.desktop == "gnome" and display is None):
+                continue
+            yield environment
+        except (OSError, UnicodeError):
+            continue
+
+
+def find_wayland_session(root: Path = Path("/run/user"),
+                         proc: Path = Path("/proc")) -> DesktopSession | None:
     if not root.is_dir():
         return None
+    desktop = configured_desktop()
     for socket in sorted(root.glob("*/wayland-[0-9]*")):
         try:
             if not socket.is_socket() or not socket.parent.name.isdigit():
                 continue
             uid = int(socket.parent.name)
+            # GDM also runs gnome-shell; never control its greeter or audio.
+            if desktop == "gnome" and uid < 1000:
+                continue
             if socket.stat().st_uid != uid:
                 continue
             user = pwd.getpwuid(uid)
             groups = tuple(os.getgrouplist(user.pw_name, user.pw_gid))
         except (KeyError, OSError, ValueError):
             continue
-        return DesktopSession(user.pw_name, uid, user.pw_gid, groups, user.pw_dir,
-                              socket.parent, socket.name)
+        session = DesktopSession(user.pw_name, uid, user.pw_gid, groups, user.pw_dir,
+                                 socket.parent, socket.name, desktop)
+        if desktop == "gnome" and next(desktop_process_environments(session, proc), None) is None:
+            continue
+        return session
     return None
 
 
 def find_session_bus(session: DesktopSession,
                      proc: Path = Path("/proc")) -> str | None:
-    """Find Plasma's bus, including OpenRC sessions using dbus-run-session."""
-    for process in sorted(proc.glob("[0-9]*")):
-        try:
-            if process.stat().st_uid != session.uid:
-                continue
-            if (process / "comm").read_text().strip() != "plasmashell":
-                continue
-            environment = dict(entry.split("=", 1) for entry in
-                               (process / "environ").read_text().split("\0")
-                               if "=" in entry)
-            if (environment.get("XDG_RUNTIME_DIR") != str(session.runtime_dir)
-                    or environment.get("WAYLAND_DISPLAY") != session.wayland_display):
-                continue
-            address = environment.get("DBUS_SESSION_BUS_ADDRESS", "")
-            if address.startswith("unix:"):
-                return address
-        except (OSError, UnicodeError):
-            continue
+    """Find the selected desktop's bus, including dbus-run-session sessions."""
+    for environment in desktop_process_environments(session, proc):
+        address = environment.get("DBUS_SESSION_BUS_ADDRESS", "")
+        if address.startswith("unix:"):
+            return address
     bus = session.runtime_dir / "bus"
     try:
         if bus.is_socket() and bus.stat().st_uid == session.uid:
@@ -426,12 +461,13 @@ def run_desktop_command(session: DesktopSession, arguments: list[str], *,
         "HOME": session.home,
         "LC_ALL": "C",
         "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "QT_QPA_PLATFORM": "wayland",
-        "XDG_CURRENT_DESKTOP": "KDE",
+        "XDG_CURRENT_DESKTOP": "GNOME" if session.desktop == "gnome" else "KDE",
         "XDG_RUNTIME_DIR": str(session.runtime_dir),
         "XDG_SESSION_TYPE": "wayland",
         "WAYLAND_DISPLAY": session.wayland_display,
     }
+    if session.desktop == "kde":
+        environment["QT_QPA_PLATFORM"] = "wayland"
     if bus_address is not None:
         environment["DBUS_SESSION_BUS_ADDRESS"] = bus_address
     report = logging.debug if quiet else logging.warning
@@ -461,6 +497,9 @@ def run_desktop_command(session: DesktopSession, arguments: list[str], *,
 
 
 def show_volume_osd(session: DesktopSession, percent: int) -> bool:
+    # GNOME Shell has no verified OSD interface here; volume still uses wpctl.
+    if session.desktop == "gnome":
+        return False
     sender = shutil.which("dbus-send")
     if not sender:
         return False
@@ -476,11 +515,50 @@ def show_volume_osd(session: DesktopSession, percent: int) -> bool:
     return ok
 
 
+def toggle_gnome_dpms(session: DesktopSession, config: dict[str, object],
+                      backlight: BacklightController | None = None) -> str | None:
+    busctl = shutil.which("busctl")
+    if not busctl:
+        return None
+    address = find_session_bus(session)
+    if address is None:
+        return None
+    property_args = [
+        "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+        "org.gnome.Mutter.DisplayConfig", "PowerSaveMode",
+    ]
+    ok, status = run_desktop_command(session, [
+        busctl, "--user", "get-property", *property_args,
+    ], bus_address=address, timeout=2)
+    mode = re.fullmatch(r"i\s+([0-3])", status.strip())
+    # -1 means unsupported. A failed or unknown state must use the existing
+    # hardware fallbacks rather than guessing and reporting a successful toggle.
+    if not ok or mode is None:
+        return None
+    target = "off" if int(mode.group(1)) == 0 else "on"
+    if target == "off":
+        request_session_lock(config)
+    ok, _ = run_desktop_command(session, [
+        busctl, "--user", "set-property", *property_args,
+        "i", "3" if target == "off" else "0",
+    ], bus_address=address, timeout=2)
+    if not ok:
+        return None
+    if target == "on" and backlight is not None:
+        backlight.wake()
+    logging.info("GNOME Wayland display %s", target)
+    return target
+
+
 def toggle_wayland_dpms(config: dict[str, object],
                         backlight: BacklightController | None = None) -> str | None:
-    doctor = shutil.which("kscreen-doctor")
     session = find_wayland_session()
-    if not doctor or session is None:
+    if session is None:
+        return None
+    if session.desktop == "gnome":
+        return toggle_gnome_dpms(session, config, backlight)
+    doctor = shutil.which("kscreen-doctor")
+    if not doctor:
         return None
     ok, status = run_desktop_command(session, [doctor, "--dpms", "show"])
     if not ok:
