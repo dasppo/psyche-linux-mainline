@@ -90,7 +90,8 @@ kernel-bundle: kernel-dtb
 
 desktop-profile:
 	@$(PYTHON) tools/distro_profile.py validate-desktop "$(DISTRO)" "$(DESKTOP)"
-	@$(PYTHON) tools/desktop_profile.py manifest "$(DESKTOP)" "out/desktop-profile.json"
+	@family="$$($(PYTHON) tools/distro_profile.py property "$(DISTRO)" family)"; \
+	  $(PYTHON) tools/desktop_profile.py manifest "$(DESKTOP)" "out/desktop-profile.json" --family "$$family"
 
 distro-profile:
 	@$(PYTHON) tools/distro_profile.py validate "$(DISTRO)"

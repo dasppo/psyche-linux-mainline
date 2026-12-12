@@ -56,17 +56,19 @@ defaults to `kde` and supports four graphical profiles:
 | `xfce` | Xfce 4.20 |
 | `gnome` | GNOME from the pinned Alpine 3.24 package set |
 
-Debian, Ubuntu and Arch Linux currently expose only the `console` profile. It
-ships no graphical session, display manager, display-manager service or
-associated daemon account. These preview adapters default to `console`:
+Debian exposes `console` and `kde`; Ubuntu and Arch Linux expose only `console`.
+All three preview distributions default to `console`, which ships no graphical
+session, display manager, display-manager service or associated daemon account:
 
-| Distribution | Available profile | Default |
+| Distribution | Available profiles | Default |
 | --- | --- | --- |
-| `debian` | `console` | `console` |
+| `debian` | `console`, `kde` | `console` |
 | `ubuntu` | `console` | `console` |
 | `arch` | `console` | `console` |
 
-`plasma-mobile` installs `plasma-mobile` and starts the `plasma-mobile.desktop`
+Debian KDE requires a configured Trixie arm64 base; see [the dpkg family](#the-dpkg-family).
+
+The Alpine `plasma-mobile` profile installs `plasma-mobile` and starts the `plasma-mobile.desktop`
 Wayland session, which runs `startplasmamobile` instead of the Plasma desktop
 shell. It keeps the SDDM autologin session, KWin, PowerDevil, screen-locker and
 remote-desktop assets of `kde`, and replaces `plasma-desktop-meta` rather than
@@ -77,6 +79,7 @@ Validate the default profile for a distribution, or select one explicitly:
 ```sh
 make desktop-profile                         # Alpine KDE
 make desktop-profile DISTRO=debian           # Debian console
+make desktop-profile DISTRO=debian DESKTOP=kde
 make desktop-profile DISTRO=alpine DESKTOP=xfce
 ```
 
@@ -119,7 +122,8 @@ those files and the rootfs audit verifies their exact bytes, owner and mode.
 Assembly requires GNU `cpio`, `fakeroot`, `e2fsprogs`, `openssh-client`,
 `dropbearkey`, `readelf`, the `unpack_bootimg` tool, and Python bindings for
 libfdt. The boot image itself is written by [tools/boot_image.py](tools/boot_image.py),
-so a distribution `mkbootimg` that cannot run is not a problem. KDE profiles also require host OpenSSL, AArch64 GCC
+so a distribution `mkbootimg` that cannot run is not a problem. Alpine KDE
+profiles also require host OpenSSL, AArch64 GCC
 (prefix defaulting to `aarch64-linux-gnu-`), and `glib-compile-schemas`. The
 compiler builds only the small RDP H.264 compatibility helper; the rootfs and
 Alpine packages are installed offline. `glib-compile-schemas` generates the
@@ -130,7 +134,10 @@ starts. Supply the following paths as environment variables:
 | --- | --- |
 | `PSYCHE_ARM64_SYSROOT` | AArch64 glibc sysroot containing BusyBox, Dropbear and its shared library dependencies. |
 | `PSYCHE_AUTHORIZED_KEYS` | OpenSSH-format public keys for access to the images. |
-| `PSYCHE_ROOT_PASSWORD_HASH` | Optional crypt(3) hash for the root account, which enables the local consoles. Omit it to ship every account locked. |
+| `PSYCHE_DPKG_BASE_ROOTFS` | Arm64 Debian or Ubuntu base rootfs tarball; Debian KDE requires a fully configured Debian Trixie base. |
+| `PSYCHE_UMTPRD_BINARY` | Arm64 `umtprd` binary used by Debian and Ubuntu builds. |
+| `PSYCHE_ROOT_PASSWORD_HASH` | Optional crypt(3) hash for the root account, which enables root login on the local consoles. Omit it to keep root password-locked. |
+| `PSYCHE_DESKTOP_PASSWORD_HASH` | Optional crypt(3) hash for the Debian KDE desktop user (default `psyche`), independent of the root hash. Omit it to keep that account password-locked. |
 | `PSYCHE_DROPBEAR_HOST_KEY` | Ed25519 host key generated with `dropbearkey -t ed25519`. |
 | `PSYCHE_DTBO` | Compatible Android DTBO container with an empty overlay fixup table. |
 | `PSYCHE_ALPINE_ROOTFS` | Alpine 3.24 AArch64 minirootfs archive. |
@@ -138,8 +145,8 @@ starts. Supply the following paths as environment variables:
 | `PSYCHE_APK_CACHE` | Signed AArch64 Alpine package indexes and cached packages. It must also contain the exact APKs listed in `nura_pmaports/rootfs/modem/cached-packages.txt`. `PSYCHE_APK_EXTRA_CACHE` may supply other missing packages. |
 | `PSYCHE_SSC_APK` | Compatible libssc APK trusted by the target rootfs. |
 | `PSYCHE_HARDWARE_ROOT` | Staged firmware, sensor registry and FastRPC userspace payloads, laid out as they will be installed. Run `python3 tools/rootfs_hardware.py list` for the required paths. |
-| `DESKTOP` | Desktop profile: `kde` (default), `plasma-mobile`, `xfce`, or `gnome`. `PSYCHE_DESKTOP` is accepted as an alias. |
-| `CROSS_COMPILE` | Compiler prefix for the RDP helper in KDE profiles. Defaults to `aarch64-linux-gnu-`. |
+| `DESKTOP` | Distribution-specific desktop profile; see [Desktop selection](#desktop-selection). Alpine defaults to `kde`; Debian, Ubuntu and Arch default to `console`. `PSYCHE_DESKTOP` is accepted as an alias. |
+| `CROSS_COMPILE` | Compiler prefix for the RDP helper in Alpine KDE profiles. Defaults to `aarch64-linux-gnu-`. |
 | `PSYCHE_QCAM_BINARY` | Optional prebuilt AArch64 qcam executable linked against the rootfs libcamera and Qt versions. |
 | `PSYCHE_LIBCAMERA_OVERLAY` | Optional prebuilt AArch64 patched libcamera `rootfs-overlay` directory (`libcamera.so.0.7.1`, `ipa_soft_simple.so`, `qcam`). |
 
@@ -313,7 +320,7 @@ service supervision.
 | `DISTRO` | State | Available desktop profiles (default first) | Family | Init | Packages | Adapter |
 | --- | --- | --- | --- | --- | --- | --- |
 | `alpine` (default) | supported | `kde`, `plasma-mobile`, `xfce`, `gnome` (`kde`) | `alpine` | OpenRC | `apk` | `nura_pmaports/rootfs`, `tools/build_mainline_rootfs.sh` |
-| `debian` | preview | `console` | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
+| `debian` | preview | `console`, `kde` (`console`) | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
 | `ubuntu` | preview | `console` | `debian` | systemd | `dpkg` | `tools/build_mainline_rootfs_dpkg.sh` |
 | `arch` | preview | `console` | `arch` | systemd | `pacman` | `tools/build_mainline_rootfs_pacman.sh` |
 
@@ -323,14 +330,15 @@ distribution is `supported`, `preview` or still a `scaffold`, and `make assemble
 refuses a scaffold, naming the adapter files it still needs, instead of falling
 back to another distribution. `preview` means the assembler and auditor exist, an
 image builds and reads back, and the shared board userspace with its units is
-installed and audited, but the desktop session wiring, the sensors and NFC are
-not implemented for that family yet; the build prints exactly that on every use.
-Members of one family share a single assembler and
-auditor, and every distribution using the same init system installs the same
-supervision assets, so adding a distribution does not fork the build or the
-services. These preview adapters default to the `console` profile: the image has
-no graphical session, and the systemd-family auditor rejects display-manager
-units, enablement links and daemon accounts if they appear in the rootfs.
+installed and audited. Desktop runtime parity, sensors and NFC have not been
+verified for the family; the build prints that warning on every use. This does
+not imply that every preview profile lacks desktop or sensor integration.
+Members of one family share a single assembler and auditor, and every
+distribution using the same init system installs the same supervision assets,
+so adding a distribution does not fork the build or the services. These preview
+distributions default to `console`. For that profile the image has no graphical
+session, and the systemd-family auditor rejects display-manager units,
+enablement links and daemon accounts if they appear in the rootfs.
 
 Supervision lives in [services/](services/): `services/openrc` holds the Alpine
 scripts (`psyche-usb`, `psyche-keyd`, `psyche-charge-guard`, `psyche-eventd`,
@@ -361,14 +369,27 @@ arm64 `umtprd` (`PSYCHE_UMTPRD_BINARY`) and, when extra packages are requested,
 a flat `.deb` pool plus a `Packages` index (`PSYCHE_DEB_CACHE`,
 `PSYCHE_DEB_INDEX`, `PSYCHE_DPKG_PACKAGES`). Nothing is fetched at build time.
 
-Assembly is cross-architecture, so no package maintainer script can run: the
-payload and the database entry are written by `tools/deb_unpack.py`, the package
-stays `unpacked`, and `psyche-dpkg-configure.service` runs `dpkg --configure -a`
-on the device before the USB gadget comes up. The dependency set is resolved
-from the index and the base rootfs's own dpkg database by
-`tools/deb_closure.py`; the host's package state is never consulted.
+Assembly does not run target binaries or package maintainer scripts on the
+host. For `console` images, extra packages are resolved from the index and the
+base rootfs's own dpkg database by `tools/deb_closure.py`; the host's package
+state is never consulted. `tools/deb_unpack.py` writes each payload and database
+entry, leaving the package `unpacked`. `psyche-dpkg-configure.service` then runs
+`dpkg --configure -a` on the device before the USB gadget comes up.
 
-Two details of the Debian payloads decide whether the image boots. The systemd
+For Debian KDE, select `DISTRO=debian DESKTOP=kde` and supply a fully configured
+Debian Trixie arm64 base through `PSYCHE_DPKG_BASE_ROOTFS`. Install the packages
+in [the Debian KDE package list](nura_pmaports/rootfs/desktops/kde/debian/packages.txt)
+with native apt and finish package configuration and triggers before exporting
+the base. The SDDM package must already have created its daemon account. KDE
+assembly rejects extra packages that would need offline unpacking and does not
+use the first-boot dpkg configuration service.
+[tools/install_dpkg_desktop.py](tools/install_dpkg_desktop.py) checks the base and
+installs the Plasma Wayland session settings, SDDM autologin, Maliit session
+keyboard configuration and sensor integration. Automatic suspend and screen
+locking remain disabled.
+
+For console images that unpack packages, two details of the Debian payloads
+decide whether the image boots. The systemd
 package ships its units as `lib/systemd/...`, so the payload must be extracted
 with `tar --keep-directory-symlink`; otherwise tar replaces the `/lib -> usr/lib`
 symlink with a real directory and systemd cannot find its own units. And
@@ -379,11 +400,11 @@ image; the assembler sets `SYSTEMCTL_SKIP_SYSV=1` because the device's first-boo
 
 `tools/audit_dpkg_rootfs.py` reads the image back without mounting it and
 requires the same board contract as the Alpine auditor (exact module payload,
-gadget helper, MTP responder and its configuration, locked root account) plus
-the systemd enablement symlinks, and it rejects OpenRC leftovers instead of
-tolerating them. Enabling `psyche-usb-bind.service` pulls the other two in the order
-described below; the serial console uses the distribution's own
-`serial-getty@ttyGS0.service`.
+gadget helper, MTP responder and its configuration, and the requested root
+account password policy) plus the systemd enablement symlinks, and it rejects
+OpenRC leftovers instead of tolerating them. Enabling `psyche-usb-bind.service`
+pulls the other two in the order described below; the serial console uses the
+distribution's own `serial-getty@ttyGS0.service`.
 
 ### The pacman family
 
@@ -560,21 +581,26 @@ the gadget stays bound to the controller across a cable disconnect: a responder
 that exited on unplug would leave MTP dead after the cable was reconnected until
 the service was restarted.
 
-### Console login
+### Account passwords
 
-`tty1`, `ttyMSM0` and the CDC ACM port all authenticate against `/etc/shadow`,
-and the image ships `root` and `psyche` locked, so a console presents a login
-prompt that no account can pass. Supply a crypt(3) hash to enable it:
+`tty1`, `ttyMSM0` and the CDC ACM port authenticate against `/etc/shadow`. The
+assembler keeps the root account password-locked unless
+`PSYCHE_ROOT_PASSWORD_HASH` supplies a crypt(3) hash:
 
 ```sh
 export PSYCHE_ROOT_PASSWORD_HASH="$(openssl passwd -6)"
 make assemble ...
 ```
 
-The hash is written to the root entry and is the only password that reaches the
-image; the rootfs audit rejects an image whose root entry is unlocked without
-this input. SSH stays key-only (`PermitRootLogin prohibit-password`), so the hash
-affects the local consoles only.
+The hash is written to the root entry, and the rootfs audit rejects an unlocked
+root entry without this input. SSH stays key-only (`PermitRootLogin
+prohibit-password`), so the root hash affects local root login only.
+
+For Debian KDE, the desktop account (default `psyche`) is separate from root.
+Set `PSYCHE_DESKTOP_PASSWORD_HASH` to configure that account's password; omitting
+it leaves the account password-locked. SDDM autologin is configured separately,
+so changing the desktop password does not disable autologin, and setting a root
+hash does not set the desktop user's password.
 
 ### MTP package
 
