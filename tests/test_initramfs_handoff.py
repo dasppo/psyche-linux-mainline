@@ -17,7 +17,7 @@ if HANDOFF.count(SWITCH_ROOT) != 1:
 HANDOFF = HANDOFF.replace(SWITCH_ROOT, 'exec "$SWITCH_ROOT" /newroot /sbin/init')
 PROBE = "chroot /newroot /bin/sh -c exit 0"
 SOURCE_PROBE = "chroot /newroot /bin/sh -c 'exit 0'"
-BUSYBOX = "chroot /newroot /bin/sh -c test -e /bin/busybox"
+BUSYBOX_EXECUTABLE = "chroot /newroot /bin/sh -c test -x /bin/busybox"
 INIT_IS_BUSYBOX = "chroot /newroot /bin/sh -c test /sbin/init -ef /bin/busybox"
 INIT_EXECUTABLE = "chroot /newroot /bin/sh -c test -x /sbin/init"
 RELEASE = "chroot /newroot /bin/sh -c test -d /lib/modules/"
@@ -37,11 +37,19 @@ log_step() {
 }
 chroot() {
     log_step chroot "$@" || return 1
-    case $* in
-        *"test -e /bin/busybox"*) return "$BUSYBOX_STATUS" ;;
-        *psyche-kernel-build-id*) [ -n "$CHROOT_BUILD_ID" ] && printf '%s\n' "$CHROOT_BUILD_ID" ;;
+    # Execute the actual inode/executable tests over a synthetic rootfs. This
+    # distinguishes systemd + BusyBox from a BusyBox init without real chroot.
+    case $4 in
+        'exit 0') return "$PROBE_STATUS" ;;
+        'test /sbin/init -ef /bin/busybox')
+            test "$CHROOT_ROOT/sbin/init" -ef "$CHROOT_ROOT/bin/busybox" ;;
+        'test -x /bin/busybox') test -x "$CHROOT_ROOT/bin/busybox" ;;
+        'test -x /sbin/init') test -x "$CHROOT_ROOT/sbin/init" ;;
+        'test -d /lib/modules/'*) return 0 ;;
+        'cat /etc/psyche-kernel-build-id 2>/dev/null')
+            [ -n "$CHROOT_BUILD_ID" ] && printf '%s\n' "$CHROOT_BUILD_ID" ;;
+        *) return 99 ;;
     esac
-    return "$PROBE_STATUS"
 }
 setup_usb_rndis() { log_step setup_usb_rndis; }
 mkdir() { log_step mkdir "$@"; }
@@ -62,9 +70,21 @@ build_id=${BUILD_ID:?the initramfs always pins a non-empty bundle id}
 class InitramfsHandoff(unittest.TestCase):
     def handoff(self, shell, fail_step="", probe_status=0, executor_status=0,
                 missing_executor=False, build_id="bundle-1", chroot_build_id=None,
-                busybox_status=0):
+                init_kind="busybox", busybox_present=False, init_executable=True):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            rootfs = root / "rootfs"
+            init_target = rootfs / ("bin/busybox" if init_kind == "busybox"
+                                    else "lib/systemd/systemd")
+            init_target.parent.mkdir(parents=True)
+            init_target.write_text("#!/bin/sh\nexit 0\n")
+            init_target.chmod(0o755 if init_executable else 0o644)
+            (rootfs / "sbin").mkdir()
+            (rootfs / "sbin/init").symlink_to(os.path.relpath(init_target, rootfs / "sbin"))
+            if init_kind != "busybox" and busybox_present:
+                (rootfs / "bin").mkdir()
+                (rootfs / "bin/busybox").write_text("#!/bin/sh\nexit 0\n")
+                (rootfs / "bin/busybox").chmod(0o755)
             switch_root = root / "switch_root"
             if not missing_executor:
                 switch_root.write_text(
@@ -76,7 +96,7 @@ class InitramfsHandoff(unittest.TestCase):
             env = {**os.environ, "PATH": str(root), "HANDOFF_LOG": str(log),
                    "SWITCH_ROOT": str(switch_root), "FAIL_STEP": fail_step,
                    "PROBE_STATUS": str(probe_status), "EXECUTOR_STATUS": str(executor_status),
-                   "BUSYBOX_STATUS": str(busybox_status),
+                   "CHROOT_ROOT": str(rootfs),
                    "CHROOT_BUILD_ID": chroot_build_id if chroot_build_id is not None
                    else (build_id or "")}
             if build_id is not None:
@@ -87,9 +107,8 @@ class InitramfsHandoff(unittest.TestCase):
             )
             return result, log.read_text().splitlines() if log.exists() else []
 
-    def assert_rescue(self, shell, failure="", probe_status=0, busybox_status=0):
-        result, steps = self.handoff(shell, failure, probe_status,
-                                     busybox_status=busybox_status)
+    def assert_rescue(self, shell, failure="", probe_status=0, **kwargs):
+        result, steps = self.handoff(shell, failure, probe_status, **kwargs)
         self.assertEqual(result.returncode, 71, result.stderr)
         self.assertTrue(steps[-1].startswith("rescue "), steps)
         self.assertFalse(any(step.startswith("switch_root ") for step in steps), steps)
@@ -128,37 +147,35 @@ class InitramfsHandoff(unittest.TestCase):
             with self.subTest(shell=shell):
                 result, steps = self.handoff(shell)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertLess(steps.index(PROBE), steps.index(BUSYBOX))
-                self.assertLess(steps.index(BUSYBOX), steps.index(INIT_IS_BUSYBOX))
+                self.assertLess(steps.index(PROBE), steps.index(INIT_IS_BUSYBOX))
+                self.assertLess(steps.index(INIT_IS_BUSYBOX), steps.index(BUSYBOX_EXECUTABLE))
                 self.assertNotIn(INIT_EXECUTABLE, steps)
 
-    def test_systemd_rootfs_only_requires_an_executable_init(self):
-        # Arch, Debian and Ubuntu have no BusyBox init symlink to compare
-        # against; the initramfs must accept their /sbin/init as it is.
+    def test_systemd_rootfs_requires_its_init_with_or_without_busybox(self):
         for shell in SHELLS:
-            with self.subTest(shell=shell):
-                result, steps = self.handoff(shell, busybox_status=1)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertLess(steps.index(PROBE), steps.index(BUSYBOX))
-                self.assertLess(steps.index(BUSYBOX), steps.index(INIT_EXECUTABLE))
-                self.assertNotIn(INIT_IS_BUSYBOX, steps)
+            for busybox_present in (False, True):
+                with self.subTest(shell=shell, busybox_present=busybox_present):
+                    result, steps = self.handoff(shell, init_kind='systemd', busybox_present=busybox_present)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertLess(steps.index(PROBE), steps.index(INIT_IS_BUSYBOX))
+                    self.assertLess(steps.index(INIT_IS_BUSYBOX), steps.index(INIT_EXECUTABLE))
+                    self.assertNotIn(BUSYBOX_EXECUTABLE, steps)
 
-    def test_busybox_init_mismatch_enters_rescue(self):
+    def test_nonexecutable_busybox_init_enters_rescue(self):
         for shell in SHELLS:
             with self.subTest(shell=shell):
-                steps = self.assert_rescue(shell, INIT_IS_BUSYBOX)
-                self.assertIn(BUSYBOX, steps)
-                self.assertEqual(
-                    steps[-1], "rescue rootfs BusyBox init cannot execute or does not match")
+                steps = self.assert_rescue(shell, init_executable=False)
+                self.assertIn(INIT_IS_BUSYBOX, steps)
+                self.assertIn(BUSYBOX_EXECUTABLE, steps)
+                self.assertEqual(steps[-1], 'rescue rootfs BusyBox init cannot execute')
                 self.assertNotIn(PREPARE, steps)
                 self.assertNotIn(MOVE_USERDATA, steps)
 
     def test_systemd_init_that_is_not_executable_enters_rescue(self):
         for shell in SHELLS:
             with self.subTest(shell=shell):
-                steps = self.assert_rescue(shell, INIT_EXECUTABLE, busybox_status=1)
-                self.assertEqual(
-                    steps[-1], "rescue rootfs init is missing or not executable")
+                steps = self.assert_rescue(shell, init_kind='systemd', init_executable=False)
+                self.assertEqual(steps[-1], 'rescue rootfs init is missing or not executable')
                 self.assertNotIn(PREPARE, steps)
                 self.assertNotIn(MOVE_USERDATA, steps)
 

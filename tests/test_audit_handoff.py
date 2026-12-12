@@ -4,6 +4,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
@@ -38,11 +39,28 @@ class HandoffTest(unittest.TestCase):
             audit_rootfs_common.handoff_error(0o755, 0o644, "/lib/systemd/systemd", False),
             "rootfs init is not executable: /lib/systemd/systemd")
 
-    def test_busybox_must_be_the_init_when_it_is_present(self):
-        # The initramfs runs the equality test on any image with /bin/busybox, so
-        # an image that ships both would enter the rescue shell.
-        error = audit_rootfs_common.handoff_error(0o755, 0o755, "/lib/systemd/systemd", True)
-        self.assertIn("/bin/busybox", error)
+    def test_systemd_and_busybox_utilities_can_coexist(self):
+        for init in ("/lib/systemd/systemd", "/usr/lib/systemd/systemd"):
+            with self.subTest(init=init):
+                self.assertIsNone(audit_rootfs_common.handoff_error(0o755, 0o755, init, True))
+
+    def test_resolve_follows_merged_usr_parents_and_absolute_init_links(self):
+        for target in ("usr/sbin", "/usr/sbin"):
+            links = {"/sbin": target, "/usr/sbin/init": "/lib/systemd/systemd", "/lib": "usr/lib"}
+            with self.subTest(target=target), \
+                    mock.patch.object(audit_rootfs_common, "link_target",
+                                      side_effect=lambda _image, path: links.get(path)), \
+                    mock.patch.object(audit_rootfs_common, "read_image", return_value=b"stat") as read:
+                self.assertEqual(audit_rootfs_common.resolve("image", "/sbin/init"),
+                                 "/usr/lib/systemd/systemd")
+                read.assert_called_once_with("image", "stat", "/usr/lib/systemd/systemd", allow_missing=True)
+
+    def test_resolve_rejects_symlink_loops_and_root_escape(self):
+        for links in ({"/sbin": "/sbin"}, {"/sbin": "../outside"}):
+            with self.subTest(links=links), \
+                    mock.patch.object(audit_rootfs_common, "link_target",
+                                      side_effect=lambda _image, path: links.get(path)):
+                self.assertIsNone(audit_rootfs_common.resolve("image", "/sbin/init"))
 
     def test_an_init_pointing_at_an_absent_busybox_is_reported(self):
         self.assertEqual(

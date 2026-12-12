@@ -93,7 +93,11 @@ class MainlineContract(unittest.TestCase):
             "ims_autostart": False,
             "rootfs_image": ROOTFS_PATH,
         })
-        self.assertIn(f'ROOTFS_IMG="/mnt/userdata{ROOTFS_PATH}"', init)
+        self.assertIn(f'rootfs_relative={ROOTFS_PATH}', init)
+        self.assertIn('resolve_rootfs_image /etc/psyche-rootfs-path /mnt/userdata', init)
+        build = (ROOT / "tools/build_mainline_initramfs.sh").read_text()
+        self.assertIn(f'rootfs_path={ROOTFS_PATH}', build)
+        self.assertIn('"$staging/etc/psyche-rootfs-path"', build)
         self.assertIn('PARTNAME=userdata', init)
         self.assertIn("chroot /newroot /bin/sh -c 'cat /etc/psyche-kernel-build-id", init)
         # Rootfs metadata must be read through the new root, not by walking
@@ -101,8 +105,8 @@ class MainlineContract(unittest.TestCase):
         self.assertNotIn('/newroot/lib/modules', init)
         self.assertNotIn('.img.new', init)
 
-    def test_modem_sbl1_is_a_required_private_input(self):
-        self.assertIn("lib/firmware/qcom/sdx55m/sbl1.mbn", REQUIRED_FILES)
+    def test_hardware_overlay_excludes_modem_boot_firmware(self):
+        self.assertNotIn("lib/firmware/qcom/sdx55m/sbl1.mbn", REQUIRED_FILES)
 
     def test_ims_and_voice_tools_are_installed_but_quarantined(self):
         cached = (ROOT / "nura_pmaports/rootfs/modem/cached-packages.txt").read_text().splitlines()
