@@ -1,0 +1,24 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+media: i2c: ak7375: release regulators after a failed resume
+
+The first I2C write during resume follows a successful bulk regulator
+enable. If that write fails, the device remains inactive and suspend will
+not release the supply references. A later resume can acquire them again.
+
+Disable the supplies before returning the original I2C error. Leave the
+successful resume path and the focus restoration sequence unchanged.
+
+---
+diff --git a/drivers/media/i2c/ak7375.c b/drivers/media/i2c/ak7375.c
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -309,6 +309,8 @@ static int __maybe_unused ak7375_vcm_resume(struct device *dev)
+ 			       cdef->mode_active, 1);
+ 	if (ret) {
+ 		dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
++		regulator_bulk_disable(ARRAY_SIZE(ak7375_supply_names),
++				       ak7375_dev->supplies);
+ 		return ret;
+ 	}
+ 
