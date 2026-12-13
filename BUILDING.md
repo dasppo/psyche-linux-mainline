@@ -35,6 +35,24 @@ make -j"$(nproc)" kernel-bundle \
 This enables additional `mhi-diag` messages in the kernel log. The default
 production build keeps `CONFIG_MHI_BUS_DEBUG` disabled.
 
+For an optional passive modem observer on Debian, Ubuntu or Arch, use a
+separate, unmounted staging tree with configured packages, Python 3 and
+`qrtr-lookup`. Set `ROOT` to its absolute path ending in `.dpkg.*/root`
+(Debian or Ubuntu) or `.pacman.*/root` (Arch). The staging parent must be
+owned by the caller with mode `0700`. The distribution must match the
+`etc/psyche-distro` marker.
+
+```sh
+python3 tools/install_modem_quarantine.py --distro debian "$ROOT"
+```
+
+The installer adds the observer, module blacklist, NetworkManager WWAN policy
+and default-off settings. It rejects existing destinations and recognized
+modem managers or activation rules. Review custom scripts, generators and
+later package changes separately. It installs no firmware or service. Run
+`psyche-modem-observe --boot-diagnostics` for startup diagnostics. Readiness
+checks require MHI debugfs data. Normal systemd assembly omits this overlay.
+
 To build and audit the board device tree, run `make kernel-dtb`. The output is
 `out/mainline-kbuild/arch/arm64/boot/dts/qcom/sm8250-xiaomi-psyche.dtb`.
 `KBUILD_OUT` overrides the build directory. This target prepares the same
