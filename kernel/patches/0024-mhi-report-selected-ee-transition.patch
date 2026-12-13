@@ -1,0 +1,51 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+bus: mhi: host: report the selected execution environment transition
+
+The execution environment handler initializes the transition to a sentinel.
+Log the selection after dispatching on the event, immediately before the
+existing queue decision. A selected transition can still fail to queue.
+
+Format the DesignWare post-dispatch DBI read as u32. The status bitmap
+used to iterate over interrupts is still an unsigned long.
+
+---
+diff --git a/drivers/bus/mhi/host/main.c b/drivers/bus/mhi/host/main.c
+--- a/drivers/bus/mhi/host/main.c
++++ b/drivers/bus/mhi/host/main.c
+@@ -960,11 +960,6 @@
+ 
+ 			dev_dbg(dev, "Received EE event: %s\n",
+ 				TO_MHI_EXEC_STR(event));
+-			if (IS_ENABLED(CONFIG_MHI_BUS_DEBUG))
+-				dev_info(dev, "mhi-diag: ee event %s (%u) transition=%s\n",
+-					 TO_MHI_EXEC_STR(event), event,
+-					 st == DEV_ST_TRANSITION_MAX ? "none" :
+-					 TO_DEV_STATE_TRANS_STR(st));
+ 			switch (event) {
+ 			case MHI_EE_SBL:
+ 				st = DEV_ST_TRANSITION_SBL;
+@@ -987,6 +982,11 @@
+ 				dev_err(dev,
+ 					"Unhandled EE event: 0x%x\n", type);
+ 			}
++			if (IS_ENABLED(CONFIG_MHI_BUS_DEBUG))
++				dev_info(dev, "mhi-diag: ee event %s (%u) transition=%s\n",
++					 TO_MHI_EXEC_STR(event), event,
++					 st == DEV_ST_TRANSITION_MAX ? "none" :
++					 TO_DEV_STATE_TRANS_STR(st));
+ 			if (st != DEV_ST_TRANSITION_MAX)
+ 				mhi_queue_state_transition(mhi_cntrl, st);
+ 
+diff --git a/drivers/pci/controller/dwc/pcie-designware-host.c b/drivers/pci/controller/dwc/pcie-designware-host.c
+--- a/drivers/pci/controller/dwc/pcie-designware-host.c
++++ b/drivers/pci/controller/dwc/pcie-designware-host.c
+@@ -108,7 +108,7 @@
+ 
+ 		if (diag)
+ 			dev_info(pci->dev,
+-				 "mhi-diag: msi dispatch done ctrl=%u pending=%#lx\n",
++				 "mhi-diag: msi dispatch done ctrl=%u pending=%#x\n",
+ 				 i, dw_pcie_readl_dbi(pci,
+ 						      PCIE_MSI_INTR0_STATUS + reg_off));
+ 	}

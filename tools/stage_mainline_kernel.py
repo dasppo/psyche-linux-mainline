@@ -37,6 +37,7 @@ PATCHES = (
     "0021-usb-typec-qcom-pmic-disable-pdphy-on-stop.patch",
     "0022-soc-qcom-smp2p-preserve-state-unless-restarted.patch",
     "0023-media-i2c-ak7375-unwind-failed-resume.patch",
+    "0024-mhi-report-selected-ee-transition.patch",
 )
 
 

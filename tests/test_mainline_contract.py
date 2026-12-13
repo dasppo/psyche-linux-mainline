@@ -160,6 +160,28 @@ class MainlineContract(unittest.TestCase):
             self.assertIn(marker, added)
         self.assertNotRegex(added, r"\b(?:writel|mhi_write_reg|mhi_set_mhi_state|mhi_ring_er_db)\s*\(")
 
+    def test_mhi_diagnostics_report_the_selected_transition_and_u32_pending(self):
+        name = "0024-mhi-report-selected-ee-transition.patch"
+        self.assertGreater(PATCHES.index(name), PATCHES.index("0010-mhi-refined-startup-diagnostics.patch"))
+        lines = (ROOT / "kernel/patches" / name).read_text().splitlines()
+        before, after = ("\n".join(line[1:] for line in lines if line.startswith((" ", sign))
+                                   and not line.startswith(sign * 3)) for sign in ("-", "+"))
+        marker = "mhi-diag: ee event"
+        self.assertEqual(before.count(marker), 1)
+        self.assertEqual(after.count(marker), 1)
+        self.assertLess(before.index(marker), before.index("switch (event)"))
+        self.assertLess(after.index("Unhandled EE event"), after.index(marker))
+        self.assertLess(after.index(marker), after.index("if (st != DEV_ST_TRANSITION_MAX)"))
+        self.assertIn('st == DEV_ST_TRANSITION_MAX ? "none" :', after)
+        self.assertIn("TO_DEV_STATE_TRANS_STR(st)", after)
+        self.assertRegex(after, r'if \(IS_ENABLED\(CONFIG_MHI_BUS_DEBUG\)\)\s+dev_info\(dev, "mhi-diag: ee event')
+        self.assertIn("msi dispatch done ctrl=%u pending=%#x", after)
+        self.assertIn("dw_pcie_readl_dbi(pci,", after)
+        self.assertNotIn("pending=%#lx", after)
+        added = [line[1:] for line in lines if line.startswith("+") and not line.startswith("+++")]
+        removed = [line[1:] for line in lines if line.startswith("-") and not line.startswith("---")]
+        self.assertEqual(added, [line.replace("pending=%#lx", "pending=%#x") for line in removed])
+
     def test_assembly_stays_offline_and_does_not_build_the_kernel(self):
         for name in ("assemble_mainline", "build_mainline_rootfs", "build_mainline_initramfs", "pack_mainline_boot"):
             script = (ROOT / f"tools/{name}.sh").read_text()
