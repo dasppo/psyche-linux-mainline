@@ -24,6 +24,25 @@ POLICY = "etc/psyche-modem/policy.json"
 
 
 class ModemQuarantine(unittest.TestCase):
+    def test_openrc_normalizes_checkout_permissions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            root = base / ".rootfs.test/rootfs"
+            for name in ("etc/apk", "etc/runlevels/default"):
+                (root / name).mkdir(parents=True)
+            overlay = base / "fixture"
+            for name in (OBSERVER, MODULE, BLACKLIST, NETWORK, POLICY):
+                source = overlay / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes((OVERLAY / name).read_bytes())
+                source.chmod(0o664)
+            with mock.patch("install_modem_quarantine.OVERLAY", overlay):
+                install(root)
+            for name in (OBSERVER, MODULE, BLACKLIST, NETWORK, POLICY):
+                self.assertEqual(stat.S_IMODE((root / name).stat().st_mode),
+                                 0o755 if name == OBSERVER else 0o644)
+                self.assertEqual((root / name).read_bytes(), (overlay / name).read_bytes())
+
     def test_deferred_services_do_not_autostart(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / ".rootfs.test" / "rootfs"

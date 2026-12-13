@@ -44,11 +44,15 @@ def install(root):
         for source in sorted((OVERLAY / parent).rglob("*")):
             if not source.is_file() or "__pycache__" in source.parts:
                 continue
-            dest = contained(root, source.relative_to(OVERLAY))
+            relative = source.relative_to(OVERLAY)
+            dest = contained(root, relative)
             if dest.is_symlink():
                 raise ValueError(f"Refusing overlay symlink destination: {dest}")
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, dest)
+            # The checkout's group permissions depend on the builder's umask.
+            if relative.as_posix() in PAYLOAD:
+                dest.chmod(PAYLOAD[relative.as_posix()])
     for level in contained(root, "etc/runlevels").iterdir():
         if level.is_symlink() or not level.is_dir():
             raise ValueError(f"Unexpected OpenRC runlevel: {level}")
