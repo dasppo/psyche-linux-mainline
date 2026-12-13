@@ -68,7 +68,9 @@ def _check_directory_chain(path, stat_info, link_target, children, owner=None,
     return True
 
 
-def _regular(read, stat_info, link_target, children, path, owner, modes, maximum):
+def _regular(read, stat_info, link_target, children, path, owner, modes, maximum,
+             with_metadata=False):
+    """Read verified bytes, optionally retaining the validated metadata snapshot."""
     if link_target(path) is not None:
         raise ValueError(f"Refusing a GNOME settings symlink: {path}")
     metadata = stat_info(path)
@@ -81,7 +83,7 @@ def _regular(read, stat_info, link_target, children, path, owner, modes, maximum
     data = read(path)
     _require(data is not None and len(data) <= maximum,
              f"GNOME settings file is missing or too large: {path}")
-    return data
+    return (data, metadata) if with_metadata else data
 
 
 def _parse_profile(data):
@@ -187,6 +189,7 @@ class Plan:
     uid: int
     gid: int
     old_database: bytes | None
+    old_database_mode: int | None
     new_database: bytes
     backup_name: str | None
 
@@ -215,11 +218,15 @@ def preflight(read, stat_info, link_target, children, account):
         exact_mode=0o700, private=True, allow_missing=True)
     _profile_databases(read, stat_info, link_target, children, uid)
     old = None
+    old_mode = None
     backup_name = None
     if dconf_exists:
-        old = _regular(read, stat_info, link_target, children,
-                       home + "/" + "/".join(DB_RELATIVE), (uid, gid), (0o600,),
-                       8 * 1024 * 1024)
+        existing = _regular(read, stat_info, link_target, children,
+                            home + "/" + "/".join(DB_RELATIVE), (uid, gid),
+                            (0o600, 0o644), 8 * 1024 * 1024, with_metadata=True)
+        if existing is not None:
+            old, metadata = existing
+            old_mode = metadata[0]
         if old is None and link_target(home + "/" + "/".join(DB_RELATIVE)) is not None:
             raise ValueError("Refusing a symlink at the dconf user database")
     layout = _validate_layout_file(read, stat_info, link_target, children, account)
@@ -235,7 +242,7 @@ def preflight(read, stat_info, link_target, children, account):
                             (uid, gid), (0o600,), 8 * 1024 * 1024)
         _require(existing is None or existing == old,
                  "A hash-named dconf backup already exists with different contents")
-    return Plan(home, uid, gid, old, new, backup_name)
+    return Plan(home, uid, gid, old, old_mode, new, backup_name)
 
 
 def _open_directory(root_fd, parts):
@@ -308,8 +315,9 @@ def apply(root, plan):
     _require_supported_home(plan.home)
     root = Path(root).resolve(strict=True)
     _require(root.is_dir(), "The staged rootfs is not a directory")
-    if not plan.changed:
-        return
+    _require((plan.old_database is None and plan.old_database_mode is None) or
+             (plan.old_database is not None and plan.old_database_mode in (0o600, 0o644)),
+             "The dconf plan has an unsupported original database mode")
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     directory_fd = None
     dconf_fd = None
@@ -332,12 +340,14 @@ def apply(root, plan):
                  stat.S_IMODE(dconf_info.st_mode) == 0o700,
                  "The dconf directory changed after preflight")
         try:
-            current = _read_at(dconf_fd, "user", (plan.uid, plan.gid), 0o600,
+            current = _read_at(dconf_fd, "user", (plan.uid, plan.gid), plan.old_database_mode,
                                8 * 1024 * 1024)
         except FileNotFoundError:
             current = None
         _require(current == plan.old_database,
                  "The dconf user database changed after preflight")
+        if not plan.changed:
+            return
         if plan.backup_name is not None:
             try:
                 backup = _read_at(dconf_fd, plan.backup_name, (plan.uid, plan.gid),
@@ -363,10 +373,10 @@ def apply(root, plan):
             information = os.stat("user", dir_fd=dconf_fd, follow_symlinks=False)
             _require(stat.S_ISREG(information.st_mode) and information.st_nlink == 1 and
                      (information.st_uid, information.st_gid) == (plan.uid, plan.gid) and
-                     stat.S_IMODE(information.st_mode) == 0o600,
+                     stat.S_IMODE(information.st_mode) == plan.old_database_mode,
                      "The dconf database changed metadata after preflight")
         try:
-            latest = _read_at(dconf_fd, "user", (plan.uid, plan.gid), 0o600,
+            latest = _read_at(dconf_fd, "user", (plan.uid, plan.gid), plan.old_database_mode,
                               8 * 1024 * 1024)
         except FileNotFoundError:
             latest = None
@@ -414,7 +424,7 @@ def audit(read, stat_info, link_target, children, account):
     _profile_databases(read, stat_info, link_target, children, uid)
     database_path = home + "/" + "/".join(DB_RELATIVE)
     data = _regular(read, stat_info, link_target, children, database_path,
-                    (uid, gid), (0o600,), 8 * 1024 * 1024)
+                    (uid, gid), (0o600, 0o644), 8 * 1024 * 1024)
     _require(data is not None, "The editable GNOME dconf user database is missing")
     values = gnome_dconf.read_database(data)
     _require(values.get(SCALING_KEY) == "uint32 2",

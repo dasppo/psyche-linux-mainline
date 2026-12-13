@@ -190,6 +190,49 @@ class OfflineBoundary(unittest.TestCase):
             launch.assert_not_called()
 
 
+class UserDatabaseModeTests(OfflineBoundary):
+    def test_plan_retains_the_mode_validated_before_reading_database_bytes(self):
+        for initial, changed in ((0o600, 0o644), (0o644, 0o600)):
+            with self.subTest(initial=oct(initial)):
+                self.database.chmod(initial)
+                reads = []
+
+                def read_then_change_mode(path):
+                    data = self.read(path)
+                    if path == "/home/tablet/.config/dconf/user":
+                        self.database.chmod(changed)
+                        reads.append(path)
+                    return data
+
+                plan = gnome_user_settings.preflight(
+                    read_then_change_mode, self.metadata, self.link, self.children, self.account)
+                self.assertEqual(reads, ["/home/tablet/.config/dconf/user"])
+                self.assertEqual(plan.old_database_mode, initial)
+                self.assertEqual(plan.old_database, self.fixture)
+                before = snapshot(self.target)
+                with self.assertRaisesRegex(ValueError, "owner, mode or link count"):
+                    gnome_user_settings.apply(self.target, plan)
+                self.assertEqual(snapshot(self.target), before)
+
+    def test_noncanonical_writable_and_special_modes_are_rejected_before_host_work(self):
+        self.database.write_bytes(gnome_dconf.scale_database(self.fixture))
+        modes = (0o400, 0o440, 0o444, 0o640, 0o660, 0o664, 0o666,
+                 0o602, 0o604, 0o622, 0o646, 0o755,
+                 0o1600, 0o1644, 0o2600, 0o2644, 0o4600, 0o4644)
+        for mode in modes:
+            for operation in (self.preflight, self.audit):
+                with self.subTest(mode=oct(mode), operation=operation.__name__):
+                    self.database.chmod(mode)
+                    self.assertEqual(stat.S_IMODE(self.database.stat().st_mode), mode)
+                    with mock.patch.object(gnome_dconf.subprocess, "Popen") as launch:
+                        self.reject(pattern="owner or mode", operation=operation)
+                    launch.assert_not_called()
+
+    def audit(self):
+        return gnome_user_settings.audit(self.read, self.metadata, self.link,
+                                         self.children, self.account)
+
+
 class GvdbInputTests(OfflineBoundary):
     def test_real_database_changes_only_the_typed_scale_payload(self):
         before = snapshot(self.target)

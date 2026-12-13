@@ -606,12 +606,12 @@ class GnomeUserSettingsTests(unittest.TestCase):
         return self.settings.audit(self.tree.read, self.tree.stat, self.tree.link,
                                    self.tree.children, self.account)
 
-    def seed_database(self):
+    def seed_database(self, mode=0o600):
         data = dconf_database()
         self.database.parent.mkdir(mode=0o700)
         self.database.parent.chmod(0o700)
         self.database.write_bytes(data)
-        self.database.chmod(0o600)
+        self.database.chmod(mode)
         for path in (self.database.parent, self.database):
             self.tree.owners[path] = (1200, 1300)
         return data
@@ -626,6 +626,7 @@ class GnomeUserSettingsTests(unittest.TestCase):
         plan = self.preflight()
         self.assertTrue(plan.changed)
         self.assertIsNone(plan.old_database)
+        self.assertIsNone(plan.old_database_mode)
         self.settings.apply(self.root, plan)
         self.assertEqual(self.audit()[self.settings.SCALING_KEY], "uint32 2")
         self.assertEqual(self.tree.stat("/home/tablet/.config/dconf"), (0o700, 1200, 1300))
@@ -639,10 +640,17 @@ class GnomeUserSettingsTests(unittest.TestCase):
         self.assertEqual(tuple(path.name for path in self.database.parent.iterdir()), ("user",))
 
     def test_existing_database_migrates_with_exact_backup_and_non_target_payloads(self):
-        original = self.seed_database()
+        self.check_existing_database_migration(0o600)
+
+    def test_existing_0644_database_migrates_with_exact_backup_and_non_target_payloads(self):
+        self.check_existing_database_migration(0o644)
+
+    def check_existing_database_migration(self, mode):
+        original = self.seed_database(mode)
         raw_before = self.settings.gnome_dconf.raw_values(original)
         plan = self.preflight()
         self.assertEqual(plan.backup_name, "user.backup-" + hashlib.sha256(original).hexdigest())
+        self.assertEqual(plan.old_database_mode, mode)
         inode_before = self.database.stat().st_ino
         self.settings.apply(self.root, plan)
         values = self.audit()
@@ -665,6 +673,93 @@ class GnomeUserSettingsTests(unittest.TestCase):
         self.settings.apply(self.root, repeat)
         self.assertEqual({path.name: (path.stat(), path.read_bytes())
                           for path in self.database.parent.iterdir()}, before)
+
+    def test_typed_scale_0644_database_is_unchanged_without_backup_or_writes(self):
+        scaled = self.settings.gnome_dconf.scale_database(self.seed_database(0o644))
+        self.database.write_bytes(scaled)
+        self.assertEqual(self.audit()[self.settings.SCALING_KEY], "uint32 2")
+        before = self.database.stat()
+        plan = self.preflight()
+        self.assertFalse(plan.changed)
+        self.assertEqual(plan.old_database_mode, 0o644)
+        self.assertIsNone(plan.backup_name)
+        with mock.patch.object(self.settings, "_write_new_at") as write, \
+                mock.patch.object(self.settings.os, "replace") as replace:
+            self.settings.apply(self.root, plan)
+        write.assert_not_called()
+        replace.assert_not_called()
+        after = self.database.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_mode),
+                         (before.st_ino, before.st_mtime_ns, before.st_ctime_ns, before.st_mode))
+        self.assertEqual(self.database.read_bytes(), scaled)
+        self.assertEqual(tuple(path.name for path in self.database.parent.iterdir()), ("user",))
+
+    def test_commit_rejects_both_mode_changes_after_preflight_including_unchanged_plans(self):
+        original = self.seed_database()
+        scaled = self.settings.gnome_dconf.scale_database(original)
+        for contents in (original, scaled):
+            for initial, changed in ((0o600, 0o644), (0o644, 0o600)):
+                with self.subTest(typed2=contents == scaled, initial=oct(initial)):
+                    self.database.write_bytes(contents)
+                    self.database.chmod(initial)
+                    plan = self.preflight()
+                    self.assertEqual(plan.old_database_mode, initial)
+                    self.database.chmod(changed)
+                    before = self.database.stat()
+                    with mock.patch.object(self.settings, "_write_new_at") as write, \
+                            mock.patch.object(self.settings.os, "replace") as replace:
+                        with self.assertRaisesRegex(ValueError, "owner, mode or link count"):
+                            self.settings.apply(self.root, plan)
+                    write.assert_not_called()
+                    replace.assert_not_called()
+                    self.assertEqual(self.database.stat(), before)
+                    self.assertEqual(self.database.read_bytes(), contents)
+                    self.assertEqual(tuple(path.name for path in self.database.parent.iterdir()), ("user",))
+
+    def test_commit_rechecks_mode_after_temporary_write_and_after_final_stat(self):
+        original = self.seed_database()
+        real_write = self.settings._write_new_at
+        real_stat = self.settings.os.stat
+        for stage in ("temporary-write", "final-stat"):
+            for initial, changed in ((0o600, 0o644), (0o644, 0o600)):
+                with self.subTest(stage=stage, initial=oct(initial)):
+                    self.database.chmod(initial)
+                    plan = self.preflight()
+                    before = self.database.stat()
+                    mutations = []
+
+                    def write_then_change_mode(directory, name, *args):
+                        result = real_write(directory, name, *args)
+                        if stage == "temporary-write" and name.startswith(".user.tmp-"):
+                            self.database.chmod(changed)
+                            mutations.append(name)
+                        return result
+
+                    def stat_then_change_mode(path, *args, **kwargs):
+                        result = real_stat(path, *args, **kwargs)
+                        if stage == "final-stat" and path == "user" and kwargs.get("dir_fd") is not None:
+                            self.database.chmod(changed)
+                            mutations.append(path)
+                        return result
+
+                    with mock.patch.object(self.settings, "_write_new_at", side_effect=write_then_change_mode), \
+                            mock.patch.object(self.settings.os, "stat", side_effect=stat_then_change_mode), \
+                            mock.patch.object(self.settings.os, "replace") as replace:
+                        with self.assertRaisesRegex(ValueError, "metadata|owner, mode or link count"):
+                            self.settings.apply(self.root, plan)
+                    self.assertEqual(len(mutations), 1)
+                    replace.assert_not_called()
+                    after = self.database.stat()
+                    self.assertEqual((after.st_ino, after.st_mtime_ns),
+                                     (before.st_ino, before.st_mtime_ns))
+                    self.assertEqual(stat.S_IMODE(after.st_mode), changed)
+                    self.assertEqual(self.database.read_bytes(), original)
+                    backup = self.database.parent / plan.backup_name
+                    self.assertEqual(backup.read_bytes(), original)
+                    self.assertEqual(self.tree.stat("/home/tablet/.config/dconf/" + plan.backup_name),
+                                     (0o600, 1200, 1300))
+                    self.assertEqual({path.name for path in self.database.parent.iterdir()},
+                                     {"user", plan.backup_name})
 
     def test_commit_rechecks_actual_owner_after_preflight(self):
         original = self.seed_database()
@@ -786,7 +881,7 @@ class GnomeUserSettingsTests(unittest.TestCase):
                 account = dict(self.account, home=home)
                 with self.assertRaisesRegex(ValueError, "/home/<user>"):
                     self.preflight(account)
-                plan = self.settings.Plan(home, 1200, 1300, None, b"unwritten", None)
+                plan = self.settings.Plan(home, 1200, 1300, None, None, b"unwritten", None)
                 with self.assertRaisesRegex(ValueError, "/home/<user>"):
                     self.settings.apply(self.root, plan)
                 self.assertFalse(self.database.parent.exists())
