@@ -182,6 +182,38 @@ class MainlineContract(unittest.TestCase):
         removed = [line[1:] for line in lines if line.startswith("-") and not line.startswith("---")]
         self.assertEqual(added, [line.replace("pending=%#lx", "pending=%#x") for line in removed])
 
+    def test_mhi_startup_control_head_sampling(self):
+        name = "0025-mhi-sample-startup-control-head.patch"
+        self.assertGreater(PATCHES.index(name), PATCHES.index("0010-mhi-refined-startup-diagnostics.patch"))
+        patch = (ROOT / "kernel/patches" / name).read_text()
+        after = "\n".join(line[1:] for line in patch.splitlines()
+                          if line.startswith((" ", "+")) and not line.startswith("+++"))
+        self.assertRegex(after, r"mutex_lock\(&mhi_cntrl->pm_mutex\);\s+"
+                         r"mhi_deinit_dev_ctxt\(mhi_cntrl\);\s+if \(IS_ENABLED\(CONFIG_MHI_BUS_DEBUG\)\)"
+                         r"\s+mutex_unlock\(&mhi_cntrl->pm_mutex\);")
+        self.assertIn("mhi_debugfs_ctrl_head(m, mhi_event, er_ctxt);", after)
+        body = after.split("static void mhi_debugfs_ctrl_head(", 1)[1].split("static int mhi_debugfs_events_show", 1)[0]
+        tokens = ("MHI_ER_CTRL", "event->cl_manage", "event->offload_ev", "event->hw_ring",
+                  "read_lock_irqsave(", "MHI_PM_POR", "MHI_STATE_READY", "event->irq >= cntrl->nr_irqs",
+                  "cntrl->irq[event->irq]", "spin_trylock(", "tasklet_trylock(", "TASKLET_STATE_SCHED",
+                  "head = ring->rp", "ring->el_size != sizeof(tre)", "ring->len % sizeof(tre)",
+                  "mhi_debugfs_device_rp(ctxt)", "host >= ring->len", "host % sizeof(tre)",
+                  "rp < ring->iommu_base", "rp - ring->iommu_base >= ring->len",
+                  "(rp - ring->iommu_base) % sizeof(tre)", "if (host != device)", "dma_rmb();",
+                  "READ_ONCE(head->dword[1])", "MHI_PKT_TYPE_STATE_CHANGE_EVENT",
+                  "READ_ONCE(head->dword[0])", "dma_rmb();", "rp == mhi_debugfs_device_rp(ctxt)",
+                  "TASKLET_STATE_SCHED", "tasklet_unlock(", "spin_unlock(", "read_unlock_irqrestore(",
+                  "if (reason)", "sample=ready", "if (host == device)", "MHI_TRE_GET_EV_TYPE(&tre)",
+                  "if (type == MHI_PKT_TYPE_STATE_CHANGE_EVENT)", "MHI_TRE_GET_EV_STATE(&tre)")
+        pos = 0
+        for token in tokens:
+            pos = body.index(token, pos) + len(token)
+        self.assertEqual(after.count("READ_ONCE(words["), 2)
+        self.assertNotIn("READ_ONCE(ctxt->rp)", after)
+        self.assertNotRegex(body, r"(?:ring|ctxt)->(?:wp|rp)\s*=(?!=)|head->ptr|mhi_to_virtual|"
+                            r"mhi_(?:read_reg|write_reg|set_mhi_state|ring_er_db|recycle|process)|"
+                            r"(?:enable|disable)_irq|tasklet_(?:schedule|disable)|wake_get|WRITE_ONCE")
+
     def test_assembly_stays_offline_and_does_not_build_the_kernel(self):
         for name in ("assemble_mainline", "build_mainline_rootfs", "build_mainline_initramfs", "pack_mainline_boot"):
             script = (ROOT / f"tools/{name}.sh").read_text()

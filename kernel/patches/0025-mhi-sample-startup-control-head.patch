@@ -1,0 +1,152 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+bus: mhi: host: sample the startup control ring head in debugfs
+
+While the host is in POR and READY, report the next unconsumed event
+without changing ring state. Use the host cursor for the descriptor and
+check the device cursor twice. Exclude the control tasklet and stale-event
+updates during the copy. Pair debug readers with normal context teardown.
+
+---
+diff --git a/drivers/bus/mhi/host/init.c b/drivers/bus/mhi/host/init.c
+--- a/drivers/bus/mhi/host/init.c
++++ b/drivers/bus/mhi/host/init.c
+@@ -1201,7 +1201,12 @@
+ 	mhi_cntrl->bhi = NULL;
+ 	mhi_cntrl->bhie = NULL;
+ 
++	/* Serialize context release with diagnostic ring readers. */
++	if (IS_ENABLED(CONFIG_MHI_BUS_DEBUG))
++		mutex_lock(&mhi_cntrl->pm_mutex);
+ 	mhi_deinit_dev_ctxt(mhi_cntrl);
++	if (IS_ENABLED(CONFIG_MHI_BUS_DEBUG))
++		mutex_unlock(&mhi_cntrl->pm_mutex);
+ }
+ EXPORT_SYMBOL_GPL(mhi_unprepare_after_power_down);
+ 
+diff --git a/drivers/bus/mhi/host/debugfs.c b/drivers/bus/mhi/host/debugfs.c
+--- a/drivers/bus/mhi/host/debugfs.c
++++ b/drivers/bus/mhi/host/debugfs.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/device.h>
++#include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
+ #include <linux/list.h>
+ #include <linux/mhi.h>
+@@ -36,6 +37,106 @@
+ 	return 0;
+ }
+ 
++/* The packed context guarantees only 32-bit alignment for the DMA RP. */
++static u64 mhi_debugfs_device_rp(const struct mhi_event_ctxt *ctxt)
++{
++	const __le32 *words = (const __le32 *)((const u8 *)ctxt +
++					       offsetof(struct mhi_event_ctxt, rp));
++	u32 lo = le32_to_cpu(READ_ONCE(words[0]));
++	u32 hi = le32_to_cpu(READ_ONCE(words[1]));
++
++	return ((u64)hi << 32) | lo;
++}
++
++/* Called with pm_mutex held. Report only the startup control ring head. */
++static void mhi_debugfs_ctrl_head(struct seq_file *m, struct mhi_event *event,
++				  const struct mhi_event_ctxt *ctxt)
++{
++	struct mhi_controller *cntrl = event->mhi_cntrl;
++	struct mhi_ring *ring = &event->ring;
++	struct mhi_ring_element *head, tre = {};
++	const char *reason = "unavailable";
++	unsigned long flags;
++	size_t host, device;
++	u64 rp;
++	u32 type;
++	int irq;
++
++	if (event->data_type != MHI_ER_CTRL || event->cl_manage ||
++	    event->offload_ev || event->hw_ring)
++		return;
++
++	read_lock_irqsave(&cntrl->pm_lock, flags);
++	if (cntrl->pm_state != MHI_PM_POR || cntrl->dev_state != MHI_STATE_READY ||
++	    !cntrl->irq || event->irq >= cntrl->nr_irqs)
++		goto out_pm;
++
++	irq = cntrl->irq[event->irq];
++	reason = "busy";
++	if (!spin_trylock(&event->lock))
++		goto out_pm;
++	/* The control tasklet can recycle the head without event->lock. */
++	if (!tasklet_trylock(&event->task))
++		goto out_event;
++	if (test_bit(TASKLET_STATE_SCHED, &event->task.state))
++		goto out_task;
++
++	reason = "invalid";
++	head = ring->rp;
++	if (!ring->base || !head || ring->el_size != sizeof(tre) ||
++	    ring->len < 2 * sizeof(tre) || ring->len % sizeof(tre) ||
++	    ring->elements != ring->len / sizeof(tre) ||
++	    le64_to_cpu(ctxt->rbase) != ring->iommu_base ||
++	    le64_to_cpu(ctxt->rlen) != ring->len ||
++	    le32_to_cpu(ctxt->msivec) != event->irq ||
++	    (unsigned long)head < (unsigned long)ring->base)
++		goto out_task;
++
++	host = (unsigned long)head - (unsigned long)ring->base;
++	rp = mhi_debugfs_device_rp(ctxt);
++	if (host >= ring->len || host % sizeof(tre) || rp < ring->iommu_base ||
++	    rp - ring->iommu_base >= ring->len || (rp - ring->iommu_base) % sizeof(tre))
++		goto out_task;
++
++	device = rp - ring->iommu_base;
++	if (host != device) {
++		/* Observe the producer's publication before reading the head. */
++		dma_rmb();
++		tre.dword[1] = READ_ONCE(head->dword[1]);
++		if (MHI_TRE_GET_EV_TYPE(&tre) == MHI_PKT_TYPE_STATE_CHANGE_EVENT)
++			tre.dword[0] = READ_ONCE(head->dword[0]);
++	}
++	dma_rmb();
++	reason = "unstable";
++	if (rp == mhi_debugfs_device_rp(ctxt) &&
++	    !test_bit(TASKLET_STATE_SCHED, &event->task.state))
++		reason = NULL;
++
++out_task:
++	tasklet_unlock(&event->task);
++out_event:
++	spin_unlock(&event->lock);
++out_pm:
++	read_unlock_irqrestore(&cntrl->pm_lock, flags);
++	if (reason) {
++		seq_printf(m, "Control: er=%u sample=%s\n", event->er_index, reason);
++		return;
++	}
++
++	seq_printf(m, "Control: er=%u sample=ready index=%u irq=%d host_off=%zu device_off=%zu",
++		   event->er_index, event->irq, irq, host, device);
++	if (host == device) {
++		seq_puts(m, " empty\n");
++		return;
++	}
++
++	type = MHI_TRE_GET_EV_TYPE(&tre);
++	seq_printf(m, " type=%u", type);
++	if (type == MHI_PKT_TYPE_STATE_CHANGE_EVENT)
++		seq_printf(m, " state=%u", (u32)MHI_TRE_GET_EV_STATE(&tre));
++	seq_putc(m, '\n');
++}
++
+ static int mhi_debugfs_events_show(struct seq_file *m, void *d)
+ {
+ 	struct mhi_controller *mhi_cntrl = m->private;
+@@ -76,6 +177,7 @@
+ 
+ 		seq_printf(m, " local rp: 0x%pK db: 0x%pad\n", ring->rp,
+ 			   &mhi_event->db_cfg.db_val);
++		mhi_debugfs_ctrl_head(m, mhi_event, er_ctxt);
+ 	}
+ 
+ 	mutex_unlock(&mhi_cntrl->pm_mutex);

@@ -35,6 +35,16 @@ make -j"$(nproc)" kernel-bundle \
 This enables additional `mhi-diag` messages in the kernel log. The default
 production build keeps `CONFIG_MHI_BUS_DEBUG` disabled.
 
+During startup, the `events` file under `debugfs` for each MHI controller
+includes a `Control:` line for each host-managed software control ring.
+When the host is in POR and READY, `sample=ready` reports the IRQ array
+index, Linux IRQ and byte offsets of both cursors. A nonempty ring also
+reports the decimal event type at the host cursor. Only a state change
+(type 32) includes a state field (2 for M0). The other sample statuses
+indicate that no reliable head was obtained. The read never consumes an
+event. Compare repeated samples with the same boot's interrupt counts and
+state transitions before drawing conclusions about interrupt delivery.
+
 For an optional passive modem observer on Debian, Ubuntu or Arch, use a
 separate, unmounted staging tree with configured packages, Python 3 and
 `qrtr-lookup`. Set `ROOT` to its absolute path ending in `.dpkg.*/root`
