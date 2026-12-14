@@ -162,7 +162,25 @@ def apply_patch_stack(src):
                      + failure.stdout.strip()) from failure
 
 
-def stage(src):
+def stage_board_dts(qcom, pcie2_msi):
+    if pcie2_msi not in ("dw", "mbi"):
+        raise ValueError("Unknown PCIe2 MSI controller")
+    name = f"{BOARD}.dts"
+    target = qcom / name
+    if target.is_symlink() or (target.exists() and (not target.is_file() or target.stat().st_nlink != 1)):
+        raise ValueError(f"Expected a regular device tree target: {target}")
+    source = (KERNEL / "dts" / name).read_text()
+    if pcie2_msi == "mbi":
+        anchor = "/dts-v1/;\n"
+        if source.count(anchor) != 1 or "#ifdef PSYCHE_PCIE2_MBI" not in source:
+            raise ValueError("Expected the PCIe2 MSI selection in the board source")
+        source = source.replace(anchor, anchor + "\n#define PSYCHE_PCIE2_MBI 1\n")
+    # A restored default must be newer than the previous variant's DTB.
+    if not target.exists() or target.read_text() != source:
+        target.write_text(source)
+
+
+def stage(src, pcie2_msi="dw"):
     qcom = src / "arch/arm64/boot/dts/qcom"
     if any(path.stem != BOARD for path in qcom.glob(f"{BOARD}-*.dts")):
         raise ValueError("Use a pinned Linux source tree without other board variants")
@@ -203,7 +221,7 @@ def stage(src):
                      f"{title} sensor support", ("depends on I2C && VIDEO_DEV", "select V4L2_FWNODE"),
                      '\nendif\n\nmenu "Flash devices"')
 
-    sync_file(KERNEL / "dts" / f"{BOARD}.dts", qcom / f"{BOARD}.dts")
+    stage_board_dts(qcom, pcie2_msi)
     ensure_line(qcom / "Makefile", f"dtb-$(CONFIG_ARCH_QCOM) += {BOARD}.dtb")
     print("[PASS] Xiaomi 12X board support staged")
 
@@ -220,8 +238,9 @@ def replace_once(path, before, after):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
+    parser.add_argument("--pcie2-msi", choices=("dw", "mbi"), default="dw")
     args = parser.parse_args()
     try:
-        stage(args.source.resolve())
+        stage(args.source.resolve(), args.pcie2_msi)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"[FAIL] {error}\n")

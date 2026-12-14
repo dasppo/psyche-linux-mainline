@@ -249,15 +249,49 @@ def audit_camera_pcie2(tree):
         supply(tree, node, "vdda-pll", "ldo9", 1200000, 1200000)
 
 
+def audit_pcie_msi(tree, mode):
+    """Check endpoint-only routing without changing the Wi-Fi MSI domain."""
+    gic = f"{SOC}/interrupt-controller@17a00000"
+    smmu = f"{SOC}/iommu@15000000"
+    rc = f"{SOC}/pcie@1c10000"
+    enabled(tree, gic, smmu, rc)
+    equal(tree, gic, "compatible", "arm,gic-v3")
+    equal(tree, gic, "#interrupt-cells", (3,))
+    require("#msi-cells" not in tree.props(gic), "Unexpected MSI specifier width")
+    parent, = tree.cells(gic, "phandle")
+    iommu, = tree.cells(smmu, "phandle")
+    require(0 < parent < 0xffffffff and 0 < iommu < 0xffffffff and parent != iommu,
+            "Invalid GIC or SMMU phandle")
+    equal(tree, rc, "iommu-map", (0, iommu, 0x1d00, 1, 0x100, iommu, 0x1d01, 1))
+    require("iommu-map-mask" not in tree.props(rc), "Unexpected PCIe2 RID mask")
+    equal(tree, rc, "interrupt-map", tuple(cell for pin, spi in enumerate((290, 415, 416, 417), 1)
+                                           for cell in (0, 0, 0, pin, parent, 0, spi, 4)))
+    for path in ("/", SOC, f"{SOC}/pcie@1c00000", f"{SOC}/pcie@1c08000", rc):
+        routing = {"msi-map", "msi-map-mask", "msi-parent"}.intersection(tree.props(path))
+        expected = {"msi-map"} if mode == "mbi" and path == rc else set()
+        require(routing == expected, f"Unexpected MSI routing on {path}")
+    mbi = {"mbi-ranges", "mbi-alias", "msi-controller"}
+    if mode == "dw":
+        require(mbi.isdisjoint(tree.props(gic)), "Unexpected GIC MBI properties")
+        return
+    require(mode == "mbi" and mbi.issubset(tree.props(gic)), "Incomplete GIC MBI configuration")
+    equal(tree, gic, "msi-controller", ())
+    equal(tree, gic, "mbi-alias", (0, 0x17a10000))
+    equal(tree, gic, "mbi-ranges", (864, 32))
+    equal(tree, rc, "msi-map", (0x100, parent, 0x100, 1))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dtb", type=Path)
+    parser.add_argument("--pcie2-msi", choices=("dw", "mbi"), default="dw")
     args = parser.parse_args()
     tree = Tree(args.dtb)
     try:
         for audit in (audit_reserved, audit_gpio_claims, audit_platform,
                       audit_audio_and_peripherals, audit_camera_pcie2):
             audit(tree)
+        audit_pcie_msi(tree, args.pcie2_msi)
     except subprocess.CalledProcessError as error:
         parser.exit(1, f"[FAIL] {error.cmd}: {error.stderr.strip()}\n")
     except (OSError, ValueError) as error:

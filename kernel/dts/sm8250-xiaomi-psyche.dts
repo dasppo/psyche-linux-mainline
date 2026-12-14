@@ -1692,7 +1692,23 @@
 	};
 };
 
+#ifdef PSYCHE_PCIE2_MBI
+/*
+ * The alias contains the GIC SPI doorbell at offset 0x40. The MBI
+ * allocator takes absolute INTIDs, so SPI offsets 832..863 start at 864.
+ */
+&intc {
+	msi-controller;
+	mbi-alias = <0 0x17a10000>;
+	mbi-ranges = <864 32>;
+};
+#endif
+
 &pcie2 {
+#ifdef PSYCHE_PCIE2_MBI
+	/* Only bus 1, device 0, function 0. Leave the root port unmapped. */
+	msi-map = <0x100 &intc 0x100 1>;
+#endif
 	status = "okay";
 };
 

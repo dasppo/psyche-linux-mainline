@@ -72,6 +72,21 @@ The `Mainline kernel` workflow accepts `kernel-dtb` as its `target` input. Its
 DTB artifact contains the device tree, resolved `.config`, source commit and
 SHA-256 manifest.
 
+The standalone DTB target also accepts `PCIE2_MSI=mbi` (workflow input
+`pcie2_msi: mbi`). It selects GICv3 message-based interrupts for requester
+ID `0x100` on PCI domain 2 only. This requires hardware MBI support, the
+isolated SPI doorbell alias and a free range of 32 INTIDs starting at 864.
+The endpoint uses the MSI address mapped by the IOMMU. The root port is
+outside the map and retains its INTx wiring. PCIe0 uses DesignWare MSI.
+
+Use a separate output directory for this variant. Its workflow artifact
+name ends in `-mbi`. Check the GIC MBI range and frame at boot, the root
+port's service IRQs and the endpoint's PCI MSI domain. A device tree cannot
+establish that the interrupt controller implements the alias. Selecting
+an external MSI map disables the integrated receiver on that port even if
+the external domain is unavailable. The default `dw` selection and the
+kernel bundle use the integrated receiver.
+
 ## Desktop selection
 
 The available desktop profiles depend on the selected distribution. Alpine Linux

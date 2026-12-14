@@ -23,6 +23,15 @@ export PYTHONDONTWRITEBYTECODE := 1
 BOARD := sm8250-xiaomi-psyche
 FRAGMENT := $(CURDIR)/kernel/configs/psyche.fragment
 EXTRA_FRAGMENT ?=
+PCIE2_MSI ?= dw
+ifneq ($(PCIE2_MSI),dw)
+ifneq ($(PCIE2_MSI),mbi)
+$(error PCIE2_MSI must be dw or mbi)
+endif
+ifneq ($(MAKECMDGOALS),kernel-dtb)
+$(error PCIE2_MSI=mbi is available only with the standalone kernel-dtb target)
+endif
+endif
 KBUILD = $(MAKE) -C "$(KERNEL_SRC)" O="$(KBUILD_OUT)" ARCH=arm64 CROSS_COMPILE="$(CROSS_COMPILE)" LOCALVERSION=
 
 .PHONY: help check-source preflight stage-kernel kernel-config kernel-dtb kernel-bundle desktop-profile distro-profile boot-image assembly-preflight assemble release-verify
@@ -52,7 +61,7 @@ preflight: check-source
 
 stage-kernel:
 	@bash tools/prepare_mainline_kernel_source.sh "$(SOURCE_CACHE)"
-	@$(PYTHON) tools/stage_mainline_kernel.py "$(KERNEL_SRC)"
+	@$(PYTHON) tools/stage_mainline_kernel.py --pcie2-msi "$(PCIE2_MSI)" "$(KERNEL_SRC)"
 
 kernel-config: check-source stage-kernel
 	@mkdir -p "$(KBUILD_OUT)"
@@ -74,7 +83,7 @@ kernel-config: check-source stage-kernel
 
 kernel-dtb: kernel-config
 	+$(KBUILD) qcom/$(BOARD).dtb
-	@$(PYTHON) tools/audit_mainline_dtb.py "$(KBUILD_OUT)/arch/arm64/boot/dts/qcom/$(BOARD).dtb"
+	@$(PYTHON) tools/audit_mainline_dtb.py --pcie2-msi "$(PCIE2_MSI)" "$(KBUILD_OUT)/arch/arm64/boot/dts/qcom/$(BOARD).dtb"
 
 # Offline assembly consumes this bundle verbatim.
 kernel-bundle: kernel-dtb

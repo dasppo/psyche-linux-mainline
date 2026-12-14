@@ -13,6 +13,14 @@ on:
         options:
           - kernel-bundle
           - kernel-dtb
+      pcie2_msi:
+        description: PCIe2 MSI controller (mbi requires kernel-dtb)
+        required: false
+        default: dw
+        type: choice
+        options:
+          - dw
+          - mbi
       diagnostic:
         description: Build with CONFIG_MHI_BUS_DEBUG enabled
         required: false
@@ -36,6 +44,15 @@ jobs:
       KBUILD_BUILD_HOST: github-actions
       KBUILD_BUILD_VERSION: '1'
     steps:
+      - name: Validate PCIe2 MSI selection
+        env:
+          MODE: ${{ inputs.pcie2_msi || 'dw' }}
+          TARGET: ${{ inputs.target || 'kernel-bundle' }}
+        run: |
+          case "$TARGET/$MODE" in
+            kernel-bundle/dw|kernel-dtb/dw|kernel-dtb/mbi) ;;
+            *) exit 2 ;;
+          esac
       - name: Check out main
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -63,6 +80,7 @@ jobs:
       - name: Build and verify the selected target
         env:
           PSYCHE_BUILD_TARGET: ${{ inputs.target || 'kernel-bundle' }}
+          PCIE2_MSI: ${{ inputs.pcie2_msi || 'dw' }}
         run: |
           export KBUILD_BUILD_TIMESTAMP="$(git show -s --format=%cI HEAD)"
           extra_fragment=
@@ -73,7 +91,7 @@ jobs:
             kernel-bundle|kernel-dtb) ;;
             *) exit 2 ;;
           esac
-          make -j"$(nproc)" --output-sync=target "$PSYCHE_BUILD_TARGET" EXTRA_FRAGMENT="$extra_fragment"
+          make -j"$(nproc)" --output-sync=target "$PSYCHE_BUILD_TARGET" PCIE2_MSI="$PCIE2_MSI" EXTRA_FRAGMENT="$extra_fragment"
           if [[ "$PSYCHE_BUILD_TARGET" == kernel-dtb ]]; then
             mkdir out/psyche-dtb
             install -m 0644 out/mainline-kbuild/arch/arm64/boot/dts/qcom/sm8250-xiaomi-psyche.dtb \
@@ -87,7 +105,7 @@ jobs:
       - name: Upload the selected artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: psyche-${{ inputs.target == 'kernel-dtb' && 'dtb' || 'kernel' }}-${{ inputs.diagnostic && 'diag' || 'release' }}
+          name: psyche-${{ inputs.target == 'kernel-dtb' && 'dtb' || 'kernel' }}-${{ inputs.diagnostic && 'diag' || 'release' }}${{ inputs.pcie2_msi == 'mbi' && '-mbi' || '' }}
           path: out/psyche-${{ inputs.target == 'kernel-dtb' && 'dtb' || 'kernel' }}.tar.zst
           compression-level: 0
           if-no-files-found: error
